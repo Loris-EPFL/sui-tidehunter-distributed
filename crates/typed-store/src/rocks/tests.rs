@@ -1053,3 +1053,15 @@ async fn test_open_destroys_undeclared_key_spaces() {
     );
     assert!(db.get(db.ks("b"), &key).unwrap().is_none());
 }
+
+/// The point-delete prune branch is selected only for a remote Tidehunter
+/// database. A native Tidehunter map must keep the path it uses today.
+#[cfg(all(tidehunter, not(feature = "sharded-wal")))]
+#[tokio::test]
+async fn test_native_tidehunter_map_is_not_remote() {
+    let db = open_th_map("remote_predicate");
+    assert!(
+        !db.is_remote_tidehunter(),
+        "a native Tidehunter map must not select the distributed prune path"
+    );
+}

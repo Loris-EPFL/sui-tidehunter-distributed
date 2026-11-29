@@ -501,10 +501,7 @@ impl SuiNode {
         let prometheus_registry = registry_service.default_registry();
         let node_role = config.intended_node_role();
         #[cfg(feature = "distributed-tidehunter-session")]
-        typed_store::validate_distributed_node_role(
-            node_role.runs_consensus(),
-            run_with_range.is_some(),
-        )?;
+        typed_store::validate_distributed_store_policy(node_role.runs_consensus())?;
 
         info!(node =? config.protocol_public_key(),
             "Initializing sui-node listening on {} with role {:?}", config.network_address, node_role
@@ -671,10 +668,7 @@ impl SuiNode {
         info!("created epoch store");
 
         #[cfg(feature = "distributed-tidehunter-session")]
-        typed_store::validate_distributed_node_role(
-            epoch_store.node_role().runs_consensus(),
-            run_with_range.is_some(),
-        )?;
+        typed_store::validate_distributed_store_policy(epoch_store.node_role().runs_consensus())?;
 
         replay_log!(
             "Beginning replay run. Epoch: {:?}, Protocol config: {:?}",
@@ -2321,10 +2315,7 @@ impl SuiNode {
 
     #[cfg(feature = "distributed-tidehunter-session")]
     fn validate_distributed_epoch_role(&self, role: NodeRole) -> Result<()> {
-        if let Err(error) = typed_store::validate_distributed_node_role(
-            role.runs_consensus(),
-            self.config.run_with_range.is_some(),
-        ) {
+        if let Err(error) = typed_store::validate_distributed_store_policy(role.runs_consensus()) {
             // The reconfiguration task only logs returned errors. Notify the
             // owner to stop all services after the facade rejects the session.
             self.shutdown_channel_tx.send(None).map_err(|_| {

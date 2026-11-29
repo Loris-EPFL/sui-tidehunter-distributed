@@ -804,6 +804,13 @@ impl<K, V> DBMap<K, V> {
         &self.cf
     }
 
+    /// True when this map is served by a remote (sharded-wal) Tidehunter
+    /// database. A native Tidehunter map and a RocksDB map return false.
+    #[cfg(tidehunter)]
+    pub fn is_remote_tidehunter(&self) -> bool {
+        matches!(&self.db.storage, Storage::TideHunter(db) if db.native().is_none())
+    }
+
     /// Preserve the distributed backend's local recovery checks on control-cache hits.
     pub fn validate_cached_read(&self) -> Result<(), TypedStoreError> {
         #[cfg(tidehunter)]

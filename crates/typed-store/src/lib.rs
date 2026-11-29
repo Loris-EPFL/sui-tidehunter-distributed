@@ -24,17 +24,30 @@ pub use rocks::init_write_sync;
 pub use typed_store_error::TypedStoreError;
 pub use util::be_fix_int_ser;
 
-/// TEST-ONLY handshake before opening an experimental distributed storage session.
+/// Refuse a node at start when its store policy cannot serve its role.
+///
+/// A consensus node keeps its per-epoch epoch store and its per-epoch consensus
+/// store on the local disk. Both are latency-sensitive, and a static remote
+/// namespace document cannot name a directory that changes at every epoch. A
+/// fullnode is not checked.
+///
+/// # Errors
+///
+/// Returns `Unsupported` when the policy routes either per-epoch store to the
+/// distributed backend, or when the policy names no backend for it.
 #[cfg(feature = "distributed-tidehunter-session")]
-pub fn validate_distributed_node_role(
-    runs_consensus: bool,
-    bounded_replay: bool,
-) -> std::io::Result<()> {
-    if cfg!(feature = "sharded-wal") && (!cfg!(tidehunter) || runs_consensus || !bounded_replay) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "sharded-wal requires USE_TIDEHUNTER and bounded non-consensus checkpoint replay",
-        ));
+pub fn validate_distributed_store_policy(runs_consensus: bool) -> std::io::Result<()> {
+    if !runs_consensus {
+        return Ok(());
+    }
+    #[cfg(feature = "sharded-wal")]
+    {
+        if let Some(reason) = tidehunter_util::distributed_consensus_policy_error() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                reason,
+            ));
+        }
     }
     Ok(())
 }
@@ -152,3 +165,7 @@ pub(crate) enum StorageType {
 /// //     bad_field: u32,
 /// // #}
 pub use typed_store_derive::DBMapUtils;
+
+#[cfg(all(test, feature = "distributed-tidehunter-session"))]
+#[path = "lib_tests.rs"]
+mod lib_tests;

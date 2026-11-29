@@ -78,6 +78,10 @@ pub fn open(
 #[serde(deny_unknown_fields)]
 struct ShardedWalConfig {
     root: std::path::PathBuf,
+    /// Relative names of the stores that open as native Tidehunter on the
+    /// node's own disk. `*` matches zero or more characters, never `/`.
+    #[serde(default)]
+    local_paths: Vec<String>,
     databases: std::collections::BTreeMap<String, ShardedDatabaseConfig>,
 }
 
@@ -105,12 +109,173 @@ impl<'de> serde::Deserialize<'de> for ShardedDatabaseConfig {
     }
 }
 
+/// The backend that `SUI_SHARDED_WAL_CONFIG` assigns to one store path.
+#[cfg(feature = "sharded-wal")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StoreBackend {
+    /// Coordinator plus owners, over the network.
+    Distributed,
+    /// Native Tidehunter on the node's own disk.
+    Native,
+}
+
+/// Match one store path against one `local_paths` pattern. `*` matches zero or
+/// more characters and never matches `/`, so one pattern names one directory.
+#[cfg(feature = "sharded-wal")]
+fn path_matches(pattern: &str, name: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let name = name.as_bytes();
+    let (mut p, mut n) = (0, 0);
+    // The last `*` and the name index it currently ends at. A mismatch resumes
+    // one character wider, which backtracks over several `*` in one pass.
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some((p, n));
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == name[n] {
+            p += 1;
+            n += 1;
+        } else if let Some((star_p, star_n)) = star {
+            // `*` cannot cross a directory separator, so no wider resume exists.
+            if name[star_n] == b'/' {
+                return false;
+            }
+            p = star_p + 1;
+            n = star_n + 1;
+            star = Some((star_p, star_n + 1));
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// Route one store path to its backend. A name in `databases` is distributed. A
+/// name that matches a `local_paths` pattern is native. A name in both or in
+/// neither is an error: the policy is explicit, so a store never changes
+/// backend by accident.
+#[cfg(feature = "sharded-wal")]
+fn resolve_store<'a>(
+    distributed: impl Iterator<Item = &'a str>,
+    local_paths: &[String],
+    name: &str,
+) -> Result<StoreBackend, String> {
+    let is_distributed = distributed.into_iter().any(|candidate| candidate == name);
+    let is_local = local_paths
+        .iter()
+        .any(|pattern| path_matches(pattern, name));
+    match (is_distributed, is_local) {
+        (true, false) => Ok(StoreBackend::Distributed),
+        (false, true) => Ok(StoreBackend::Native),
+        (true, true) => Err(format!(
+            "store {name:?} is in \"databases\" and matches a \"local_paths\" pattern; \
+             the backend is ambiguous"
+        )),
+        (false, false) => Err(format!(
+            "store {name:?} is in neither \"databases\" nor \"local_paths\"; \
+             every store needs an explicit backend"
+        )),
+    }
+}
+
 #[cfg(feature = "sharded-wal")]
 fn sharded_config() -> Option<ShardedWalConfig> {
     env::var_os("SUI_SHARDED_WAL_CONFIG").map(|path| {
         let bytes = std::fs::read(path).expect("read SUI_SHARDED_WAL_CONFIG");
-        serde_json::from_slice(&bytes).expect("parse SUI_SHARDED_WAL_CONFIG")
+        let config: ShardedWalConfig =
+            serde_json::from_slice(&bytes).expect("parse SUI_SHARDED_WAL_CONFIG");
+        // A distributed row that also matches a local pattern makes the backend
+        // of that store depend on which rule a reader applies first. Refuse the
+        // document before any store opens.
+        for name in config.databases.keys() {
+            if let Err(reason) =
+                resolve_store(config.databases.keys().map(String::as_str), &config.local_paths, name)
+            {
+                panic!("SUI_SHARDED_WAL_CONFIG: {reason}");
+            }
+        }
+        config
     })
+}
+
+/// Refuse a consensus node when a per-epoch store is not native.
+///
+/// A validator creates `live/store/epoch_<N>` and `consensus_db/<N>`, where `N`
+/// is not known before the stores open. The check therefore rejects every
+/// distributed row of those two shapes, and requires a `local_paths` pattern to
+/// cover a sample of one-, two- and three-digit epoch numbers. It runs again at
+/// every reconfiguration, so a pattern that stops covering later epochs stops
+/// the node before that epoch's stores open.
+#[cfg(feature = "sharded-wal")]
+fn consensus_policy_error<'a>(
+    distributed: impl IntoIterator<Item = &'a str>,
+    local_paths: &[String],
+) -> Option<String> {
+    const EPOCH_SAMPLE: [u64; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 100];
+    let distributed: Vec<&str> = distributed.into_iter().collect();
+    for epoch in EPOCH_SAMPLE {
+        for name in [
+            format!("live/store/epoch_{epoch}"),
+            format!("consensus_db/{epoch}"),
+        ] {
+            match resolve_store(distributed.iter().copied(), local_paths, &name) {
+                Ok(StoreBackend::Native) => {}
+                Ok(StoreBackend::Distributed) => {
+                    return Some(format!(
+                        "a consensus node requires a local epoch and consensus store, \
+                         but {name:?} is distributed"
+                    ));
+                }
+                Err(reason) => {
+                    return Some(format!(
+                        "the epoch and consensus stores must resolve to local: {reason}"
+                    ));
+                }
+            }
+        }
+    }
+    for name in &distributed {
+        if per_epoch_store(name) {
+            return Some(format!(
+                "a consensus node requires a local epoch and consensus store, \
+                 but the distributed row {name:?} names one epoch"
+            ));
+        }
+    }
+    None
+}
+
+/// True for the two path shapes that Sui creates once per epoch.
+#[cfg(feature = "sharded-wal")]
+fn per_epoch_store(name: &str) -> bool {
+    if let Some(epoch) = name.strip_prefix("live/store/epoch_") {
+        return !epoch.is_empty() && epoch.bytes().all(|byte| byte.is_ascii_digit());
+    }
+    match name.strip_prefix("consensus_db/") {
+        Some(epoch) => !epoch.is_empty() && epoch.bytes().all(|byte| byte.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// The consensus-node admission rule, read from the process environment.
+/// `None` means that the node may start.
+#[cfg(feature = "sharded-wal")]
+pub(crate) fn distributed_consensus_policy_error() -> Option<String> {
+    let Some(config) = sharded_config() else {
+        return Some(
+            "sharded-wal requires SUI_SHARDED_WAL_CONFIG, so the epoch and consensus stores \
+             cannot resolve to local"
+                .to_owned(),
+        );
+    };
+    consensus_policy_error(
+        config.databases.keys().map(String::as_str),
+        &config.local_paths,
+    )
 }
 
 /// The remote route takes its write-acknowledgement tier from
@@ -160,6 +325,17 @@ fn namespace(path: &Path, root: &Path) -> String {
     relative.to_str().expect("UTF-8 DB namespace").to_owned()
 }
 
+/// Open one store as native Tidehunter on the node's own disk.
+fn open_native_backend(
+    path: &Path,
+    shape: KeyShape,
+    metric_conf: &MetricConf,
+    metrics: Arc<Metrics>,
+) -> Arc<Db> {
+    Db::open_native(path, shape, Arc::new(thdb_config(metric_conf)), metrics)
+        .expect("open native Tidehunter database")
+}
+
 fn open_backend(
     path: &Path,
     shape: KeyShape,
@@ -171,10 +347,19 @@ fn open_backend(
         let config = sharded_config()
             .expect("sharded-wal requires SUI_SHARDED_WAL_CONFIG; native fallback is forbidden");
         let name = namespace(path, &config.root);
+        let backend = resolve_store(
+            config.databases.keys().map(String::as_str),
+            &config.local_paths,
+            &name,
+        )
+        .unwrap_or_else(|reason| panic!("SUI_SHARDED_WAL_CONFIG: {reason}"));
+        if backend == StoreBackend::Native {
+            return open_native_backend(path, shape, metric_conf, metrics);
+        }
         let database = config
             .databases
             .get(&name)
-            .unwrap_or_else(|| panic!("missing exact sharded-wal namespace {name:?}"));
+            .expect("the policy resolved this name to the distributed map");
         let remote = if database.index_section {
             database.remote.clone()
         } else {
@@ -215,8 +400,7 @@ fn open_backend(
             !path.join("tcp-database-authority-v1").exists(),
             "native control cannot open a sharded-wal authority"
         );
-        Db::open_native(path, shape, Arc::new(thdb_config(metric_conf)), metrics)
-            .expect("open native Tidehunter database")
+        open_native_backend(path, shape, metric_conf, metrics)
     }
 }
 
@@ -1137,3 +1321,7 @@ mod campaign_config_tests {
 #[cfg(test)]
 #[path = "tidehunter_util_tests.rs"]
 mod tidehunter_util_tests;
+
+#[cfg(all(test, feature = "sharded-wal"))]
+#[path = "tidehunter_util/sharded_wal_tests.rs"]
+mod sharded_wal_tests;
