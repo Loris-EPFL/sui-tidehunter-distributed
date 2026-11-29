@@ -98,6 +98,13 @@ async fn prune_local_summaries_by_point_delete_keeps_the_last_summary() {
         .locally_computed_checkpoints
         .multi_insert(rows)
         .expect("insert the local summaries");
+    assert!(
+        !store
+            .tables
+            .locally_computed_checkpoints
+            .is_remote_tidehunter(),
+        "the fixture is native, so the store keeps its existing prune branch"
+    );
 
     let pruned = store
         .prune_local_summaries_by_point_delete(LAST)

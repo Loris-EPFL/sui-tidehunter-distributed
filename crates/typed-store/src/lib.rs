@@ -43,10 +43,7 @@ pub fn validate_distributed_store_policy(runs_consensus: bool) -> std::io::Resul
     #[cfg(feature = "sharded-wal")]
     {
         if let Some(reason) = tidehunter_util::distributed_consensus_policy_error() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                reason,
-            ));
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, reason));
         }
     }
     Ok(())

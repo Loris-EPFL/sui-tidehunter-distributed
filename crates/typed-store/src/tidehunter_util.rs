@@ -160,7 +160,7 @@ fn path_matches(pattern: &str, name: &str) -> bool {
 /// backend by accident.
 #[cfg(feature = "sharded-wal")]
 fn resolve_store<'a>(
-    distributed: impl Iterator<Item = &'a str>,
+    distributed: impl IntoIterator<Item = &'a str>,
     local_paths: &[String],
     name: &str,
 ) -> Result<StoreBackend, String> {
@@ -192,9 +192,11 @@ fn sharded_config() -> Option<ShardedWalConfig> {
         // of that store depend on which rule a reader applies first. Refuse the
         // document before any store opens.
         for name in config.databases.keys() {
-            if let Err(reason) =
-                resolve_store(config.databases.keys().map(String::as_str), &config.local_paths, name)
-            {
+            if let Err(reason) = resolve_store(
+                config.databases.keys().map(String::as_str),
+                &config.local_paths,
+                name,
+            ) {
                 panic!("SUI_SHARDED_WAL_CONFIG: {reason}");
             }
         }
@@ -210,7 +212,7 @@ fn sharded_config() -> Option<ShardedWalConfig> {
 /// cover a sample of one-, two- and three-digit epoch numbers. It runs again at
 /// every reconfiguration, so a pattern that stops covering later epochs stops
 /// the node before that epoch's stores open.
-#[cfg(feature = "sharded-wal")]
+#[cfg(all(feature = "sharded-wal", feature = "distributed-tidehunter-session"))]
 fn consensus_policy_error<'a>(
     distributed: impl IntoIterator<Item = &'a str>,
     local_paths: &[String],
@@ -250,7 +252,7 @@ fn consensus_policy_error<'a>(
 }
 
 /// True for the two path shapes that Sui creates once per epoch.
-#[cfg(feature = "sharded-wal")]
+#[cfg(all(feature = "sharded-wal", feature = "distributed-tidehunter-session"))]
 fn per_epoch_store(name: &str) -> bool {
     if let Some(epoch) = name.strip_prefix("live/store/epoch_") {
         return !epoch.is_empty() && epoch.bytes().all(|byte| byte.is_ascii_digit());
@@ -263,7 +265,7 @@ fn per_epoch_store(name: &str) -> bool {
 
 /// The consensus-node admission rule, read from the process environment.
 /// `None` means that the node may start.
-#[cfg(feature = "sharded-wal")]
+#[cfg(all(feature = "sharded-wal", feature = "distributed-tidehunter-session"))]
 pub(crate) fn distributed_consensus_policy_error() -> Option<String> {
     let Some(config) = sharded_config() else {
         return Some(
@@ -1322,6 +1324,6 @@ mod campaign_config_tests {
 #[path = "tidehunter_util_tests.rs"]
 mod tidehunter_util_tests;
 
-#[cfg(all(test, feature = "sharded-wal"))]
+#[cfg(all(test, feature = "sharded-wal", feature = "distributed-tidehunter-session"))]
 #[path = "tidehunter_util/sharded_wal_tests.rs"]
 mod sharded_wal_tests;

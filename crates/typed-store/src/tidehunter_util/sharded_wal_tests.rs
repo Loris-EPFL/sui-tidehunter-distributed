@@ -41,7 +41,7 @@ fn a_star_matches_within_one_directory_only() {
 #[test]
 fn a_distributed_name_resolves_to_the_distributed_backend() {
     let resolved = resolve_store(
-        ["live/checkpoints"].into_iter(),
+        ["live/checkpoints"],
         &local(&["live/store/epoch_*"]),
         "live/checkpoints",
     );
@@ -55,7 +55,7 @@ fn a_distributed_name_resolves_to_the_distributed_backend() {
 #[test]
 fn a_local_pattern_resolves_to_the_native_backend() {
     let resolved = resolve_store(
-        ["live/checkpoints"].into_iter(),
+        ["live/checkpoints"],
         &local(&["live/store/epoch_*", "consensus_db/*"]),
         "live/store/epoch_3",
     );
@@ -69,7 +69,7 @@ fn a_local_pattern_resolves_to_the_native_backend() {
 #[test]
 fn a_name_in_both_sources_is_a_config_error() {
     let error = resolve_store(
-        ["live/store/epoch_3"].into_iter(),
+        ["live/store/epoch_3"],
         &local(&["live/store/epoch_*"]),
         "live/store/epoch_3",
     )
@@ -83,7 +83,7 @@ fn a_name_in_both_sources_is_a_config_error() {
 #[test]
 fn an_unnamed_store_is_a_config_error() {
     let error = resolve_store(
-        ["live/checkpoints"].into_iter(),
+        ["live/checkpoints"],
         &local(&["live/store/epoch_*"]),
         "live/store/perpetual",
     )
@@ -97,7 +97,7 @@ fn an_unnamed_store_is_a_config_error() {
 #[test]
 fn a_consensus_node_admits_local_epoch_and_consensus_families() {
     let error = consensus_policy_error(
-        ["live/store/perpetual", "live/checkpoints"].into_iter(),
+        ["live/store/perpetual", "live/checkpoints"],
         &local(&["live/store/epoch_*", "consensus_db/*"]),
     );
     assert_eq!(
@@ -109,7 +109,7 @@ fn a_consensus_node_admits_local_epoch_and_consensus_families() {
 #[test]
 fn a_consensus_node_refuses_a_distributed_epoch_store() {
     let error = consensus_policy_error(
-        ["live/store/epoch_3"].into_iter(),
+        ["live/store/epoch_3"],
         &local(&["live/store/epoch_*", "consensus_db/*"]),
     )
     .expect("a distributed epoch store must refuse a consensus node");
@@ -122,7 +122,7 @@ fn a_consensus_node_refuses_a_distributed_epoch_store() {
 #[test]
 fn a_consensus_node_refuses_a_distributed_consensus_store() {
     let error = consensus_policy_error(
-        ["consensus_db/0"].into_iter(),
+        ["consensus_db/0"],
         &local(&["live/store/epoch_*", "consensus_db/*"]),
     )
     .expect("a distributed consensus store must refuse a consensus node");
@@ -134,11 +134,8 @@ fn a_consensus_node_refuses_a_distributed_consensus_store() {
 
 #[test]
 fn a_consensus_node_refuses_a_missing_local_pattern() {
-    let error = consensus_policy_error(
-        std::iter::empty(),
-        &local(&["live/store/epoch_*"]),
-    )
-    .expect("a consensus store without a local pattern must refuse the node");
+    let error = consensus_policy_error(std::iter::empty(), &local(&["live/store/epoch_*"]))
+        .expect("a consensus store without a local pattern must refuse the node");
     assert!(
         error.contains("consensus_db/0"),
         "the error must name the store without a backend: {error}"

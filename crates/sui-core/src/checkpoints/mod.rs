@@ -852,8 +852,8 @@ impl CheckpointStore {
     }
 
     /// Point deletes of one prune batch. A row is an 8-byte sequence key, so
-    /// this bound stays below the engine's default `storage.batch_limits`
-    /// (65536 operations, 8 MiB) for any configured limit in use.
+    /// one batch stays far below the campaign document's `storage.batch_limits`
+    /// (65536 operations, 8 MiB).
     const LOCAL_SUMMARY_PRUNE_BATCH: usize = 4096;
 
     fn prune_local_summaries(&self) -> SuiResult {
