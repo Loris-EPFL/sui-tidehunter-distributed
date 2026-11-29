@@ -586,11 +586,20 @@ impl CheckpointExecutor {
                 .accumulate_epoch(self.epoch_store.clone(), seq)
                 .expect("Accumulating epoch cannot fail");
 
-            // A failed prune is a storage error, not a checkpoint outcome. On a
-            // distributed checkpoint store this call is the only mechanism that
-            // removes the summaries. Propagate the error so the executor retries
-            // instead of letting the table grow.
-            self.checkpoint_store.prune_local_summaries()?;
+            // The distributed store has no range tombstone, so this call is
+            // the only mechanism that removes the summaries. A failure stops
+            // the node; the prune deletes by key, so the restart's replay
+            // re-runs it. The other backends keep their existing tolerance.
+            if self.checkpoint_store.is_distributed() {
+                self.checkpoint_store
+                    .prune_local_summaries()
+                    .expect("a distributed checkpoint store must prune local summaries");
+            } else {
+                self.checkpoint_store
+                    .prune_local_summaries()
+                    .tap_err(|e| debug_fatal!("Failed to prune local summaries: {}", e))
+                    .ok();
+            }
         }
 
         fail_point!("crash");

@@ -126,3 +126,50 @@ async fn prune_local_summaries_by_point_delete_keeps_the_last_summary() {
         "only the last summary must remain after the prune"
     );
 }
+
+/// A page that returns the same lowest key twice means the delete was not
+/// visible to the next scan, so the drain fails instead of looping forever.
+#[cfg(tidehunter)]
+#[test]
+fn a_summary_drain_that_makes_no_progress_returns_an_error() {
+    let mut deleted = 0;
+    let error = drain_summary_pages(
+        2,
+        |_| Ok(vec![7, 8]),
+        |_| {
+            deleted += 1;
+            Ok(())
+        },
+    )
+    .expect_err("a repeated lowest key must fail the drain");
+    assert!(
+        error.to_string().contains("made no progress at key 7"),
+        "the error must name the stalled key: {error}"
+    );
+    assert_eq!(
+        deleted, 1,
+        "the first page is deleted before its lowest key repeats"
+    );
+}
+
+/// The drain has a hard pass cap, so a source that never ends cannot run
+/// forever and the failure is visible.
+#[cfg(tidehunter)]
+#[test]
+fn a_summary_drain_stops_at_the_pass_cap() {
+    let mut next = 0u64;
+    let error = drain_summary_pages(
+        1,
+        |limit| {
+            let keys = (next..next + limit as u64).collect();
+            next += limit as u64;
+            Ok(keys)
+        },
+        |_| Ok(()),
+    )
+    .expect_err("an endless source must hit the pass cap");
+    assert!(
+        error.to_string().contains("exceeded 4096 passes"),
+        "the error must name the pass cap: {error}"
+    );
+}

@@ -221,6 +221,45 @@ pub struct CheckpointStoreTables {
     pub(crate) checkpoint_fork_detected: DBMap<u8, CheckpointForkInfo>,
 }
 
+/// Drain a summary range in bounded point-delete pages.
+///
+/// A remote database refuses a range tombstone, so the prune deletes point
+/// keys. Each pass opens its own iterator and drops it before the delete, so a
+/// captured-cut page cannot hide a delete inside the page. A page whose lowest
+/// key equals the previous page's lowest key means the delete was not visible:
+/// the pass makes no progress, and the call fails instead of looping. The pass
+/// count is bounded; 4096 passes at 4096 rows each drain more rows than one
+/// epoch writes at the campaign rate.
+#[cfg(tidehunter)]
+fn drain_summary_pages(
+    page_size: usize,
+    mut collect: impl FnMut(usize) -> Result<Vec<CheckpointSequenceNumber>, TypedStoreError>,
+    mut delete: impl FnMut(&[CheckpointSequenceNumber]) -> Result<(), TypedStoreError>,
+) -> SuiResult<u64> {
+    const MAX_PASSES: usize = 4096;
+    let mut pruned = 0u64;
+    let mut previous_first = None;
+    for _ in 0..MAX_PASSES {
+        let keys = collect(page_size)?;
+        let Some(&first) = keys.first() else {
+            return Ok(pruned);
+        };
+        if previous_first == Some(first) {
+            return Err(SuiErrorKind::Storage(format!(
+                "point-delete prune made no progress at key {first}"
+            ))
+            .into());
+        }
+        previous_first = Some(first);
+        delete(&keys)?;
+        pruned += keys.len() as u64;
+    }
+    Err(SuiErrorKind::Storage(format!(
+        "point-delete prune exceeded {MAX_PASSES} passes; {pruned} rows pruned"
+    ))
+    .into())
+}
+
 #[cfg(not(tidehunter))]
 fn full_checkpoint_content_table_default_config() -> DBOptions {
     DBOptions {
@@ -853,8 +892,25 @@ impl CheckpointStore {
 
     /// Point deletes of one prune batch. A row is an 8-byte sequence key, so
     /// one batch stays far below the campaign document's `storage.batch_limits`
-    /// (65536 operations, 8 MiB).
+    /// (`max_operations=65536`, 8 MiB in `deployment.py`). An operator must
+    /// keep `max_operations` at or above this constant.
+    #[cfg(tidehunter)]
     const LOCAL_SUMMARY_PRUNE_BATCH: usize = 4096;
+
+    /// True when the checkpoint tables live on the distributed backend. A
+    /// native or RocksDB store keeps its existing prune path.
+    pub(crate) fn is_distributed(&self) -> bool {
+        #[cfg(tidehunter)]
+        {
+            self.tables
+                .locally_computed_checkpoints
+                .is_remote_tidehunter()
+        }
+        #[cfg(not(tidehunter))]
+        {
+            false
+        }
+    }
 
     fn prune_local_summaries(&self) -> SuiResult {
         if let Some((last_local_summary, _)) = self
@@ -902,22 +958,20 @@ impl CheckpointStore {
         last_local_summary: CheckpointSequenceNumber,
     ) -> SuiResult<u64> {
         let map = &self.tables.locally_computed_checkpoints;
-        let mut pruned = 0u64;
-        loop {
-            let keys: Vec<_> = map
-                .safe_iter_with_bounds(Some(0), Some(last_local_summary))
-                .take(Self::LOCAL_SUMMARY_PRUNE_BATCH)
-                .map(|row| row.map(|(key, _)| key))
-                .collect::<Result<_, _>>()?;
-            if keys.is_empty() {
-                break;
-            }
-            pruned += keys.len() as u64;
-            let mut batch = map.batch();
-            batch.delete_batch(map, keys.iter())?;
-            batch.write()?;
-        }
-        Ok(pruned)
+        drain_summary_pages(
+            Self::LOCAL_SUMMARY_PRUNE_BATCH,
+            |limit| {
+                map.safe_iter_with_bounds(Some(0), Some(last_local_summary))
+                    .take(limit)
+                    .map(|row| row.map(|(key, _)| key))
+                    .collect()
+            },
+            |keys| {
+                let mut batch = map.batch();
+                batch.delete_batch(map, keys.iter())?;
+                batch.write()
+            },
+        )
     }
 
     pub fn clear_locally_computed_checkpoints_from(
