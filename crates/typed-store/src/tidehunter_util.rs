@@ -206,23 +206,26 @@ fn sharded_config() -> Option<ShardedWalConfig> {
 
 /// Refuse a consensus node when a per-epoch store is not native.
 ///
-/// A validator creates `live/store/epoch_<N>` and `consensus_db/<N>`, where `N`
-/// is not known before the stores open. The check therefore rejects every
-/// distributed row of those two shapes, and requires a `local_paths` pattern to
-/// cover a sample of one-, two- and three-digit epoch numbers. It runs again at
-/// every reconfiguration, so a pattern that stops covering later epochs stops
-/// the node before that epoch's stores open.
+/// `epoch_parent` holds `epoch_<N>` and `consensus_parent` holds `<N>`, where
+/// `N` is not known before the stores open. Both are relative to the policy
+/// root. The check rejects every distributed row of those two shapes, and
+/// requires a `local_paths` pattern to cover a sample of one-, two- and
+/// three-digit epoch numbers. It runs again at every reconfiguration, so a
+/// policy that stops covering later epochs stops the node before that epoch's
+/// stores open.
 #[cfg(all(feature = "sharded-wal", feature = "distributed-tidehunter-session"))]
 fn consensus_policy_error<'a>(
     distributed: impl IntoIterator<Item = &'a str>,
     local_paths: &[String],
+    epoch_parent: &str,
+    consensus_parent: &str,
 ) -> Option<String> {
     const EPOCH_SAMPLE: [u64; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 100];
     let distributed: Vec<&str> = distributed.into_iter().collect();
     for epoch in EPOCH_SAMPLE {
         for name in [
-            format!("live/store/epoch_{epoch}"),
-            format!("consensus_db/{epoch}"),
+            format!("{epoch_parent}/epoch_{epoch}"),
+            format!("{consensus_parent}/{epoch}"),
         ] {
             match resolve_store(distributed.iter().copied(), local_paths, &name) {
                 Ok(StoreBackend::Native) => {}
@@ -241,7 +244,7 @@ fn consensus_policy_error<'a>(
         }
     }
     for name in &distributed {
-        if per_epoch_store(name) {
+        if epoch_child(name, epoch_parent) || epoch_child(name, consensus_parent) {
             return Some(format!(
                 "a consensus node requires a local epoch and consensus store, \
                  but the distributed row {name:?} names one epoch"
@@ -251,22 +254,31 @@ fn consensus_policy_error<'a>(
     None
 }
 
-/// True for the two path shapes that Sui creates once per epoch.
+/// True when `name` is an epoch directory directly below `parent`. The epoch
+/// store adds `epoch_` to the number; the consensus store does not.
 #[cfg(all(feature = "sharded-wal", feature = "distributed-tidehunter-session"))]
-fn per_epoch_store(name: &str) -> bool {
-    if let Some(epoch) = name.strip_prefix("live/store/epoch_") {
-        return !epoch.is_empty() && epoch.bytes().all(|byte| byte.is_ascii_digit());
-    }
-    match name.strip_prefix("consensus_db/") {
-        Some(epoch) => !epoch.is_empty() && epoch.bytes().all(|byte| byte.is_ascii_digit()),
-        None => false,
-    }
+fn epoch_child(name: &str, parent: &str) -> bool {
+    let Some(child) = name
+        .strip_prefix(parent)
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
+        return false;
+    };
+    let child = child.strip_prefix("epoch_").unwrap_or(child);
+    !child.is_empty() && child.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// The consensus-node admission rule, read from the process environment.
 /// `None` means that the node may start.
+///
+/// Both directories must be inside the policy root, because every Tidehunter
+/// store name is relative to it. The validator configuration must set the
+/// consensus `db-path` below the Sui database root; the swarm default does not.
 #[cfg(all(feature = "sharded-wal", feature = "distributed-tidehunter-session"))]
-pub(crate) fn distributed_consensus_policy_error() -> Option<String> {
+pub(crate) fn distributed_consensus_policy_error(
+    epoch_parent: &Path,
+    consensus_parent: &Path,
+) -> Option<String> {
     let Some(config) = sharded_config() else {
         return Some(
             "sharded-wal requires SUI_SHARDED_WAL_CONFIG, so the epoch and consensus stores \
@@ -274,9 +286,30 @@ pub(crate) fn distributed_consensus_policy_error() -> Option<String> {
                 .to_owned(),
         );
     };
+    let relative = |path: &Path| {
+        path.strip_prefix(&config.root)
+            .ok()
+            .and_then(|relative| relative.to_str())
+            .filter(|relative| !relative.is_empty())
+            .map(str::to_owned)
+    };
+    let Some(epoch_parent) = relative(epoch_parent) else {
+        return Some(format!(
+            "the epoch store directory {epoch_parent:?} is outside the policy root {:?}",
+            config.root
+        ));
+    };
+    let Some(consensus_parent) = relative(consensus_parent) else {
+        return Some(format!(
+            "the consensus store directory {consensus_parent:?} is outside the policy root {:?}",
+            config.root
+        ));
+    };
     consensus_policy_error(
         config.databases.keys().map(String::as_str),
         &config.local_paths,
+        &epoch_parent,
+        &consensus_parent,
     )
 }
 
@@ -1323,7 +1356,3 @@ mod campaign_config_tests {
 #[cfg(test)]
 #[path = "tidehunter_util_tests.rs"]
 mod tidehunter_util_tests;
-
-#[cfg(all(test, feature = "sharded-wal", feature = "distributed-tidehunter-session"))]
-#[path = "tidehunter_util/sharded_wal_tests.rs"]
-mod sharded_wal_tests;

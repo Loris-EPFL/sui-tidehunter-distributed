@@ -501,7 +501,16 @@ impl SuiNode {
         let prometheus_registry = registry_service.default_registry();
         let node_role = config.intended_node_role();
         #[cfg(feature = "distributed-tidehunter-session")]
-        typed_store::validate_distributed_store_policy(node_role.runs_consensus())?;
+        {
+            let consensus_store = config
+                .consensus_config()
+                .map(|consensus| consensus.db_path().to_path_buf());
+            typed_store::validate_distributed_store_policy(
+                node_role.runs_consensus(),
+                &config.db_store_path(),
+                consensus_store.as_deref(),
+            )?;
+        }
 
         info!(node =? config.protocol_public_key(),
             "Initializing sui-node listening on {} with role {:?}", config.network_address, node_role
@@ -668,7 +677,16 @@ impl SuiNode {
         info!("created epoch store");
 
         #[cfg(feature = "distributed-tidehunter-session")]
-        typed_store::validate_distributed_store_policy(epoch_store.node_role().runs_consensus())?;
+        {
+            let consensus_store = config
+                .consensus_config()
+                .map(|consensus| consensus.db_path().to_path_buf());
+            typed_store::validate_distributed_store_policy(
+                epoch_store.node_role().runs_consensus(),
+                &config.db_store_path(),
+                consensus_store.as_deref(),
+            )?;
+        }
 
         replay_log!(
             "Beginning replay run. Epoch: {:?}, Protocol config: {:?}",
@@ -2315,7 +2333,15 @@ impl SuiNode {
 
     #[cfg(feature = "distributed-tidehunter-session")]
     fn validate_distributed_epoch_role(&self, role: NodeRole) -> Result<()> {
-        if let Err(error) = typed_store::validate_distributed_store_policy(role.runs_consensus()) {
+        let consensus_store = self
+            .config
+            .consensus_config()
+            .map(|consensus| consensus.db_path().to_path_buf());
+        if let Err(error) = typed_store::validate_distributed_store_policy(
+            role.runs_consensus(),
+            &self.config.db_store_path(),
+            consensus_store.as_deref(),
+        ) {
             // The reconfiguration task only logs returned errors. Notify the
             // owner to stop all services after the facade rejects the session.
             self.shutdown_channel_tx.send(None).map_err(|_| {

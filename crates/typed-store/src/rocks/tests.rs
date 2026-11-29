@@ -1065,3 +1065,35 @@ async fn test_native_tidehunter_map_is_not_remote() {
         "a native Tidehunter map must not select the distributed prune path"
     );
 }
+
+/// A local epoch or consensus store is a native Tidehunter directory. The
+/// native drop must remove it, and must not run the remote authority drop.
+#[cfg(all(tidehunter, not(feature = "sharded-wal")))]
+#[tokio::test]
+async fn test_safe_drop_db_removes_a_native_tidehunter_directory() {
+    use crate::tidehunter_util::{KeyShapeBuilder, KeyType, ThConfig, add_key_space, open};
+    let directory = tempfile::tempdir().unwrap();
+    let mut builder = KeyShapeBuilder::new();
+    add_key_space(
+        &mut builder,
+        "drop_keys",
+        &ThConfig::new(8, 16, KeyType::uniform(1)),
+    );
+    let (db, _registry_id, sampler) = open(
+        directory.path(),
+        builder.build(),
+        &MetricConf::new("drop_native_th"),
+    );
+    drop(sampler);
+    drop(db);
+    crate::rocks::safe_drop_db(
+        directory.path().to_path_buf(),
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("a closed native Tidehunter directory must drop");
+    assert!(
+        !directory.path().exists(),
+        "a native Tidehunter directory must be removed by the native drop"
+    );
+}

@@ -28,24 +28,40 @@ pub use util::be_fix_int_ser;
 ///
 /// A consensus node keeps its per-epoch epoch store and its per-epoch consensus
 /// store on the local disk. Both are latency-sensitive, and a static remote
-/// namespace document cannot name a directory that changes at every epoch. A
-/// fullnode is not checked.
+/// namespace document cannot name a directory that changes at every epoch.
+/// `epoch_parent` holds `epoch_<N>`; `consensus_parent` holds `<N>`. A fullnode
+/// is not checked.
 ///
 /// # Errors
 ///
-/// Returns `Unsupported` when the policy routes either per-epoch store to the
-/// distributed backend, or when the policy names no backend for it.
+/// Returns `Unsupported` when a consensus node has no consensus store path,
+/// when either directory is outside the policy root, or when the policy routes
+/// either per-epoch store to the distributed backend or to no backend.
 #[cfg(feature = "distributed-tidehunter-session")]
-pub fn validate_distributed_store_policy(runs_consensus: bool) -> std::io::Result<()> {
+pub fn validate_distributed_store_policy(
+    runs_consensus: bool,
+    epoch_parent: &std::path::Path,
+    consensus_parent: Option<&std::path::Path>,
+) -> std::io::Result<()> {
     if !runs_consensus {
         return Ok(());
     }
     #[cfg(feature = "sharded-wal")]
     {
-        if let Some(reason) = tidehunter_util::distributed_consensus_policy_error() {
+        let Some(consensus_parent) = consensus_parent else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "a consensus node requires a consensus store path",
+            ));
+        };
+        if let Some(reason) =
+            tidehunter_util::distributed_consensus_policy_error(epoch_parent, consensus_parent)
+        {
             return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, reason));
         }
     }
+    #[cfg(not(feature = "sharded-wal"))]
+    let _ = (epoch_parent, consensus_parent);
     Ok(())
 }
 
