@@ -361,12 +361,19 @@ fn namespace(path: &Path, root: &Path) -> String {
 }
 
 /// Open one store as native Tidehunter on the node's own disk.
+///
+/// A directory with the remote authority marker is refused. A local-pattern
+/// store and a plain native build take the same check.
 fn open_native_backend(
     path: &Path,
     shape: KeyShape,
     metric_conf: &MetricConf,
     metrics: Arc<Metrics>,
 ) -> Arc<Db> {
+    assert!(
+        !path.join("tcp-database-authority-v1").exists(),
+        "native control cannot open a sharded-wal authority"
+    );
     Db::open_native(path, shape, Arc::new(thdb_config(metric_conf)), metrics)
         .expect("open native Tidehunter database")
 }
@@ -430,10 +437,6 @@ fn open_backend(
         assert!(
             env::var_os("SUI_SHARDED_WAL_CONFIG").is_none(),
             "SUI_SHARDED_WAL_CONFIG requires the sharded-wal feature"
-        );
-        assert!(
-            !path.join("tcp-database-authority-v1").exists(),
-            "native control cannot open a sharded-wal authority"
         );
         open_native_backend(path, shape, metric_conf, metrics)
     }

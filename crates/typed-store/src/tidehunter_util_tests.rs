@@ -328,3 +328,24 @@ fn epoch_child_recognises_only_numeric_epoch_suffixes() {
         "the perpetual store is not per epoch"
     );
 }
+
+/// A native open must refuse a directory that holds a remote authority, in the
+/// plain build and through the local-pattern branch of a sharded-wal build.
+#[cfg(not(feature = "sharded-wal"))]
+#[tokio::test]
+#[should_panic(expected = "native control cannot open a sharded-wal authority")]
+async fn a_native_open_refuses_a_sharded_wal_authority_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("tcp-database-authority-v1"), b"").unwrap();
+    let mut builder = super::KeyShapeBuilder::new();
+    super::add_key_space(
+        &mut builder,
+        "refused",
+        &super::ThConfig::new(8, 16, super::KeyType::uniform(1)),
+    );
+    let _ = super::open(
+        directory.path(),
+        builder.build(),
+        &crate::rocks::MetricConf::new("refuse_native"),
+    );
+}
