@@ -916,9 +916,6 @@ impl CheckpointStore {
             let mut batch = map.batch();
             batch.delete_batch(map, keys.iter())?;
             batch.write()?;
-            if keys.len() < Self::LOCAL_SUMMARY_PRUNE_BATCH {
-                break;
-            }
         }
         Ok(pruned)
     }
