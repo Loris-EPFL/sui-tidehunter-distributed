@@ -851,6 +851,11 @@ impl CheckpointStore {
         self.tables.full_checkpoint_content_v2.get(&seq)
     }
 
+    /// Point deletes of one prune batch. A row is an 8-byte sequence key, so
+    /// this bound stays below the engine's default `storage.batch_limits`
+    /// (65536 operations, 8 MiB) for any configured limit in use.
+    const LOCAL_SUMMARY_PRUNE_BATCH: usize = 4096;
+
     fn prune_local_summaries(&self) -> SuiResult {
         if let Some((last_local_summary, _)) = self
             .tables
@@ -859,6 +864,23 @@ impl CheckpointStore {
             .next()
             .transpose()?
         {
+            // A remote database refuses a range tombstone. Delete the rows below
+            // the last summary in bounded point-delete batches instead. Each
+            // batch is atomic, so a crash leaves a suffix that the next epoch
+            // end deletes again.
+            #[cfg(tidehunter)]
+            if self
+                .tables
+                .locally_computed_checkpoints
+                .is_remote_tidehunter()
+            {
+                let pruned = self.prune_local_summaries_by_point_delete(last_local_summary)?;
+                info!(
+                    pruned,
+                    "Pruned local summaries up to {:?}", last_local_summary
+                );
+                return Ok(());
+            }
             let mut batch = self.tables.locally_computed_checkpoints.batch();
             batch.schedule_delete_range(
                 &self.tables.locally_computed_checkpoints,
@@ -869,6 +891,36 @@ impl CheckpointStore {
             info!("Pruned local summaries up to {:?}", last_local_summary);
         }
         Ok(())
+    }
+
+    /// Deletes every locally computed summary below `last_local_summary`. The
+    /// lower bound is inclusive and the upper bound is exclusive, as the range
+    /// delete is.
+    #[cfg(tidehunter)]
+    fn prune_local_summaries_by_point_delete(
+        &self,
+        last_local_summary: CheckpointSequenceNumber,
+    ) -> SuiResult<u64> {
+        let map = &self.tables.locally_computed_checkpoints;
+        let mut pruned = 0u64;
+        loop {
+            let keys: Vec<_> = map
+                .safe_iter_with_bounds(Some(0), Some(last_local_summary))
+                .take(Self::LOCAL_SUMMARY_PRUNE_BATCH)
+                .map(|row| row.map(|(key, _)| key))
+                .collect::<Result<_, _>>()?;
+            if keys.is_empty() {
+                break;
+            }
+            pruned += keys.len() as u64;
+            let mut batch = map.batch();
+            batch.delete_batch(map, keys.iter())?;
+            batch.write()?;
+            if keys.len() < Self::LOCAL_SUMMARY_PRUNE_BATCH {
+                break;
+            }
+        }
+        Ok(pruned)
     }
 
     pub fn clear_locally_computed_checkpoints_from(

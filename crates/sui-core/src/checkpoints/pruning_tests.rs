@@ -55,3 +55,67 @@ async fn prune_checkpoint_data_without_digests_publishes_the_default_digest() {
         "a batch that pruned no digest must publish the default digest"
     );
 }
+
+/// A remote checkpoint database refuses a range tombstone, so the prune deletes
+/// the summaries below the last one in bounded point-delete batches. The batch
+/// bound is crossed here, so this case covers both the full batch and the short
+/// last batch.
+#[cfg(tidehunter)]
+#[tokio::test]
+async fn prune_local_summaries_by_point_delete_keeps_the_last_summary() {
+    const LAST: CheckpointSequenceNumber = 8_200;
+    let store = CheckpointStore::new_for_tests();
+    let protocol = sui_protocol_config::ProtocolConfig::get_for_max_version_UNSAFE();
+    let contents =
+        sui_types::messages_checkpoint::CheckpointContents::new_with_digests_only_for_tests([
+            sui_types::base_types::ExecutionDigests::new(
+                sui_types::digests::TransactionDigest::random(),
+                sui_types::digests::TransactionEffectsDigest::ZERO,
+            ),
+        ]);
+    let summary = |seq| {
+        sui_types::messages_checkpoint::CheckpointSummary::new(
+            &protocol,
+            0,
+            seq,
+            0,
+            &contents,
+            None,
+            sui_types::gas::GasCostSummary::default(),
+            None,
+            0,
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    let rows: Vec<_> = (1..=CheckpointStore::LOCAL_SUMMARY_PRUNE_BATCH as u64 + 1)
+        .map(|seq| (seq, summary(seq)))
+        .chain(std::iter::once((LAST, summary(LAST))))
+        .collect();
+    let rows_to_prune = rows.len() as u64 - 1;
+    store
+        .tables
+        .locally_computed_checkpoints
+        .multi_insert(rows)
+        .expect("insert the local summaries");
+
+    let pruned = store
+        .prune_local_summaries_by_point_delete(LAST)
+        .expect("point deletes must prune every summary below the last one");
+
+    assert_eq!(
+        pruned, rows_to_prune,
+        "every row below the last summary must be pruned exactly once"
+    );
+    let remaining: Vec<_> = store
+        .tables
+        .locally_computed_checkpoints
+        .safe_iter_with_bounds(None, None)
+        .map(|row| row.expect("read the remaining summaries").0)
+        .collect();
+    assert_eq!(
+        remaining,
+        vec![LAST],
+        "only the last summary must remain after the prune"
+    );
+}
