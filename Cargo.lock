@@ -8392,7 +8392,7 @@ dependencies = [
 [[package]]
 name = "minibytes"
 version = "0.1.0"
-source = "git+https://github.com/Loris-EPFL/tidehunter-distributed?rev=af90af49e24ed80e0937a152f6943e5165b050ac#af90af49e24ed80e0937a152f6943e5165b050ac"
+source = "git+https://github.com/Loris-EPFL/tidehunter-distributed?rev=bfa3d39a83d372953fd65c3a7e830f3695920c80#bfa3d39a83d372953fd65c3a7e830f3695920c80"
 dependencies = [
  "bytes",
  "memmap2 0.7.1",
@@ -18054,7 +18054,7 @@ dependencies = [
 [[package]]
 name = "tidehunter"
 version = "0.1.0"
-source = "git+https://github.com/Loris-EPFL/tidehunter-distributed?rev=af90af49e24ed80e0937a152f6943e5165b050ac#af90af49e24ed80e0937a152f6943e5165b050ac"
+source = "git+https://github.com/Loris-EPFL/tidehunter-distributed?rev=bfa3d39a83d372953fd65c3a7e830f3695920c80#bfa3d39a83d372953fd65c3a7e830f3695920c80"
 dependencies = [
  "arc-swap",
  "bincode 1.3.3",
@@ -18068,7 +18068,7 @@ dependencies = [
  "lru 0.12.5",
  "lz4_flex",
  "memmap2 0.7.1",
- "minibytes 0.1.0 (git+https://github.com/Loris-EPFL/tidehunter-distributed?rev=af90af49e24ed80e0937a152f6943e5165b050ac)",
+ "minibytes 0.1.0 (git+https://github.com/Loris-EPFL/tidehunter-distributed?rev=bfa3d39a83d372953fd65c3a7e830f3695920c80)",
  "parking_lot 0.12.3",
  "prometheus",
  "rand 0.8.5",
@@ -18114,7 +18114,7 @@ dependencies = [
 [[package]]
 name = "tidehunter-fabric"
 version = "0.1.0"
-source = "git+https://github.com/Loris-EPFL/tidehunter-distributed?rev=af90af49e24ed80e0937a152f6943e5165b050ac#af90af49e24ed80e0937a152f6943e5165b050ac"
+source = "git+https://github.com/Loris-EPFL/tidehunter-distributed?rev=bfa3d39a83d372953fd65c3a7e830f3695920c80#bfa3d39a83d372953fd65c3a7e830f3695920c80"
 dependencies = [
  "libc",
  "ofi-libfabric-sys",
@@ -18124,7 +18124,7 @@ dependencies = [
 [[package]]
 name = "tidehunter-sync-core"
 version = "0.1.0"
-source = "git+https://github.com/Loris-EPFL/tidehunter-distributed?rev=af90af49e24ed80e0937a152f6943e5165b050ac#af90af49e24ed80e0937a152f6943e5165b050ac"
+source = "git+https://github.com/Loris-EPFL/tidehunter-distributed?rev=bfa3d39a83d372953fd65c3a7e830f3695920c80#bfa3d39a83d372953fd65c3a7e830f3695920c80"
 
 [[package]]
 name = "tikv-jemalloc-ctl"
@@ -19030,7 +19030,7 @@ dependencies = [
  "tap",
  "tempfile",
  "thiserror 1.0.69",
- "tidehunter 0.1.0 (git+https://github.com/Loris-EPFL/tidehunter-distributed?rev=af90af49e24ed80e0937a152f6943e5165b050ac)",
+ "tidehunter 0.1.0 (git+https://github.com/Loris-EPFL/tidehunter-distributed?rev=bfa3d39a83d372953fd65c3a7e830f3695920c80)",
  "tokio",
  "tracing",
  "typed-store-derive",
