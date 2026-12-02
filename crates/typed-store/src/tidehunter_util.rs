@@ -10,9 +10,7 @@ use serde::de::DeserializeOwned;
 use std::env;
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(not(feature = "sharded-wal"))]
 use tidehunter::compressed_batch::BatchCodec;
-#[cfg(not(feature = "sharded-wal"))]
 use tidehunter::config::Config;
 pub use tidehunter::distributed::sui::Db;
 use tidehunter::distributed::sui::DbIterator;
@@ -75,6 +73,7 @@ pub fn open(
     (db, registry_id, sampler)
 }
 
+#[cfg(feature = "sharded-wal")]
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ShardedWalConfig {
@@ -83,6 +82,124 @@ struct ShardedWalConfig {
         String,
         tidehunter::distributed::remote_db::RemoteDatabaseConfig,
     >,
+}
+
+/// On-disk marker of a coordinated remote database.
+const REMOTE_AUTHORITY_MARKER: &str = "tcp-database-authority-v1";
+/// On-disk marker of a native Tidehunter database.
+#[cfg(feature = "sharded-wal")]
+const NATIVE_SHAPE_MARKER: &str = "shape_v2.yaml";
+
+/// The backend that `SUI_SHARDED_WAL_CONFIG` assigns to one store path.
+#[cfg(feature = "sharded-wal")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StoreBackend {
+    /// Coordinator plus owners, over the network.
+    Distributed,
+    /// Native Tidehunter on the node's own disk.
+    Native,
+}
+
+/// Stores a validator may open on the distributed backend. Everything else it
+/// opens must stay native: the per-epoch stores rotate their directory names,
+/// and the consensus store is replaced every epoch.
+#[cfg(feature = "sharded-wal")]
+const VALIDATOR_DISTRIBUTED_NAMESPACES: [&str; 2] = ["store/perpetual", "checkpoints"];
+
+/// Match a configured namespace against the validator allowlist. The root of
+/// `SUI_SHARDED_WAL_CONFIG` may be the validator's `live` directory or one of
+/// its ancestors; both spellings name the same store.
+#[cfg(feature = "sharded-wal")]
+fn validator_allowed_namespace(name: &str) -> bool {
+    VALIDATOR_DISTRIBUTED_NAMESPACES.contains(&name.strip_prefix("live/").unwrap_or(name))
+}
+
+/// True for per-epoch store names: `store/epoch_<N>`, optionally under `live/`.
+#[cfg(feature = "sharded-wal")]
+fn per_epoch_store(name: &str) -> bool {
+    name.strip_prefix("live/")
+        .unwrap_or(name)
+        .strip_prefix("store/epoch_")
+        .is_some_and(|epoch| !epoch.is_empty() && epoch.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Route one store namespace to its backend.
+///
+/// A namespace named in `databases` is distributed; every other namespace is
+/// native. Whether a per-epoch namespace may be named is a role question, so
+/// [`policy_error`] decides it; routing only follows the document.
+#[cfg(feature = "sharded-wal")]
+fn resolve_backend<'a>(
+    distributed: impl Iterator<Item = &'a str>,
+    name: Option<&str>,
+) -> StoreBackend {
+    let Some(name) = name else {
+        return StoreBackend::Native;
+    };
+    if distributed.into_iter().any(|candidate| candidate == name) {
+        StoreBackend::Distributed
+    } else {
+        StoreBackend::Native
+    }
+}
+
+/// The role rule for a `sharded-wal` build. `None` means that the node may start.
+///
+/// A validator may distribute only the unbounded stores in
+/// [`VALIDATOR_DISTRIBUTED_NAMESPACES`]; its per-epoch store, consensus store and
+/// everything else stay native. The bounded non-consensus checkpoint replay is
+/// the pre-existing accepted role and may still name its per-epoch store: the
+/// replay is static, so the store it names is the last one it opens. A
+/// non-consensus node that distributes stores outside the allowlist without a
+/// bound is refused.
+#[cfg(feature = "sharded-wal")]
+pub(crate) fn policy_error<'a>(
+    distributed: impl IntoIterator<Item = &'a str>,
+    runs_consensus: bool,
+    bounded_replay: bool,
+) -> Option<String> {
+    let distributed: Vec<&str> = distributed.into_iter().collect();
+    if runs_consensus && let Some(name) = distributed.iter().find(|name| per_epoch_store(name)) {
+        return Some(format!(
+            "a consensus node requires a local per-epoch store, but {name:?} is distributed: \
+             owner WAL reclaim on epoch drop is not implemented"
+        ));
+    }
+    let outside: Vec<&str> = distributed
+        .into_iter()
+        .filter(|name| !validator_allowed_namespace(name))
+        .collect();
+    if outside.is_empty() {
+        return None;
+    }
+    if runs_consensus {
+        return Some(format!(
+            "a consensus node may distribute only {VALIDATOR_DISTRIBUTED_NAMESPACES:?}, \
+             but {outside:?} are remote"
+        ));
+    }
+    (!bounded_replay).then(|| {
+        format!(
+            "distributing {outside:?} outside {VALIDATOR_DISTRIBUTED_NAMESPACES:?} requires \
+             a bounded checkpoint replay"
+        )
+    })
+}
+
+/// [`policy_error`] read from the process environment.
+#[cfg(feature = "sharded-wal")]
+pub(crate) fn distributed_policy_error(
+    runs_consensus: bool,
+    bounded_replay: bool,
+) -> Option<String> {
+    let Some(config) = sharded_config() else {
+        return Some("sharded-wal requires SUI_SHARDED_WAL_CONFIG".to_owned());
+    };
+    policy_error(
+        config.databases.keys().map(String::as_str),
+        runs_consensus,
+        bounded_replay,
+    )
 }
 
 #[cfg(feature = "sharded-wal")]
@@ -101,17 +218,70 @@ fn configured_root() -> Option<std::path::PathBuf> {
     env::var_os("SUI_SHARDED_WAL_ROOT").map(Into::into)
 }
 
-fn namespace(path: &Path, root: &Path) -> String {
+/// The store path relative to the configured root, or `None` when the store is
+/// outside that root and therefore cannot be named by the document.
+fn namespace(path: &Path, root: &Path) -> Option<String> {
     let root = root.canonicalize().expect("canonicalize Sui database root");
     let path = path.canonicalize().expect("canonicalize Sui database path");
-    let relative = path
-        .strip_prefix(root)
-        .expect("Tidehunter DB outside configured Sui root");
+    let relative = path.strip_prefix(root).ok()?;
     assert!(
         !relative.as_os_str().is_empty(),
         "DB namespace must not be empty"
     );
-    relative.to_str().expect("UTF-8 DB namespace").to_owned()
+    Some(relative.to_str().expect("UTF-8 DB namespace").to_owned())
+}
+
+/// Refuse a directory that already holds a remote authority for a native open:
+/// a store never changes backend without a coordinated migration.
+fn assert_native_directory(path: &Path) {
+    assert!(
+        !path.join(REMOTE_AUTHORITY_MARKER).exists(),
+        "native control cannot open a sharded-wal authority"
+    );
+}
+
+/// Refuse a directory that already holds a native shape registry for a remote
+/// open, so a remote namespace can never reuse a native database's directory.
+#[cfg(feature = "sharded-wal")]
+fn assert_remote_directory(path: &Path) {
+    assert!(
+        !path.join(NATIVE_SHAPE_MARKER).exists(),
+        "sharded-wal cannot open a native Tidehunter database"
+    );
+}
+
+/// Open one store as native Tidehunter on the node's own disk.
+fn open_native_backend(
+    path: &Path,
+    shape: KeyShape,
+    metric_conf: &MetricConf,
+    metrics: Arc<Metrics>,
+) -> Arc<Db> {
+    assert_native_directory(path);
+    Db::open_native(path, shape, Arc::new(thdb_config(metric_conf)), metrics)
+        .expect("open native Tidehunter database")
+}
+
+/// Open one store as a coordinated remote database.
+///
+/// The caller's registry is handed to the engine so the coordinator's index,
+/// read and flusher counters land beside the adapter gauges instead of in a
+/// registry this process never scrapes. A document that disables the
+/// coordinator counters keeps the engine's own disabled registry.
+#[cfg(feature = "sharded-wal")]
+fn open_remote_backend(
+    path: &Path,
+    shape: KeyShape,
+    remote: tidehunter::distributed::remote_db::RemoteDatabaseConfig,
+    metrics: Arc<Metrics>,
+) -> Arc<Db> {
+    assert_remote_directory(path);
+    if remote.index.metrics_enabled {
+        Db::open_remote_with_metrics(path, shape, remote, metrics)
+    } else {
+        Db::open_remote(path, shape, remote)
+    }
+    .expect("open sharded-wal Sui database")
 }
 
 fn open_backend(
@@ -125,13 +295,19 @@ fn open_backend(
         let config = sharded_config()
             .expect("sharded-wal requires SUI_SHARDED_WAL_CONFIG; native fallback is forbidden");
         let name = namespace(path, &config.root);
+        let backend = resolve_backend(config.databases.keys().map(String::as_str), name.as_deref());
+        if backend == StoreBackend::Native {
+            return open_native_backend(path, shape, metric_conf, metrics);
+        }
+        let name = name
+            .as_deref()
+            .expect("a distributed store has a configured namespace");
         let remote = config
             .databases
-            .get(&name)
-            .unwrap_or_else(|| panic!("missing exact sharded-wal namespace {name:?}"))
+            .get(name)
+            .expect("the policy resolved this name to the distributed map")
             .clone();
-        let _ = (metric_conf, metrics);
-        Db::open_remote(path, shape, remote).expect("open sharded-wal Sui database")
+        open_remote_backend(path, shape, remote, metrics)
     }
     #[cfg(not(feature = "sharded-wal"))]
     {
@@ -139,12 +315,7 @@ fn open_backend(
             env::var_os("SUI_SHARDED_WAL_CONFIG").is_none(),
             "SUI_SHARDED_WAL_CONFIG requires the sharded-wal feature"
         );
-        assert!(
-            !path.join("tcp-database-authority-v1").exists(),
-            "native control cannot open a sharded-wal authority"
-        );
-        Db::open_native(path, shape, Arc::new(thdb_config(metric_conf)), metrics)
-            .expect("open native Tidehunter database")
+        open_native_backend(path, shape, metric_conf, metrics)
     }
 }
 
@@ -154,7 +325,11 @@ fn export_schema(path: &Path, db: &Db) {
     };
     let root = configured_root()
         .expect("schema export requires SUI_SHARDED_WAL_ROOT or remote config root");
-    let name = namespace(path, &root);
+    // A store outside the configured root has no namespace in the document, so
+    // there is no schema for it to export.
+    let Some(name) = namespace(path, &root) else {
+        return;
+    };
     let output = std::path::PathBuf::from(output).join(&name);
     std::fs::create_dir_all(&output).expect("create schema output directory");
     std::fs::write(
@@ -424,7 +599,11 @@ fn register_remote_metrics(
     path: &Path,
 ) -> AdapterMetricsSampler {
     let root = configured_root();
-    let name = root.map_or_else(|| path.display().to_string(), |root| namespace(path, &root));
+    // A store outside the configured root has no namespace in the document; it
+    // is named by its path, never by a panic.
+    let name = root
+        .and_then(|root| namespace(path, &root))
+        .unwrap_or_else(|| path.display().to_string());
     let values = prometheus::IntGaugeVec::new(
         prometheus::Opts::new(
             "tidehunter_adapter",
@@ -598,7 +777,6 @@ pub fn default_max_dirty_keys() -> usize {
     parse_env_usize("TH_DEFAULT_MAX_DIRTY_KEYS", 1).unwrap_or(1024)
 }
 
-#[cfg(not(feature = "sharded-wal"))]
 fn thdb_config(metric_conf: &MetricConf) -> Config {
     let frag_size = if let Ok(frag_size) = env::var("TH_FRAG_SIZE") {
         let frag_size = frag_size.parse().expect("Failed to parse TH_FRAG_SIZE");
