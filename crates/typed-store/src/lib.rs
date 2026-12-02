@@ -24,17 +24,42 @@ pub use rocks::init_write_sync;
 pub use typed_store_error::TypedStoreError;
 pub use util::be_fix_int_ser;
 
-/// TEST-ONLY handshake before opening an experimental distributed storage session.
+/// Refuse a node at start when its distributed store policy cannot serve its role.
+///
+/// A validator may keep only its unbounded stores on the distributed backend:
+/// `store/perpetual` and `checkpoints`. Its per-epoch store rotates its
+/// directory name, and its consensus store is replaced every epoch; both stay
+/// native. A non-consensus node that distributes stores outside that allowlist
+/// is the pre-existing bounded replay role: it may name the per-epoch store it
+/// opens, but only with a bounded checkpoint replay, because the static
+/// namespace document cannot name the next epoch's store.
+///
+/// # Errors
+///
+/// Returns `Unsupported` when `sharded-wal` is compiled without Tidehunter, when
+/// a distributed config is missing, or when the remote placement violates the
+/// rule above.
 #[cfg(feature = "distributed-tidehunter-session")]
 pub fn validate_distributed_node_role(
     runs_consensus: bool,
     bounded_replay: bool,
 ) -> std::io::Result<()> {
-    if cfg!(feature = "sharded-wal") && (!cfg!(tidehunter) || runs_consensus || !bounded_replay) {
+    if cfg!(feature = "sharded-wal") && !cfg!(tidehunter) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "sharded-wal requires USE_TIDEHUNTER and bounded non-consensus checkpoint replay",
+            "sharded-wal requires USE_TIDEHUNTER",
         ));
+    }
+    #[cfg(not(feature = "sharded-wal"))]
+    {
+        // Without the feature every store is native, so neither argument
+        // changes the decision.
+        let _ = (runs_consensus, bounded_replay);
+    }
+    #[cfg(all(feature = "sharded-wal", tidehunter))]
+    if let Some(reason) = tidehunter_util::distributed_policy_error(runs_consensus, bounded_replay)
+    {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, reason));
     }
     Ok(())
 }
@@ -152,3 +177,7 @@ pub(crate) enum StorageType {
 /// //     bad_field: u32,
 /// // #}
 pub use typed_store_derive::DBMapUtils;
+
+#[cfg(all(test, feature = "sharded-wal", tidehunter))]
+#[path = "lib_tests.rs"]
+mod gate_tests;
