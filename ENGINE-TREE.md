@@ -1,9 +1,9 @@
 # Engine source used by the Sui TPS fork
 
 `crates/typed-store/Cargo.toml` pins the distributed engine by git:
-`Loris-EPFL/tidehunter-distributed@bfa3d39a83d372953fd65c3a7e830f3695920c80`
-(branch `wave3/37-copy-lanes`), feature `experimental-distributed`. Earlier
-pins: `af90af49` (branch `wave3/29-harness-modes`), `9076518cb9e166e41b382d41bcc644db94aa332b`.
+`Loris-EPFL/tidehunter-distributed@2a2a8b781a1b79d5af17c2a52ad5c2fbdce12004`
+(branch `wave3/41-read-park`), feature `experimental-distributed`. Earlier
+pins: `bfa3d39a` (branch `wave3/37-copy-lanes`), `af90af49` (branch `wave3/29-harness-modes`), `9076518cb9e166e41b382d41bcc644db94aa332b`.
 
 The measured binaries below were built while the dependency was a local path
 to the integration tree recorded in this section, not from the git pin. That
