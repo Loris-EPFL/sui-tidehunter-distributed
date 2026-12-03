@@ -842,6 +842,12 @@ fn thdb_config(metric_conf: &MetricConf) -> Config {
     let index_blob_cache_bytes = (index_blob_cache_bytes > 0).then_some(index_blob_cache_bytes);
     let mut config = Config {
         frag_size,
+        // The WAL file size must be a multiple of the fragment size
+        // (`WalLayout::assert_layout`). Expose the engine default so both the
+        // native and distributed arms can pin the same value.
+        wal_file_size: parse_env_usize("TH_WAL_FILE_SIZE", 1)
+            .map(|value| value as u64)
+            .unwrap_or(default_config.wal_file_size),
         // run snapshot every 8 Gb written to wal
         snapshot_written_bytes: parse_env_usize("TH_SNAPSHOT_WRITTEN_BYTES", 1)
             .unwrap_or(8 * 1024 * 1024 * 1024) as u64,
