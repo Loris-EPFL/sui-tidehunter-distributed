@@ -537,10 +537,44 @@ impl SuiNode {
         ));
 
         let pruner_watermarks = Arc::new(PrunerWatermarks::default());
-        let checkpoint_store = CheckpointStore::new(
-            &config.db_path().join("checkpoints"),
-            pruner_watermarks.clone(),
-        );
+        // By default, only enable write stall on nodes that run consensus.
+        let enable_write_stall = config
+            .enable_db_write_stall
+            .unwrap_or(node_role.runs_consensus());
+        // The tidehunter objects compactor retains only the latest version per
+        // ObjectID and is mutually exclusive with the object pruner. Enable it
+        // for validators (which always disable the pruner), and also for any
+        // node configured with `num_epochs_to_retain = 0` — that aggressive
+        // setting is what the compactor replaces. The pruner is force-disabled
+        // in `AuthorityStorePruner::new` whenever this is true.
+        let enable_objects_compactor = node_role.is_validator()
+            || config.authority_store_pruning_config.num_epochs_to_retain == 0;
+        let perpetual_tables_options = AuthorityPerpetualTablesOptions {
+            enable_write_stall,
+            enable_objects_compactor,
+        };
+        // The checkpoint and perpetual stores are independent remote stores;
+        // open them concurrently and propagate a failure from either.
+        let checkpoint_dir = config.db_path().join("checkpoints");
+        let store_dir = config.db_store_path();
+        let (checkpoint_store, perpetual_tables) = std::thread::scope(|scope| {
+            let checkpoint_watermarks = pruner_watermarks.clone();
+            let checkpoint = scope.spawn(move || {
+                CheckpointStore::new(&checkpoint_dir, checkpoint_watermarks)
+            });
+            let epoch_watermark = pruner_watermarks.epoch_id.clone();
+            let perpetual = scope.spawn(move || {
+                AuthorityPerpetualTables::open(
+                    &store_dir,
+                    Some(perpetual_tables_options),
+                    Some(epoch_watermark),
+                )
+            });
+            (
+                checkpoint.join().expect("checkpoint store open failed"),
+                Arc::new(perpetual.join().expect("perpetual store open failed")),
+            )
+        });
         let checkpoint_metrics = CheckpointMetrics::new(&registry_service.default_registry());
 
         #[allow(unused_mut)]
@@ -567,27 +601,6 @@ impl SuiNode {
             .await?;
         }
 
-        // By default, only enable write stall on nodes that run consensus.
-        let enable_write_stall = config
-            .enable_db_write_stall
-            .unwrap_or(node_role.runs_consensus());
-        // The tidehunter objects compactor retains only the latest version per
-        // ObjectID and is mutually exclusive with the object pruner. Enable it
-        // for validators (which always disable the pruner), and also for any
-        // node configured with `num_epochs_to_retain = 0` — that aggressive
-        // setting is what the compactor replaces. The pruner is force-disabled
-        // in `AuthorityStorePruner::new` whenever this is true.
-        let enable_objects_compactor = node_role.is_validator()
-            || config.authority_store_pruning_config.num_epochs_to_retain == 0;
-        let perpetual_tables_options = AuthorityPerpetualTablesOptions {
-            enable_write_stall,
-            enable_objects_compactor,
-        };
-        let perpetual_tables = Arc::new(AuthorityPerpetualTables::open(
-            &config.db_store_path(),
-            Some(perpetual_tables_options),
-            Some(pruner_watermarks.epoch_id.clone()),
-        ));
         let is_genesis = perpetual_tables
             .database_is_empty()
             .expect("Database read should not fail at init.");

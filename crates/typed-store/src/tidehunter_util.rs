@@ -70,6 +70,8 @@ pub fn open(
     db.set_native_write_profile_limit(native_write_profile_limit);
     export_schema(path, &db);
     let sampler = register_remote_metrics(&registry, &db, path);
+    db.register_nvmeof_metrics(&registry)
+        .expect("failed to register tidehunter nvmeof metrics");
     (db, registry_id, sampler)
 }
 

@@ -297,7 +297,10 @@ impl CheckpointStoreTables {
                     true,
                 )),
             ),
-            ("certified_checkpoints", config_u64.clone()),
+            (
+                "certified_checkpoints",
+                config_u64.clone().with_value_cache_size(4096),
+            ),
             (
                 "checkpoint_by_digest",
                 digest_config.clone().with_config(apply_relocation_filter(
