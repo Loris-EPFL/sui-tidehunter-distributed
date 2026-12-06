@@ -70,8 +70,12 @@ pub fn open(
     db.set_native_write_profile_limit(native_write_profile_limit);
     export_schema(path, &db);
     let sampler = register_remote_metrics(&registry, &db, path);
-    db.register_nvmeof_metrics(&registry)
-        .expect("failed to register tidehunter nvmeof metrics");
+    // The NVMe-oF live metrics belong to the remote backend; a native store
+    // has no live target to register.
+    if db.native().is_none() {
+        db.register_nvmeof_metrics(&registry)
+            .expect("failed to register tidehunter nvmeof metrics");
+    }
     (db, registry_id, sampler)
 }
 
@@ -1038,6 +1042,11 @@ impl ThConfig {
 
     pub fn with_config(mut self, config: KeySpaceConfig) -> Self {
         self.config = config;
+        self
+    }
+
+    pub fn with_value_cache_size(mut self, size: usize) -> Self {
+        self.config = self.config.with_value_cache_size(size);
         self
     }
 }

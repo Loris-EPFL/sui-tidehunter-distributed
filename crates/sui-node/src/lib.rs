@@ -557,13 +557,20 @@ impl SuiNode {
         // open them concurrently and propagate a failure from either.
         let checkpoint_dir = config.db_path().join("checkpoints");
         let store_dir = config.db_store_path();
+        // The store-open path spawns sampling tasks; give the open threads the
+        // node runtime context so those tasks have a runtime to run on.
+        let runtime_handle = tokio::runtime::Handle::current();
+        let checkpoint_handle = runtime_handle.clone();
+        let perpetual_handle = runtime_handle.clone();
         let (checkpoint_store, perpetual_tables) = std::thread::scope(|scope| {
             let checkpoint_watermarks = pruner_watermarks.clone();
             let checkpoint = scope.spawn(move || {
+                let _runtime_guard = checkpoint_handle.enter();
                 CheckpointStore::new(&checkpoint_dir, checkpoint_watermarks)
             });
             let epoch_watermark = pruner_watermarks.epoch_id.clone();
             let perpetual = scope.spawn(move || {
+                let _runtime_guard = perpetual_handle.enter();
                 AuthorityPerpetualTables::open(
                     &store_dir,
                     Some(perpetual_tables_options),
