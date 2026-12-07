@@ -149,3 +149,29 @@ fn a_remote_open_refuses_a_native_directory() {
     std::fs::write(directory.join(NATIVE_SHAPE_MARKER), b"").expect("write native shape marker");
     assert_remote_directory(&directory);
 }
+
+#[cfg(feature = "sharded-wal")]
+#[test]
+fn only_entries_stating_an_index_section_are_recorded() {
+    let document = serde_json::json!({
+        "root": "/live",
+        "databases": {
+            "live/store/perpetual": {"storage": {"partitions": [0]}},
+            "live/checkpoints": {"index": {"frag_size": 1024}, "storage": {"partitions": [0]}},
+        },
+    });
+    let stated = stated_index_names(&document);
+    assert_eq!(
+        stated.len(),
+        1,
+        "exactly one entry states an index section: {stated:?}"
+    );
+    assert!(
+        stated.contains("live/checkpoints"),
+        "the stated entry is recorded: {stated:?}"
+    );
+    assert!(
+        !stated.contains("live/store/perpetual"),
+        "an unstated entry is not recorded: {stated:?}"
+    );
+}
