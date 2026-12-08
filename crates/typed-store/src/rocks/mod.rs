@@ -49,7 +49,7 @@ use std::{
 use std::{collections::HashSet, ffi::CStr};
 use sui_macros::{fail_point, nondeterministic};
 #[cfg(tidehunter)]
-use tidehunter::{distributed::sui::Db as TideHunterDb, key_shape::KeySpace};
+use tidehunter::{distributed::Db as TideHunterDb, key_shape::KeySpace};
 use tokio::sync::oneshot;
 use tracing::{debug, error, instrument, warn};
 
@@ -1381,7 +1381,7 @@ pub enum StorageWriteBatch {
     Rocks(rocksdb::WriteBatch),
     InMemory(InMemoryBatch),
     #[cfg(tidehunter)]
-    TideHunter(tidehunter::distributed::sui::WriteBatch),
+    TideHunter(tidehunter::distributed::db::WriteBatch),
 }
 
 /// Flat-buffer entry header. All byte data (cf_name, key, value) is stored

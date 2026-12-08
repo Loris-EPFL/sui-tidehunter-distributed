@@ -12,8 +12,8 @@ use std::path::Path;
 use std::sync::Arc;
 use tidehunter::compressed_batch::BatchCodec;
 use tidehunter::config::Config;
-pub use tidehunter::distributed::sui::Db;
-use tidehunter::distributed::sui::DbIterator;
+pub use tidehunter::distributed::Db;
+use tidehunter::distributed::DbIterator;
 use tidehunter::key_shape::KeyShape;
 use tidehunter::metrics::Metrics;
 pub use tidehunter::{
@@ -88,6 +88,27 @@ struct ShardedWalConfig {
         String,
         tidehunter::distributed::remote_db::RemoteDatabaseConfig,
     >,
+    /// The database names whose raw document entry states an `index` section.
+    /// Filled at parse time from the raw JSON; never deserialized.
+    #[serde(skip)]
+    stated_index: std::collections::BTreeSet<String>,
+}
+
+/// The database names whose raw `SUI_SHARDED_WAL_CONFIG` entry states an
+/// `index` section.
+#[cfg(feature = "sharded-wal")]
+fn stated_index_names(document: &serde_json::Value) -> std::collections::BTreeSet<String> {
+    document
+        .get("databases")
+        .and_then(serde_json::Value::as_object)
+        .map(|databases| {
+            databases
+                .iter()
+                .filter(|(_, entry)| entry.get("index").is_some())
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// On-disk marker of a coordinated remote database.
@@ -212,7 +233,13 @@ pub(crate) fn distributed_policy_error(
 fn sharded_config() -> Option<ShardedWalConfig> {
     env::var_os("SUI_SHARDED_WAL_CONFIG").map(|path| {
         let bytes = std::fs::read(path).expect("read SUI_SHARDED_WAL_CONFIG");
-        serde_json::from_slice(&bytes).expect("parse SUI_SHARDED_WAL_CONFIG")
+        let document: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("parse SUI_SHARDED_WAL_CONFIG");
+        let stated_index = stated_index_names(&document);
+        let mut config: ShardedWalConfig =
+            serde_json::from_value(document).expect("parse SUI_SHARDED_WAL_CONFIG");
+        config.stated_index = stated_index;
+        config
     })
 }
 
@@ -313,6 +340,14 @@ fn open_backend(
             .get(name)
             .expect("the policy resolved this name to the distributed map")
             .clone();
+        // The engine's index default is the neutral native rows now. An entry
+        // that states no `index` section takes the node's resolved native rows,
+        // exactly as its native open would use them; a stated section wins.
+        let remote = if config.stated_index.contains(name) {
+            remote
+        } else {
+            remote.with_native_index(&thdb_config(metric_conf))
+        };
         open_remote_backend(path, shape, remote, metrics)
     }
     #[cfg(not(feature = "sharded-wal"))]
