@@ -641,38 +641,39 @@ impl AuthorityStore {
         perpetual_db: Arc<AuthorityPerpetualTables>,
         objects: Vec<LiveObject>,
     ) -> SuiResult<()> {
-        let mut batch = perpetual_db.objects.batch();
-        let mut written = 0usize;
-        const MAX_BATCH_SIZE: usize = 100_000;
-        for object in objects {
-            match object {
-                LiveObject::Normal(object) => {
-                    let object_key = ObjectKey::from(object.compute_object_reference());
-                    let store_object_wrapper = get_store_object(object);
-                    batch.insert_batch(
-                        &perpetual_db.objects,
-                        std::iter::once((object_key, store_object_wrapper)),
-                    )?;
+        let limits = ObjectBatchLimits::new(perpetual_db.objects.batch_write_limits());
+        let db = &perpetual_db;
+        insert_objects_with_limits(
+            objects,
+            limits,
+            || db.objects.batch(),
+            |batch, object| {
+                match object {
+                    LiveObject::Normal(object) => {
+                        let object_key = ObjectKey::from(object.compute_object_reference());
+                        let store_object_wrapper = get_store_object(object);
+                        batch.insert_batch(
+                            &db.objects,
+                            std::iter::once((object_key, store_object_wrapper)),
+                        )?;
+                    }
+                    LiveObject::Wrapped(object_key) => {
+                        batch.insert_batch(
+                            &db.objects,
+                            std::iter::once::<(ObjectKey, StoreObjectWrapper)>((
+                                object_key,
+                                StoreObject::Wrapped.into(),
+                            )),
+                        )?;
+                    }
                 }
-                LiveObject::Wrapped(object_key) => {
-                    batch.insert_batch(
-                        &perpetual_db.objects,
-                        std::iter::once::<(ObjectKey, StoreObjectWrapper)>((
-                            object_key,
-                            StoreObject::Wrapped.into(),
-                        )),
-                    )?;
-                }
-            }
-            written += 1;
-            if written > MAX_BATCH_SIZE {
+                Ok(())
+            },
+            |batch, _written| {
                 batch.write()?;
-                batch = perpetual_db.objects.batch();
-                written = 0;
-            }
-        }
-        batch.write()?;
-        Ok(())
+                Ok(())
+            },
+        )
     }
 
     pub fn set_epoch_start_configuration(
@@ -1487,3 +1488,177 @@ pub struct LockDetailsV1Deprecated {
 
 #[cfg(test)]
 pub type LockDetailsDeprecated = LockDetailsV1Deprecated;
+
+fn insert_objects_with_limits(
+    objects: Vec<LiveObject>,
+    limits: ObjectBatchLimits,
+    mut make_batch: impl FnMut() -> DBBatch,
+    mut insert_object: impl FnMut(&mut DBBatch, LiveObject) -> SuiResult<()>,
+    mut flush_batch: impl FnMut(DBBatch, usize) -> SuiResult<()>,
+) -> SuiResult<()> {
+    let mut batch = make_batch();
+    let mut written = 0usize;
+    for object in objects {
+        insert_object(&mut batch, object)?;
+        written += 1;
+        if limits.should_flush(written, batch.size_in_bytes()) {
+            flush_batch(batch, written)?;
+            batch = make_batch();
+            written = 0;
+        }
+    }
+    if written > 0 {
+        flush_batch(batch, written)?;
+    }
+    Ok(())
+}
+
+/// Flush policy for bulk restore batches. Distributed backends validate every
+/// batch against the configured operation and encoded-byte bounds; local
+/// backends keep the historical operation-only bound.
+#[derive(Clone, Copy)]
+pub(crate) struct ObjectBatchLimits {
+    max_operations: usize,
+    max_encoded_bytes: Option<usize>,
+    reserve_bytes: usize,
+}
+
+impl ObjectBatchLimits {
+    const NATIVE_MAX_OPERATIONS: usize = 100_000;
+    /// Covers one protocol-maximum object (`max_move_object_size`, 250 KiB)
+    /// plus fixed batch header slack.
+    const OBJECT_HEADROOM: usize = 512 * 1024;
+    const FIXED_HEADER_HEADROOM: usize = 4096;
+    /// Per-mutation WAL record and batch member header slack.
+    const PER_MUTATION_HEADROOM: usize = 64;
+
+    pub(crate) fn new(remote_limits: Option<(usize, usize)>) -> Self {
+        match remote_limits {
+            Some((max_operations, max_encoded_bytes)) => Self {
+                max_operations: max_operations.min(Self::NATIVE_MAX_OPERATIONS),
+                max_encoded_bytes: Some(max_encoded_bytes),
+                reserve_bytes: Self::OBJECT_HEADROOM + Self::FIXED_HEADER_HEADROOM,
+            },
+            None => Self {
+                max_operations: Self::NATIVE_MAX_OPERATIONS,
+                max_encoded_bytes: None,
+                reserve_bytes: 0,
+            },
+        }
+    }
+
+    pub(crate) fn should_flush(&self, operations: usize, payload_bytes: usize) -> bool {
+        if operations >= self.max_operations {
+            return true;
+        }
+        self.max_encoded_bytes.is_some_and(|limit| {
+            payload_bytes
+                .saturating_add(operations.saturating_mul(Self::PER_MUTATION_HEADROOM))
+                .saturating_add(self.reserve_bytes)
+                >= limit
+        })
+    }
+}
+
+#[cfg(test)]
+mod restore_object_batch_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use sui_types::base_types::ObjectID;
+    use sui_types::object::Object;
+    use tempfile::tempdir;
+
+    fn live_objects(count: usize) -> Vec<LiveObject> {
+        (0..count)
+            .map(|_| LiveObject::Normal(Object::immutable_with_id_for_testing(ObjectID::random())))
+            .collect()
+    }
+
+    fn insert_and_record(
+        db: &Arc<AuthorityPerpetualTables>,
+        objects: Vec<LiveObject>,
+        limits: ObjectBatchLimits,
+    ) -> Vec<(usize, usize)> {
+        let mut batches = Vec::new();
+        insert_objects_with_limits(
+            objects,
+            limits,
+            || db.objects.batch(),
+            |batch, object| {
+                match object {
+                    LiveObject::Normal(object) => {
+                        let object_key = ObjectKey::from(object.compute_object_reference());
+                        let store_object_wrapper = get_store_object(object);
+                        batch.insert_batch(
+                            &db.objects,
+                            std::iter::once((object_key, store_object_wrapper)),
+                        )?;
+                    }
+                    LiveObject::Wrapped(object_key) => {
+                        batch.insert_batch(
+                            &db.objects,
+                            std::iter::once::<(ObjectKey, StoreObjectWrapper)>((
+                                object_key,
+                                StoreObject::Wrapped.into(),
+                            )),
+                        )?;
+                    }
+                }
+                Ok(())
+            },
+            |batch, written| {
+                let bytes = batch.size_in_bytes();
+                batch.write()?;
+                batches.push((written, bytes));
+                Ok(())
+            },
+        )
+        .expect("insert objects");
+        batches
+    }
+
+    fn assert_all_live(db: &AuthorityPerpetualTables, objects: &[LiveObject]) {
+        let expected: HashSet<_> = objects.iter().map(|o| o.object_reference()).collect();
+        let actual: HashSet<_> = db
+            .iter_live_object_set(true)
+            .map(|o| o.object_reference())
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn object_batches_respect_operation_limit() {
+        let directory = tempdir().unwrap();
+        let db = Arc::new(AuthorityPerpetualTables::open(directory.path(), None, None));
+        let objects = live_objects(11);
+        let limits = ObjectBatchLimits {
+            max_operations: 3,
+            max_encoded_bytes: Some(8 * 1024),
+            reserve_bytes: 1024,
+        };
+        let batches = insert_and_record(&db, objects.clone(), limits);
+        assert_eq!(batches.len(), 4);
+        assert!(batches.iter().all(|(ops, _)| *ops <= 3));
+        assert!(batches.iter().all(|(_, bytes)| *bytes < 8 * 1024));
+        assert_all_live(&db, &objects);
+    }
+
+    #[tokio::test]
+    async fn object_batches_respect_encoded_byte_limit() {
+        let directory = tempdir().unwrap();
+        let db = Arc::new(AuthorityPerpetualTables::open(directory.path(), None, None));
+        let objects = live_objects(17);
+        let limits = ObjectBatchLimits {
+            max_operations: 100,
+            max_encoded_bytes: Some(2 * 1024),
+            reserve_bytes: 1024,
+        };
+        let batches = insert_and_record(&db, objects.clone(), limits);
+        assert!(batches.len() > 1);
+        assert!(batches.iter().all(|(ops, _)| *ops < 100));
+        assert!(batches.iter().all(|(ops, bytes)| {
+            bytes.saturating_add(ops * 64).saturating_add(256) <= 2 * 1024
+        }));
+        assert_all_live(&db, &objects);
+    }
+}

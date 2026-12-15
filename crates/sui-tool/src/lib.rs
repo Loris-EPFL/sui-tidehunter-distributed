@@ -76,6 +76,10 @@ mod formal_snapshot_util;
 #[cfg(all(feature = "tideconsole", not(windows)))]
 pub mod tideconsole_cmd;
 
+fn distributed_restore_enabled() -> bool {
+    cfg!(all(tidehunter, feature = "sharded-wal"))
+}
+
 #[derive(
     Clone, Serialize, Deserialize, Debug, PartialEq, Copy, PartialOrd, Ord, Eq, ValueEnum, Default,
 )]
@@ -804,10 +808,46 @@ pub async fn download_formal_snapshot(
     m.println(&msg).unwrap();
     info!("{}", msg);
 
-    let path = path.join("staging").to_path_buf();
-    if path.exists() {
-        fs::remove_dir_all(path.clone())?;
+    let distributed = distributed_restore_enabled();
+    if distributed && std::env::var_os("SUI_SHARDED_WAL_CONFIG").is_none() {
+        return Err(anyhow!(
+            "sharded-wal formal snapshot restore requires SUI_SHARDED_WAL_CONFIG"
+        ));
     }
+    let path = if distributed {
+        // Distributed backends resolve the namespace from the database path and
+        // bind owner data to the namespace's configured database identity. Write
+        // the node's final `live/...` namespaces directly instead of staging and
+        // renaming, which would not match the node's configuration. The operator
+        // restores into a fresh distributed deployment.
+        let live = path.join("live");
+        if live.exists() {
+            let mut entries = fs::read_dir(&live).map_err(|error| {
+                anyhow!(
+                    "cannot inspect distributed live directory {}: {error}",
+                    live.display()
+                )
+            })?;
+            if entries.next().is_some() {
+                return Err(anyhow!(
+                    "distributed formal snapshot restore refuses a non-empty live directory {}. \
+                     Move or remove it and restore into a fresh distributed deployment.",
+                    live.display()
+                ));
+            }
+        }
+        println!(
+            "Distributed Tidehunter restore writes directly to live namespaces under {}",
+            live.display()
+        );
+        live
+    } else {
+        let staging = path.join("staging");
+        if staging.exists() {
+            fs::remove_dir_all(&staging)?;
+        }
+        staging
+    };
 
     // Start prometheus server so that we can serve metrics during snapshot download
     let metrics_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), metrics_port);
@@ -1055,15 +1095,23 @@ pub async fn download_formal_snapshot(
     #[cfg(tidehunter)]
     {
         perpetual_db.force_rebuild_control_region()?;
-        // The tidehunter Db spawns background threads (periodic snapshot, relocator,
-        // flusher pool, etc.) that own file handles inside the staging directory.
-        // Wait for them to exit before renaming staging -> live, otherwise a
-        // periodic timer could try to open a new file under the (now missing) path.
-        println!(
-            "Waiting for tidehunter background threads to finish before renaming staging to live"
-        );
+        // Both databases spawn background threads (periodic snapshot, relocator,
+        // flusher pool, etc.) that own file handles or remote coordinator state.
+        // Wait for them to exit before renaming (native) or exiting (distributed);
+        // a distributed shutdown also persists its checkpoint and seals the epoch.
+        println!("Waiting for tidehunter background threads to finish");
         perpetual_db.wait_for_tidehunter_background_threads()?;
-        println!("Tidehunter background threads finished, proceeding with rename");
+        checkpoint_store.wait_for_tidehunter_background_threads()?;
+        println!("Tidehunter background threads finished");
+    }
+
+    if distributed {
+        fs::remove_dir_all(snapshot_dir.clone())?;
+        println!(
+            "Successfully restored state from snapshot at end of epoch {}",
+            epoch
+        );
+        return Ok(());
     }
 
     let new_path = path.parent().unwrap().join("live");

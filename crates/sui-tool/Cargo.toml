@@ -65,4 +65,5 @@ rustyline = { version = "14", optional = true }
 parking_lot = { workspace = true, optional = true }
 
 [features]
+sharded-wal = ["typed-store/sharded-wal"]
 tideconsole = ["dep:tideconsole", "dep:rhai", "dep:rustyline", "dep:parking_lot"]
