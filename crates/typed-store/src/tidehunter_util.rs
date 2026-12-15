@@ -48,7 +48,7 @@ pub fn open(
     // `Db::open` reconciles the declared shape against the persisted registry
     // (matching by name; supports reorder/add/remove). Callers resolve each
     // column family's handle by name via `Db::ks`.
-    let db = open_backend(path, key_shape, metric_conf, metrics);
+    let (db, batch_limits) = open_backend(path, key_shape, metric_conf, metrics);
     if let Some(native) = db.native() {
         destroy_undeclared_key_spaces(native, path);
         native.start_periodic_snapshot();
@@ -71,7 +71,8 @@ pub fn open(
         .unwrap_or(0);
     db.set_native_write_profile_limit(native_write_profile_limit);
     export_schema(path, &db);
-    let sampler = register_remote_metrics(&registry, &db, path);
+    let mut sampler = register_remote_metrics(&registry, &db, path);
+    sampler.batch_limits = batch_limits;
     (db, registry_id, sampler)
 }
 
@@ -119,7 +120,7 @@ fn open_backend(
     shape: KeyShape,
     metric_conf: &MetricConf,
     metrics: Arc<Metrics>,
-) -> Arc<Db> {
+) -> (Arc<Db>, Option<(usize, usize)>) {
     #[cfg(feature = "sharded-wal")]
     {
         let config = sharded_config()
@@ -130,8 +131,15 @@ fn open_backend(
             .get(&name)
             .unwrap_or_else(|| panic!("missing exact sharded-wal namespace {name:?}"))
             .clone();
+        let batch_limits = (
+            remote.storage.batch_limits.max_operations as usize,
+            remote.storage.batch_limits.max_encoded_bytes,
+        );
         let _ = (metric_conf, metrics);
-        Db::open_remote(path, shape, remote).expect("open sharded-wal Sui database")
+        (
+            Db::open_remote(path, shape, remote).expect("open sharded-wal Sui database"),
+            Some(batch_limits),
+        )
     }
     #[cfg(not(feature = "sharded-wal"))]
     {
@@ -143,8 +151,11 @@ fn open_backend(
             !path.join("tcp-database-authority-v1").exists(),
             "native control cannot open a sharded-wal authority"
         );
-        Db::open_native(path, shape, Arc::new(thdb_config(metric_conf)), metrics)
-            .expect("open native Tidehunter database")
+        (
+            Db::open_native(path, shape, Arc::new(thdb_config(metric_conf)), metrics)
+                .expect("open native Tidehunter database"),
+            None,
+        )
     }
 }
 
@@ -549,6 +560,7 @@ pub struct AdapterMetricsSampler {
     local_stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
     metrics_lock: std::sync::Arc<std::sync::Mutex<()>>,
     values: prometheus::IntGaugeVec,
+    batch_limits: Option<(usize, usize)>,
 }
 impl std::fmt::Debug for AdapterMetricsSampler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -559,6 +571,11 @@ impl std::fmt::Debug for AdapterMetricsSampler {
 }
 
 impl AdapterMetricsSampler {
+    /// Configured remote write-batch bounds `(max_operations, max_encoded_bytes)`.
+    pub fn batch_limits(&self) -> Option<(usize, usize)> {
+        self.batch_limits
+    }
+
     pub fn stop(&mut self) {
         self.local_stopped
             .store(true, std::sync::atomic::Ordering::Release);
@@ -727,6 +744,7 @@ fn register_remote_metrics(
         values: sampler_values,
         local_stopped,
         metrics_lock,
+        batch_limits: None,
     }
 }
 

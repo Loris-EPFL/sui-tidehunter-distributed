@@ -402,6 +402,20 @@ impl CheckpointStore {
         Self::from_tables(tables, pruner_watermarks)
     }
 
+    /// Wait for tidehunter background threads to finish before allowing the
+    /// caller to rename or discard the database directory. Consumes `Arc<Self>`
+    /// so all internal `Arc<Database>` clones held by the tables are released.
+    #[cfg(tidehunter)]
+    pub fn wait_for_tidehunter_background_threads(self: Arc<Self>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Arc::strong_count(&self) == 1,
+            "cannot close Tidehunter while CheckpointStore owners remain"
+        );
+        let db = self.tables.certified_checkpoints.db.clone();
+        drop(self);
+        db.wait_for_tidehunter_background_threads()
+    }
+
     pub fn new_for_tests() -> Arc<Self> {
         let ckpt_dir = mysten_common::tempdir().unwrap();
         CheckpointStore::new(ckpt_dir.path(), Arc::new(PrunerWatermarks::default()))

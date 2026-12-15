@@ -19,6 +19,7 @@ use typed_store::rocks::{DBBatch, DBMap, MetricConf};
 use typed_store::rocks::{DBMapTableConfigMap, DBOptions, default_db_options, read_size_from_env};
 use typed_store::traits::Map;
 
+use crate::authority::authority_store::ObjectBatchLimits;
 use crate::authority::authority_store_types::{
     StoreObject, StoreObjectValue, StoreObjectWrapper, get_store_object, try_construct_object,
 };
@@ -696,12 +697,24 @@ impl AuthorityPerpetualTables {
         epoch: EpochId,
         digests: impl Iterator<Item = TransactionDigest>,
     ) -> SuiResult {
+        let limits = ObjectBatchLimits::new(self.executed_transaction_digests.batch_write_limits());
         let mut batch = self.executed_transaction_digests.batch();
-        batch.insert_batch(
-            &self.executed_transaction_digests,
-            digests.map(|digest| ((epoch, digest), ())),
-        )?;
-        batch.write()?;
+        let mut written = 0usize;
+        for digest in digests {
+            batch.insert_batch(
+                &self.executed_transaction_digests,
+                std::iter::once(((epoch, digest), ())),
+            )?;
+            written += 1;
+            if limits.should_flush(written, batch.size_in_bytes()) {
+                batch.write()?;
+                batch = self.executed_transaction_digests.batch();
+                written = 0;
+            }
+        }
+        if written > 0 {
+            batch.write()?;
+        }
         Ok(())
     }
 

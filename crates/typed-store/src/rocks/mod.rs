@@ -202,6 +202,21 @@ impl Database {
         database
     }
 
+    /// Configured remote write-batch bounds `(max_operations, max_encoded_bytes)`.
+    /// Local Tidehunter and RocksDB backends have no distributed batch bound.
+    pub fn batch_write_limits(&self) -> Option<(usize, usize)> {
+        #[cfg(tidehunter)]
+        {
+            self.metrics_sampler
+                .as_ref()
+                .and_then(|sampler| sampler.batch_limits())
+        }
+        #[cfg(not(tidehunter))]
+        {
+            None
+        }
+    }
+
     /// Flush all memtables to SST files on disk.
     pub fn flush(&self) -> Result<(), TypedStoreError> {
         match &self.storage {
@@ -802,6 +817,12 @@ impl<K, V> DBMap<K, V> {
 
     pub fn cf_name(&self) -> &str {
         &self.cf
+    }
+
+    /// Configured remote write-batch bounds `(max_operations, max_encoded_bytes)`.
+    /// Returns `None` for local backends, which have no distributed batch bound.
+    pub fn batch_write_limits(&self) -> Option<(usize, usize)> {
+        self.db.batch_write_limits()
     }
 
     /// Preserve the distributed backend's local recovery checks on control-cache hits.

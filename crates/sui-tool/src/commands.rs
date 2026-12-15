@@ -711,11 +711,17 @@ impl ToolCommand {
                     }
                 };
 
-                let ingestion_url = match network {
-                    Chain::Mainnet => "https://checkpoints.mainnet.sui.io",
-                    Chain::Testnet => "https://checkpoints.testnet.sui.io",
-                    _ => panic!("Cannot generate default ingestion url for unknown network"),
-                };
+                // A local network restores its own formal snapshot: the
+                // checkpoint archive it writes is reachable through this
+                // override, whose `file://` object store needs no service.
+                let ingestion_url = env::var("SUI_FORMAL_SNAPSHOT_INGESTION_URL").unwrap_or_else(
+                    |_| match network {
+                        Chain::Mainnet => "https://checkpoints.mainnet.sui.io".to_string(),
+                        Chain::Testnet => "https://checkpoints.testnet.sui.io".to_string(),
+                        _ => panic!("Cannot generate default ingestion url for unknown network"),
+                    },
+                );
+                let ingestion_url = ingestion_url.as_str();
 
                 let latest_available_epoch =
                     latest.then_some(get_latest_available_epoch(&snapshot_store_config).await?);
