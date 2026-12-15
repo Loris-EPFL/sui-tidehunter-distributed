@@ -104,11 +104,11 @@ async fn test_snapshot_basic() -> Result<(), anyhow::Error> {
     let root_accumulator =
         ECMHLiveObjectSetDigest::from(accumulate_live_object_set(&perpetual_db, true).digest());
     snapshot_writer
-        .write_internal(0, true, perpetual_db.clone(), root_accumulator)
+        .write_internal(0, true, perpetual_db.clone(), root_accumulator.clone())
         .await?;
     let local_store_restore_config = ObjectStoreConfig {
         object_store: Some(ObjectStoreType::File),
-        directory: Some(restored_local),
+        directory: Some(restored_local.clone()),
         ..Default::default()
     };
     let mut snapshot_reader = StateSnapshotReaderV1::new(
@@ -132,10 +132,12 @@ async fn test_snapshot_basic() -> Result<(), anyhow::Error> {
     let (completion_sender, completion_receiver) = oneshot::channel();
     let accumulator = tokio::spawn(async move {
         let mut num_objects = 0;
-        while let Some((_, partial_num_objects)) = partials_receiver.recv().await {
+        let mut state_hash = GlobalStateHash::default();
+        while let Some((partial_hash, partial_num_objects)) = partials_receiver.recv().await {
             num_objects += partial_num_objects;
+            state_hash.union(&partial_hash);
         }
-        num_objects
+        (num_objects, state_hash)
     });
     snapshot_reader
         .read(
@@ -148,7 +150,13 @@ async fn test_snapshot_basic() -> Result<(), anyhow::Error> {
         )
         .await?;
     completion_receiver.await?;
-    assert_eq!(accumulator.await?, 1000);
+    let (num_objects, state_hash) = accumulator.await?;
+    assert_eq!(num_objects, 1000);
+    assert_eq!(
+        ECMHLiveObjectSetDigest::from(state_hash.digest()),
+        root_accumulator
+    );
+    assert!(!restored_local.join("epoch_0").exists());
     compare_live_objects(&perpetual_db, &restored_perpetual_db, true)?;
     Ok(())
 }
@@ -319,7 +327,7 @@ async fn test_snapshot_restore_from_archive() -> Result<(), anyhow::Error> {
 
     let local_store_restore_config = ObjectStoreConfig {
         object_store: Some(ObjectStoreType::File),
-        directory: Some(restored_local),
+        directory: Some(restored_local.clone()),
         ..Default::default()
     };
     let mut snapshot_reader = StateSnapshotReaderV1::new(
@@ -342,6 +350,7 @@ async fn test_snapshot_restore_from_archive() -> Result<(), anyhow::Error> {
     snapshot_reader
         .read(restored_perpetual_db.clone(), abort_registration, None)
         .await?;
+    assert!(!restored_local.join("epoch_0").exists());
     compare_live_objects(&perpetual_db, &restored_perpetual_db, true)?;
     Ok(())
 }

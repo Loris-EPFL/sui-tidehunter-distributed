@@ -307,12 +307,29 @@ impl StateSnapshotReaderV1 {
         // references and start building state accumulator and fail early if the state root hash
         // doesn't match but we still need to ensure that objects match references exactly.
         let (sha3_digests, num_part_files) = self.compute_checksum().await?;
-        let accum_handle = accumulator
-            .map(|accumulator| self.spawn_accumulation_tasks(accumulator, num_part_files));
+        if let Some(accumulator) = accumulator {
+            self.spawn_accumulation_tasks(accumulator, num_part_files)
+                .await?;
+        }
+        // The SHA3 map and state accumulator are now in memory; the local
+        // reference files are not needed for object ingestion or DB verification.
+        self.remove_local_staging_dir().await?;
         self.sync_live_objects(perpetual_db.clone(), abort_registration, sha3_digests)
             .await?;
-        if let Some(handle) = accum_handle {
-            handle.await?;
+        Ok(())
+    }
+
+    async fn remove_local_staging_dir(&self) -> Result<()> {
+        let local_epoch_dir = self
+            .local_staging_dir_root
+            .join(format!("epoch_{}", self.epoch));
+        if local_epoch_dir.exists() {
+            let path = local_epoch_dir.clone();
+            tokio::task::spawn_blocking(move || std::fs::remove_dir_all(path)).await??;
+            info!(
+                "Removed local snapshot staging directory {}",
+                local_epoch_dir.display()
+            );
         }
         Ok(())
     }

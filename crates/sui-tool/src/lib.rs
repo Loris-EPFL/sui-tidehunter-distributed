@@ -982,6 +982,7 @@ pub async fn download_formal_snapshot(
             .map_err(|error| anyhow!("Snapshot task failed: {error}"))??;
         return Err(anyhow!("Snapshot accumulation did not complete"));
     }
+    println!("Live objects accumulated: {num_live_objects}");
 
     let mut summaries_done = false;
     let mut snapshot_done = false;
