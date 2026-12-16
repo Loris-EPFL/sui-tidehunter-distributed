@@ -1076,6 +1076,7 @@ pub async fn download_formal_snapshot(
     // checkpoints during summary sync. This happens in `insert_{verified|certified}_checkpoint`
     // in checkpoint store, but not in the corresponding functions in ObjectStore trait
     checkpoint_store.insert_epoch_last_checkpoint(epoch, &last_checkpoint)?;
+    println!("PHASE_MAIN strict_verify_start");
 
     setup_db_state(
         epoch,
@@ -1089,19 +1090,24 @@ pub async fn download_formal_snapshot(
         m.clone(),
     )
     .await?;
+    println!("PHASE_MAIN strict_verify_done");
 
     // After a large backfill, rebuild the tidehunter control region to reclaim disk space
     // and reduce startup time. No-op when compiled without tidehunter.
     #[cfg(tidehunter)]
     {
+        println!("PHASE_MAIN control_rebuild_start");
         perpetual_db.force_rebuild_control_region()?;
+        println!("PHASE_MAIN control_rebuild_done");
         // Both databases spawn background threads (periodic snapshot, relocator,
         // flusher pool, etc.) that own file handles or remote coordinator state.
         // Wait for them to exit before renaming (native) or exiting (distributed);
         // a distributed shutdown also persists its checkpoint and seals the epoch.
         println!("Waiting for tidehunter background threads to finish");
+        println!("PHASE_MAIN shutdown_wait_start");
         perpetual_db.wait_for_tidehunter_background_threads()?;
         checkpoint_store.wait_for_tidehunter_background_threads()?;
+        println!("PHASE_MAIN shutdown_wait_done");
         println!("Tidehunter background threads finished");
     }
 
@@ -1167,6 +1173,10 @@ async fn backfill_epoch_transaction_digests(
 
     let checkpoints_to_fetch: Vec<_> = (epoch_start_cp..=*epoch_last_cp_seq).collect();
     let num_checkpoints = checkpoints_to_fetch.len();
+    println!(
+        "PHASE_BACKFILL start epoch={} start_cp={} end_cp={} checkpoints={}",
+        epoch, epoch_start_cp, epoch_last_cp_seq, num_checkpoints
+    );
 
     let progress_bar = m.add(
         ProgressBar::new(num_checkpoints as u64).with_style(
@@ -1275,6 +1285,12 @@ async fn backfill_epoch_transaction_digests(
         "Backfill complete: {} transactions from {} checkpoints",
         tx_counter.load(Ordering::Relaxed),
         checkpoint_counter.load(Ordering::Relaxed)
+    );
+    println!(
+        "PHASE_BACKFILL done epoch={} checkpoints={} txs={}",
+        epoch,
+        checkpoint_counter.load(Ordering::Relaxed),
+        tx_count
     );
 
     Ok(())
