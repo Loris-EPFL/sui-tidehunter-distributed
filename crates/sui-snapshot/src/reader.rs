@@ -288,10 +288,9 @@ impl StateSnapshotReaderV1 {
             for file_metadata in parts.values() {
                 if let Ok(local_path) =
                     file_metadata.local_file_path(&local_staging_dir_root, &epoch_ref_dir)
+                    && let Ok(meta) = std::fs::metadata(local_path)
                 {
-                    if let Ok(meta) = std::fs::metadata(local_path) {
-                        ref_download_bytes += meta.len();
-                    }
+                    ref_download_bytes += meta.len();
                 }
             }
         }
