@@ -20,6 +20,7 @@ use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -308,6 +309,9 @@ const DEFAULT_MAX_VERIFY_THREADS: usize = 16;
 /// Objects between per-shard progress lines during strict verification.
 const SHARD_PROGRESS_INTERVAL: u64 = 1_000_000;
 
+/// Objects between cancellation checks inside each strict-verification worker.
+const WORKER_CANCEL_CHECK_INTERVAL: u64 = 1024;
+
 /// Resolve the strict-verification worker count.
 ///
 /// Returns `min(16, available cores)` capped at the shard count when `requested`
@@ -357,9 +361,13 @@ fn accumulate_verify_worker(
     worker_index: usize,
     num_threads: usize,
     accum_counter: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<GlobalStateHash> {
     let mut worker_acc = GlobalStateHash::default();
     for shard_id in (worker_index..SHARDS as usize).step_by(num_threads) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow::anyhow!("strict verification cancelled"));
+        }
         let shard_start = std::time::Instant::now();
         let (start_id, end_id) = shard_range(shard_id as u32);
         let mut shard_acc = GlobalStateHash::default();
@@ -371,6 +379,11 @@ fn accumulate_verify_worker(
             include_tombstones,
         );
         for live_object in iter {
+            if objects.is_multiple_of(WORKER_CANCEL_CHECK_INTERVAL)
+                && cancel.load(Ordering::Relaxed)
+            {
+                return Err(anyhow::anyhow!("strict verification cancelled"));
+            }
             accumulate_live_object(&mut shard_acc, live_object)?;
             objects += 1;
             if objects - last_reported >= SHARD_PROGRESS_INTERVAL {
@@ -384,6 +397,9 @@ fn accumulate_verify_worker(
             }
             accum_counter.fetch_add(1, Ordering::Relaxed);
         }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow::anyhow!("strict verification cancelled"));
+        }
         if objects != last_reported || objects == 0 {
             println!(
                 "PHASE_VERIFY shard={} objects={} elapsed_s={:.1}",
@@ -395,6 +411,42 @@ fn accumulate_verify_worker(
         worker_acc.union(&shard_acc);
     }
     Ok(worker_acc)
+}
+
+/// Finishes the progress monitor on success and cancels workers plus aborts
+/// the monitor if the verification future is dropped early.
+struct VerifyProgressGuard {
+    progress_bar: ProgressBar,
+    monitor: Option<tokio::task::JoinHandle<()>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl VerifyProgressGuard {
+    async fn finish(mut self) -> Result<()> {
+        self.progress_bar
+            .finish_with_message("DB live object accumulation completed");
+        let Some(monitor) = self.monitor.take() else {
+            return Err(anyhow::anyhow!(
+                "strict verification progress monitor already finished"
+            ));
+        };
+        monitor.await.map_err(|error| {
+            anyhow::anyhow!("Failed to join live object accumulation progress monitor: {error}")
+        })
+    }
+}
+
+impl Drop for VerifyProgressGuard {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(monitor) = self.monitor.take() {
+            monitor.abort();
+        }
+        if !self.progress_bar.is_finished() {
+            self.progress_bar
+                .finish_with_message("DB live object accumulation cancelled");
+        }
+    }
 }
 
 /// Accumulate the live object set over disjoint object-ID shards in parallel.
@@ -423,13 +475,15 @@ pub async fn accumulate_live_object_set_parallel(
                 .map_err(|error| anyhow::anyhow!("invalid progress bar template: {error}"))?,
         ),
     );
+    let cancel = Arc::new(AtomicBool::new(false));
     let accum_counter = Arc::new(AtomicU64::new(0));
     let cloned_accum_counter = accum_counter.clone();
     let cloned_progress_bar = accum_progress_bar.clone();
+    let cloned_cancel = cancel.clone();
     let monitor = tokio::spawn(async move {
         let a_instant = Instant::now();
         loop {
-            if cloned_progress_bar.is_finished() {
+            if cloned_cancel.load(Ordering::Relaxed) || cloned_progress_bar.is_finished() {
                 break;
             }
             let num_accumulated = cloned_accum_counter.load(Ordering::Relaxed);
@@ -446,11 +500,17 @@ pub async fn accumulate_live_object_set_parallel(
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
+    let guard = VerifyProgressGuard {
+        progress_bar: accum_progress_bar,
+        monitor: Some(monitor),
+        cancel: cancel.clone(),
+    };
 
     let mut handles = Vec::with_capacity(num_threads);
     for worker_index in 0..num_threads {
         let perpetual_db = perpetual_db.clone();
         let accum_counter = accum_counter.clone();
+        let cancel = cancel.clone();
         handles.push(tokio::task::spawn_blocking(move || {
             accumulate_verify_worker(
                 perpetual_db,
@@ -458,6 +518,7 @@ pub async fn accumulate_live_object_set_parallel(
                 worker_index,
                 num_threads,
                 accum_counter,
+                cancel,
             )
         }));
     }
@@ -481,19 +542,25 @@ pub async fn accumulate_live_object_set_parallel(
             }
         }
     }
-    accum_progress_bar.finish_with_message("DB live object accumulation completed");
-    monitor.await.map_err(|error| {
-        anyhow::anyhow!("Failed to join live object accumulation progress monitor: {error}")
-    })?;
+    let monitor_result = guard.finish().await;
     let total_objects = accum_counter.load(Ordering::Relaxed);
-    println!(
-        "PHASE_VERIFY done objects={} elapsed_s={:.1}",
-        total_objects,
-        start_instant.elapsed().as_secs_f64()
-    );
+    let elapsed_s = start_instant.elapsed().as_secs_f64();
+    if let Err(error) = monitor_result
+        && first_error.is_none()
+    {
+        first_error = Some(error);
+    }
     if let Some(error) = first_error {
+        println!(
+            "PHASE_VERIFY failed objects={} elapsed_s={:.1} error={error}",
+            total_objects, elapsed_s
+        );
         return Err(error);
     }
+    println!(
+        "PHASE_VERIFY done objects={} elapsed_s={:.1}",
+        total_objects, elapsed_s
+    );
     Ok(acc)
 }
 

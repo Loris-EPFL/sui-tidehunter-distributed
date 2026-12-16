@@ -376,11 +376,15 @@ async fn strict_verify_parallel_matches_serial_with_tombstones_and_versions()
     let db_path = temp_dir();
     let perpetual_db = Arc::new(AuthorityPerpetualTables::open(&db_path, None, None));
 
-    // Cover shard boundaries (0x00/0x07, 0x08, 0x7f, 0xf8/0xff) so multiple
+    // Cover shard boundaries (0x00/0x07, 0x08, 0x7f, 0xf8/0xff), including the
+    // exact inclusive end of shard 0 and the exact start of shard 1, so multiple
     // shards have objects and several shards stay empty.
+    let (shard0_end, shard1_start) = (shard_range(0).1, shard_range(1).0);
     let ids = [
         object_id_with_first_byte(0x00, 0x01),
+        shard0_end,
         object_id_with_first_byte(0x07, 0x02),
+        shard1_start,
         object_id_with_first_byte(0x08, 0x03),
         object_id_with_first_byte(0x14, 0x04),
         object_id_with_first_byte(0x7f, 0x05),
@@ -409,10 +413,18 @@ async fn strict_verify_parallel_matches_serial_with_tombstones_and_versions()
         Owner::Immutable,
     ))?;
 
+    let mut serial_hashes = Vec::new();
     for include_tombstones in [true, false] {
-        let expected_count = perpetual_db
+        // 9 unique IDs with normal versions; with tombstones both wrapped-latest
+        // objects count, without tombstones they are excluded.
+        let expected_count = if include_tombstones { 9 } else { 7 };
+        let actual_count = perpetual_db
             .iter_live_object_set(include_tombstones)
             .count() as u64;
+        assert_eq!(
+            actual_count, expected_count,
+            "unexpected live object count: include_tombstones={include_tombstones}"
+        );
         let serial = accumulate_live_object_iter(
             Box::new(perpetual_db.iter_live_object_set(include_tombstones)),
             MultiProgress::new(),
@@ -433,7 +445,12 @@ async fn strict_verify_parallel_matches_serial_with_tombstones_and_versions()
                 "parallel accumulator mismatch: include_tombstones={include_tombstones}, threads={threads}"
             );
         }
+        serial_hashes.push(serial);
     }
+    assert_ne!(
+        serial_hashes[0], serial_hashes[1],
+        "strict verification hashes with and without tombstones must differ"
+    );
     Ok(())
 }
 
