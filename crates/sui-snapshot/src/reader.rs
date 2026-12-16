@@ -281,6 +281,23 @@ impl StateSnapshotReaderV1 {
             .try_collect::<Vec<_>>()
             .await?;
         progress_bar.finish_with_message("Missing ref files download complete");
+        let ref_download_count = ref_files.values().map(|parts| parts.len()).sum::<usize>();
+        let epoch_ref_dir = Path::from(format!("epoch_{epoch}"));
+        let mut ref_download_bytes = 0_u64;
+        for parts in ref_files.values() {
+            for file_metadata in parts.values() {
+                if let Ok(local_path) =
+                    file_metadata.local_file_path(&local_staging_dir_root, &epoch_ref_dir)
+                {
+                    if let Ok(meta) = std::fs::metadata(local_path) {
+                        ref_download_bytes += meta.len();
+                    }
+                }
+            }
+        }
+        println!(
+            "PHASE_READER ref_download_done files={ref_download_count} compressed_bytes={ref_download_bytes}"
+        );
         Ok(StateSnapshotReaderV1 {
             epoch,
             local_staging_dir_root,
@@ -307,10 +324,12 @@ impl StateSnapshotReaderV1 {
         // references and start building state accumulator and fail early if the state root hash
         // doesn't match but we still need to ensure that objects match references exactly.
         let (sha3_digests, num_part_files) = self.compute_checksum().await?;
+        println!("PHASE_READER checksum_done parts={num_part_files}");
         let accum_handle = accumulator
             .map(|accumulator| self.spawn_accumulation_tasks(accumulator, num_part_files));
         self.sync_live_objects(perpetual_db.clone(), abort_registration, sha3_digests)
             .await?;
+        println!("PHASE_READER object_ingest_done");
         if let Some(handle) = accum_handle {
             handle.await?;
         }
@@ -481,6 +500,7 @@ impl StateSnapshotReaderV1 {
                     .await;
             }
             accum_progress_bar.finish_with_message("Accumulation complete");
+            println!("PHASE_READER accumulation_done parts={num_part_files}");
             let _ = completion.send(());
         })
     }
@@ -517,6 +537,11 @@ impl StateSnapshotReaderV1 {
         let obj_progress_bar_clone = obj_progress_bar.clone();
         let instant = Instant::now();
         let downloaded_bytes = Arc::new(AtomicUsize::new(0));
+        let objects_done = Arc::new(AtomicU64::new(0));
+        let partitions_done = Arc::new(AtomicU64::new(0));
+        let objects_done_report = objects_done.clone();
+        let downloaded_bytes_report = downloaded_bytes.clone();
+        let partitions_done_report = partitions_done.clone();
 
         let ret = Abortable::new(
             async move {
@@ -550,10 +575,13 @@ impl StateSnapshotReaderV1 {
                         let perpetual_db = perpetual_db.clone();
                         let obj_progress_bar_clone = obj_progress_bar_clone.clone();
                         let downloaded_bytes = downloaded_bytes.clone();
+                        let objects_done = objects_done.clone();
+                        let partitions_done = partitions_done.clone();
                         async move {
                             let bytes_len = bytes.len();
                             let objects: Vec<LiveObject> =
                                 LiveObjectIter::new(&file_metadata, bytes)?.collect();
+                            let object_count = objects.len() as u64;
                             AuthorityStore::bulk_insert_live_objects(
                                 perpetual_db,
                                 objects,
@@ -561,7 +589,18 @@ impl StateSnapshotReaderV1 {
                                 num_parallel_chunks,
                             )
                             .await?;
-                            downloaded_bytes.fetch_add(bytes_len, Ordering::Relaxed);
+                            let total_bytes = downloaded_bytes
+                                .fetch_add(bytes_len, Ordering::Relaxed)
+                                + bytes_len;
+                            let total_objects = objects_done
+                                .fetch_add(object_count, Ordering::Relaxed)
+                                + object_count;
+                            let total_partitions = partitions_done
+                                .fetch_add(1, Ordering::Relaxed)
+                                + 1;
+                            println!(
+                                "OBJECT_PARTITION_DONE objects={total_objects} compressed_bytes={total_bytes} partitions={total_partitions}"
+                            );
                             obj_progress_bar_clone.inc(1);
                             obj_progress_bar_clone.set_message(format!(
                                 "Download speed: {} MiB/s",
@@ -578,6 +617,12 @@ impl StateSnapshotReaderV1 {
         )
         .await?;
         obj_progress_bar.finish_with_message("Objects download complete");
+        println!(
+            "PHASE_READER objects_inserted objects={} compressed_bytes={} partitions={}",
+            objects_done_report.load(Ordering::Relaxed),
+            downloaded_bytes_report.load(Ordering::Relaxed),
+            partitions_done_report.load(Ordering::Relaxed)
+        );
         ret
     }
 

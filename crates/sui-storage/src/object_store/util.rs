@@ -533,6 +533,10 @@ pub async fn fetch_checkpoint(
                 .bytes()
                 .await
                 .map_err(|e| BE::transient(anyhow::Error::from(e)))?;
+            println!(
+                "CHECKPOINT_FETCH seq={seq} compressed_bytes={}",
+                bytes.len()
+            );
             let decompressed =
                 zstd::decode_all(&bytes[..]).map_err(|e| BE::transient(anyhow::Error::from(e)))?;
             let proto_checkpoint = proto::Checkpoint::decode(&decompressed[..])
