@@ -229,6 +229,11 @@ pub enum ToolCommand {
         /// Number of parallel chunks for object insertion. Defaults to 8.
         #[clap(long = "num-parallel-chunks", default_value = "8")]
         num_parallel_chunks: usize,
+        /// Number of threads used for post-restore strict verification (`--verify strict`).
+        /// Defaults to min(16, available cores), capped at the 32 object-ID shards.
+        /// Also configurable via SUI_STRICT_VERIFY_THREADS.
+        #[clap(long = "num-verify-threads")]
+        num_verify_threads: Option<usize>,
         /// Verification mode to employ.
         #[clap(long = "verify", default_value = "normal")]
         verify: Option<SnapshotVerifyMode>,
@@ -605,6 +610,7 @@ impl ToolCommand {
                 path,
                 num_parallel_downloads,
                 num_parallel_chunks,
+                num_verify_threads,
                 verify,
                 network,
                 snapshot_bucket,
@@ -739,6 +745,21 @@ impl ToolCommand {
                 }
 
                 let verify = verify.unwrap_or_default();
+                let num_verify_threads = match num_verify_threads {
+                    Some(threads) => Some(threads),
+                    None => match env::var("SUI_STRICT_VERIFY_THREADS") {
+                        Ok(value) => Some(value.parse::<usize>().map_err(|error| {
+                            anyhow::anyhow!("Invalid SUI_STRICT_VERIFY_THREADS={value:?}: {error}")
+                        })?),
+                        Err(env::VarError::NotPresent) => None,
+                        Err(error) => {
+                            return Err(anyhow::anyhow!(
+                                "Failed to read SUI_STRICT_VERIFY_THREADS: {error}"
+                            ));
+                        }
+                    },
+                };
+                let num_verify_threads = sui_snapshot::resolve_verify_threads(num_verify_threads);
                 download_formal_snapshot(
                     &path,
                     epoch_to_download,
@@ -747,6 +768,7 @@ impl ToolCommand {
                     ingestion_url,
                     num_parallel_downloads,
                     num_parallel_chunks,
+                    num_verify_threads,
                     network,
                     verify,
                     max_retries,

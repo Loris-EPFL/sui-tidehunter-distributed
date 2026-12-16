@@ -815,6 +815,21 @@ impl AuthorityPerpetualTables {
         Ok(())
     }
 
+    pub fn insert_wrapped_object_test_only(
+        &self,
+        object_id: ObjectID,
+        version: VersionNumber,
+    ) -> SuiResult {
+        let wrapper: StoreObjectWrapper = StoreObject::Wrapped.into();
+        let mut wb = self.objects.batch();
+        wb.insert_batch(
+            &self.objects,
+            std::iter::once((ObjectKey(object_id, version), wrapper)),
+        )?;
+        wb.write()?;
+        Ok(())
+    }
+
     // fallible get object methods for sui-tool, which may need to attempt to read a corrupted database
     pub fn get_object_fallible(&self, object_id: &ObjectID) -> SuiResult<Option<Object>> {
         let obj_entry = self
