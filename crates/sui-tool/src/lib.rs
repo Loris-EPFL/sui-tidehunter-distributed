@@ -795,6 +795,7 @@ pub async fn download_formal_snapshot(
     ingestion_url: &str,
     num_parallel_downloads: usize,
     num_parallel_chunks: usize,
+    num_verify_threads: usize,
     network: Chain,
     verify: SnapshotVerifyMode,
     max_retries: usize,
@@ -1086,6 +1087,7 @@ pub async fn download_formal_snapshot(
         committee_store,
         network,
         verify == SnapshotVerifyMode::Strict,
+        num_verify_threads,
         num_live_objects,
         m.clone(),
     )

@@ -5,6 +5,10 @@ use crate::FileCompression;
 use crate::reader::{StateAccumulatorSender, StateSnapshotReaderV1};
 use crate::uploader::StateSnapshotUploader;
 use crate::writer::StateSnapshotWriterV1;
+use crate::{
+    SHARD_BITS, SHARDS, accumulate_live_object_iter, accumulate_live_object_set_parallel,
+    resolve_verify_threads, shard_range,
+};
 use fastcrypto::hash::MultisetHash;
 use futures::StreamExt;
 use futures::future::AbortHandle;
@@ -22,7 +26,7 @@ use sui_storage::object_store::ObjectStoreListExt;
 use sui_types::base_types::ObjectID;
 use sui_types::global_state_hash::GlobalStateHash;
 use sui_types::messages_checkpoint::ECMHLiveObjectSetDigest;
-use sui_types::object::Object;
+use sui_types::object::{Object, Owner};
 use tempfile::tempdir;
 use tokio::sync::{mpsc, oneshot};
 
@@ -275,6 +279,178 @@ async fn test_archive_epoch_if_needed() -> Result<(), anyhow::Error> {
         "Should not archive epoch 61"
     );
 
+    Ok(())
+}
+
+fn object_id_with_first_byte(first: u8, last: u8) -> ObjectID {
+    let mut bytes = [0u8; ObjectID::LENGTH];
+    bytes[0] = first;
+    bytes[ObjectID::LENGTH - 1] = last;
+    ObjectID::new(bytes)
+}
+
+#[test]
+fn strict_verify_shard_ranges_are_disjoint_and_cover_id_space() {
+    let prefix_shift = 8 - SHARD_BITS;
+    let mut previous_end: Option<ObjectID> = None;
+    for shard_id in 0..SHARDS {
+        let (start, end) = shard_range(shard_id);
+        let start_bytes = start.into_bytes();
+        let end_bytes = end.into_bytes();
+        let prefix = (shard_id << prefix_shift) as u8;
+        assert_eq!(
+            start_bytes[0], prefix,
+            "shard {shard_id} start first byte: expected {prefix:#04x}, got {:#04x}",
+            start_bytes[0]
+        );
+        assert_eq!(
+            end_bytes[0],
+            prefix | ((1u8 << prefix_shift) - 1),
+            "shard {shard_id} end first byte"
+        );
+        assert!(
+            start_bytes[1..].iter().all(|byte| *byte == 0),
+            "shard {shard_id} start has non-zero trailing bytes: {start:?}"
+        );
+        assert!(
+            end_bytes[1..].iter().all(|byte| *byte == 0xff),
+            "shard {shard_id} end has non-0xff trailing bytes: {end:?}"
+        );
+        assert!(start <= end, "shard {shard_id} range is inverted");
+        if let Some(prev_end) = previous_end {
+            let prev_end_bytes = prev_end.into_bytes();
+            assert!(
+                prev_end < start,
+                "shard {shard_id} overlaps the previous shard: prev end {prev_end:?}, start {start:?}"
+            );
+            assert_eq!(
+                start_bytes[0],
+                prev_end_bytes[0].wrapping_add(1),
+                "shard {shard_id} does not start immediately after the previous shard"
+            );
+        } else {
+            assert_eq!(
+                start,
+                ObjectID::ZERO,
+                "first shard must start at ObjectID::ZERO"
+            );
+        }
+        previous_end = Some(end);
+    }
+    let (_, last_end) = shard_range(SHARDS - 1);
+    assert_eq!(
+        last_end,
+        ObjectID::new([0xff; ObjectID::LENGTH]),
+        "last shard must end at the maximum ObjectID"
+    );
+}
+
+#[test]
+fn resolve_verify_threads_defaults_and_caps() {
+    assert_eq!(
+        resolve_verify_threads(Some(0)),
+        1,
+        "zero requested threads must clamp to one"
+    );
+    assert_eq!(
+        resolve_verify_threads(Some(7)),
+        7,
+        "in-range requested threads must be preserved"
+    );
+    assert_eq!(
+        resolve_verify_threads(Some(SHARDS as usize + 10)),
+        SHARDS as usize,
+        "requested threads must be capped at the shard count"
+    );
+    let default = resolve_verify_threads(None);
+    let max_default = (SHARDS as usize).min(16);
+    assert!(
+        (1..=max_default).contains(&default),
+        "default thread count {default} must be within 1..={max_default}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_verify_parallel_matches_serial_with_tombstones_and_versions()
+-> Result<(), anyhow::Error> {
+    let db_path = temp_dir();
+    let perpetual_db = Arc::new(AuthorityPerpetualTables::open(&db_path, None, None));
+
+    // Cover shard boundaries (0x00/0x07, 0x08, 0x7f, 0xf8/0xff), including the
+    // exact inclusive end of shard 0 and the exact start of shard 1, so multiple
+    // shards have objects and several shards stay empty.
+    let (shard0_end, shard1_start) = (shard_range(0).1, shard_range(1).0);
+    let ids = [
+        object_id_with_first_byte(0x00, 0x01),
+        shard0_end,
+        object_id_with_first_byte(0x07, 0x02),
+        shard1_start,
+        object_id_with_first_byte(0x08, 0x03),
+        object_id_with_first_byte(0x14, 0x04),
+        object_id_with_first_byte(0x7f, 0x05),
+        object_id_with_first_byte(0xf8, 0x06),
+        object_id_with_first_byte(0xff, 0x07),
+    ];
+
+    // Multiple versions per object: the iterator must pick the highest version.
+    for id in ids {
+        for version in 1..=3u64 {
+            perpetual_db.insert_object_test_only(Object::with_id_owner_version_for_testing(
+                id,
+                version.into(),
+                Owner::Immutable,
+            ))?;
+        }
+    }
+    // Latest version wrapped -> tombstone (included when include_tombstones is true).
+    perpetual_db.insert_wrapped_object_test_only(ids[0], 4.into())?;
+    perpetual_db.insert_wrapped_object_test_only(ids[2], 5.into())?;
+    // Older wrapped version shadowed by a later normal version.
+    perpetual_db.insert_wrapped_object_test_only(ids[5], 4.into())?;
+    perpetual_db.insert_object_test_only(Object::with_id_owner_version_for_testing(
+        ids[5],
+        5.into(),
+        Owner::Immutable,
+    ))?;
+
+    let mut serial_hashes = Vec::new();
+    for include_tombstones in [true, false] {
+        // 9 unique IDs with normal versions; with tombstones both wrapped-latest
+        // objects count, without tombstones they are excluded.
+        let expected_count = if include_tombstones { 9 } else { 7 };
+        let actual_count = perpetual_db
+            .iter_live_object_set(include_tombstones)
+            .count() as u64;
+        assert_eq!(
+            actual_count, expected_count,
+            "unexpected live object count: include_tombstones={include_tombstones}"
+        );
+        let serial = accumulate_live_object_iter(
+            Box::new(perpetual_db.iter_live_object_set(include_tombstones)),
+            MultiProgress::new(),
+            expected_count,
+        )
+        .await;
+        for threads in [1usize, 2, 7, SHARDS as usize, SHARDS as usize + 10] {
+            let parallel = accumulate_live_object_set_parallel(
+                perpetual_db.clone(),
+                include_tombstones,
+                threads,
+                MultiProgress::new(),
+                expected_count,
+            )
+            .await?;
+            assert_eq!(
+                parallel, serial,
+                "parallel accumulator mismatch: include_tombstones={include_tombstones}, threads={threads}"
+            );
+        }
+        serial_hashes.push(serial);
+    }
+    assert_ne!(
+        serial_hashes[0], serial_hashes[1],
+        "strict verification hashes with and without tombstones must differ"
+    );
     Ok(())
 }
 

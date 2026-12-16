@@ -20,6 +20,7 @@ use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -233,6 +234,7 @@ pub async fn setup_db_state(
     committee_store: Arc<CommitteeStore>,
     chain: Chain,
     verify: bool,
+    verify_threads: usize,
     num_live_objects: u64,
     m: MultiProgress,
 ) -> Result<()> {
@@ -269,11 +271,16 @@ pub async fn setup_db_state(
             _ => panic!("Unsupported chain"),
         };
         let include_tombstones = !simplified_unwrap_then_delete;
-        let iter = perpetual_db.iter_live_object_set(include_tombstones);
         let local_digest = ECMHLiveObjectSetDigest::from(
-            accumulate_live_object_iter(Box::new(iter), m.clone(), num_live_objects)
-                .await
-                .digest(),
+            accumulate_live_object_set_parallel(
+                perpetual_db.clone(),
+                include_tombstones,
+                verify_threads,
+                m.clone(),
+                num_live_objects,
+            )
+            .await?
+            .digest(),
         );
         assert_eq!(
             root_digest, local_digest,
@@ -285,6 +292,276 @@ pub async fn setup_db_state(
     }
 
     Ok(())
+}
+
+/// Bits of the first `ObjectID` byte used to choose a strict-verification shard.
+const SHARD_BITS: u32 = 5;
+
+/// Total number of disjoint object-ID ranges verified in parallel.
+const SHARDS: u32 = 1 << SHARD_BITS;
+
+/// Bit shift placing the shard id in the high bits of the first `ObjectID` byte.
+const SHARD_PREFIX_SHIFT: u32 = 8 - SHARD_BITS;
+
+/// Upper bound on the default strict-verification worker count.
+const DEFAULT_MAX_VERIFY_THREADS: usize = 16;
+
+/// Objects between per-shard progress lines during strict verification.
+const SHARD_PROGRESS_INTERVAL: u64 = 1_000_000;
+
+/// Objects between cancellation checks inside each strict-verification worker.
+const WORKER_CANCEL_CHECK_INTERVAL: u64 = 1024;
+
+/// Resolve the strict-verification worker count.
+///
+/// Returns `min(16, available cores)` capped at the shard count when `requested`
+/// is `None`, and clamps an explicit request to `1..=SHARDS`.
+pub fn resolve_verify_threads(requested: Option<usize>) -> usize {
+    let max_shards = SHARDS as usize;
+    match requested {
+        Some(threads) => threads.clamp(1, max_shards),
+        None => std::thread::available_parallelism()
+            .map(|cores| cores.get())
+            .unwrap_or(1)
+            .min(DEFAULT_MAX_VERIFY_THREADS)
+            .min(max_shards),
+    }
+}
+
+/// Inclusive `[start, end]` `ObjectID` range covered by `shard_id`.
+fn shard_range(shard_id: u32) -> (ObjectID, ObjectID) {
+    let prefix = (shard_id as u8) << SHARD_PREFIX_SHIFT;
+    let mut start = [0u8; ObjectID::LENGTH];
+    start[0] = prefix;
+    let mut end = [0xffu8; ObjectID::LENGTH];
+    end[0] = prefix | ((1 << SHARD_PREFIX_SHIFT) - 1);
+    (ObjectID::new(start), ObjectID::new(end))
+}
+
+/// Insert one live object into `acc`, returning an error instead of panicking.
+fn accumulate_live_object(acc: &mut GlobalStateHash, live_object: LiveObject) -> Result<()> {
+    match live_object {
+        LiveObject::Normal(object) => {
+            acc.insert(object.compute_object_reference().2);
+        }
+        LiveObject::Wrapped(key) => {
+            let bytes = bcs::to_bytes(&WrappedObject::new(key.0, key.1))
+                .map_err(|error| anyhow::anyhow!("Failed to serialize WrappedObject: {error}"))?;
+            acc.insert(bytes);
+        }
+    }
+    Ok(())
+}
+
+/// Verify one shard range on the current blocking thread, printing per-shard
+/// progress lines and returning the shard's accumulator.
+fn accumulate_verify_worker(
+    perpetual_db: Arc<AuthorityPerpetualTables>,
+    include_tombstones: bool,
+    worker_index: usize,
+    num_threads: usize,
+    accum_counter: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+) -> Result<GlobalStateHash> {
+    let mut worker_acc = GlobalStateHash::default();
+    for shard_id in (worker_index..SHARDS as usize).step_by(num_threads) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow::anyhow!("strict verification cancelled"));
+        }
+        let shard_start = std::time::Instant::now();
+        let (start_id, end_id) = shard_range(shard_id as u32);
+        let mut shard_acc = GlobalStateHash::default();
+        let mut objects = 0u64;
+        let mut last_reported = 0u64;
+        let iter = perpetual_db.range_iter_live_object_set(
+            Some(start_id),
+            Some(end_id),
+            include_tombstones,
+        );
+        for live_object in iter {
+            if objects.is_multiple_of(WORKER_CANCEL_CHECK_INTERVAL)
+                && cancel.load(Ordering::Relaxed)
+            {
+                return Err(anyhow::anyhow!("strict verification cancelled"));
+            }
+            accumulate_live_object(&mut shard_acc, live_object)?;
+            objects += 1;
+            if objects - last_reported >= SHARD_PROGRESS_INTERVAL {
+                last_reported = objects;
+                println!(
+                    "PHASE_VERIFY shard={} objects={} elapsed_s={:.1}",
+                    shard_id,
+                    objects,
+                    shard_start.elapsed().as_secs_f64()
+                );
+            }
+            accum_counter.fetch_add(1, Ordering::Relaxed);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow::anyhow!("strict verification cancelled"));
+        }
+        if objects != last_reported || objects == 0 {
+            println!(
+                "PHASE_VERIFY shard={} objects={} elapsed_s={:.1}",
+                shard_id,
+                objects,
+                shard_start.elapsed().as_secs_f64()
+            );
+        }
+        worker_acc.union(&shard_acc);
+    }
+    Ok(worker_acc)
+}
+
+/// Finishes the progress monitor on success and cancels workers plus aborts
+/// the monitor if the verification future is dropped early.
+struct VerifyProgressGuard {
+    progress_bar: ProgressBar,
+    monitor: Option<tokio::task::JoinHandle<()>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl VerifyProgressGuard {
+    async fn finish(mut self) -> Result<()> {
+        self.progress_bar
+            .finish_with_message("DB live object accumulation completed");
+        let Some(monitor) = self.monitor.take() else {
+            return Err(anyhow::anyhow!(
+                "strict verification progress monitor already finished"
+            ));
+        };
+        monitor.await.map_err(|error| {
+            anyhow::anyhow!("Failed to join live object accumulation progress monitor: {error}")
+        })
+    }
+}
+
+impl Drop for VerifyProgressGuard {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(monitor) = self.monitor.take() {
+            monitor.abort();
+        }
+        if !self.progress_bar.is_finished() {
+            self.progress_bar
+                .finish_with_message("DB live object accumulation cancelled");
+        }
+    }
+}
+
+/// Accumulate the live object set over disjoint object-ID shards in parallel.
+///
+/// Each shard builds its own [`GlobalStateHash`] on a blocking thread; the
+/// per-shard hashes are combined with `union`, which is order-independent for
+/// the ECMH accumulator. At most `num_threads` shards are processed at once,
+/// and any shard failure fails the verification.
+pub async fn accumulate_live_object_set_parallel(
+    perpetual_db: Arc<AuthorityPerpetualTables>,
+    include_tombstones: bool,
+    num_threads: usize,
+    m: MultiProgress,
+    num_live_objects: u64,
+) -> Result<GlobalStateHash> {
+    let num_threads = resolve_verify_threads(Some(num_threads));
+    let start_instant = std::time::Instant::now();
+    println!(
+        "PHASE_VERIFY start shards={} threads={}",
+        SHARDS, num_threads
+    );
+    // Monitor progress of live object accumulation
+    let accum_progress_bar = m.add(
+        ProgressBar::new(num_live_objects).with_style(
+            ProgressStyle::with_template("[{elapsed_precise}] {wide_bar} {pos}/{len} ({msg})")
+                .map_err(|error| anyhow::anyhow!("invalid progress bar template: {error}"))?,
+        ),
+    );
+    let cancel = Arc::new(AtomicBool::new(false));
+    let accum_counter = Arc::new(AtomicU64::new(0));
+    let cloned_accum_counter = accum_counter.clone();
+    let cloned_progress_bar = accum_progress_bar.clone();
+    let cloned_cancel = cancel.clone();
+    let monitor = tokio::spawn(async move {
+        let a_instant = Instant::now();
+        loop {
+            if cloned_cancel.load(Ordering::Relaxed) || cloned_progress_bar.is_finished() {
+                break;
+            }
+            let num_accumulated = cloned_accum_counter.load(Ordering::Relaxed);
+            assert!(
+                num_accumulated <= num_live_objects,
+                "Accumulated more objects (at least {num_accumulated}) than expected ({num_live_objects})"
+            );
+            let accumulations_per_sec = num_accumulated as f64 / a_instant.elapsed().as_secs_f64();
+            cloned_progress_bar.set_position(num_accumulated);
+            cloned_progress_bar.set_message(format!(
+                "DB live obj accumulations per sec: {}",
+                accumulations_per_sec
+            ));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+    let guard = VerifyProgressGuard {
+        progress_bar: accum_progress_bar,
+        monitor: Some(monitor),
+        cancel: cancel.clone(),
+    };
+
+    let mut handles = Vec::with_capacity(num_threads);
+    for worker_index in 0..num_threads {
+        let perpetual_db = perpetual_db.clone();
+        let accum_counter = accum_counter.clone();
+        let cancel = cancel.clone();
+        handles.push(tokio::task::spawn_blocking(move || {
+            accumulate_verify_worker(
+                perpetual_db,
+                include_tombstones,
+                worker_index,
+                num_threads,
+                accum_counter,
+                cancel,
+            )
+        }));
+    }
+
+    let mut acc = GlobalStateHash::default();
+    let mut first_error: Option<anyhow::Error> = None;
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(worker_acc)) => acc.union(&worker_acc),
+            Ok(Err(error)) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(anyhow::anyhow!(
+                        "strict verification shard task failed: {error}"
+                    ));
+                }
+            }
+        }
+    }
+    let monitor_result = guard.finish().await;
+    let total_objects = accum_counter.load(Ordering::Relaxed);
+    let elapsed_s = start_instant.elapsed().as_secs_f64();
+    if let Err(error) = monitor_result
+        && first_error.is_none()
+    {
+        first_error = Some(error);
+    }
+    if let Some(error) = first_error {
+        println!(
+            "PHASE_VERIFY failed objects={} elapsed_s={:.1} error={error}",
+            total_objects, elapsed_s
+        );
+        return Err(error);
+    }
+    println!(
+        "PHASE_VERIFY done objects={} elapsed_s={:.1}",
+        total_objects, elapsed_s
+    );
+    Ok(acc)
 }
 
 pub async fn accumulate_live_object_iter(
