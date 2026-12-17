@@ -226,9 +226,14 @@ pub enum ToolCommand {
         /// Number of parallel downloads to perform. Defaults to 50, max 200.
         #[clap(long = "num-parallel-downloads")]
         num_parallel_downloads: Option<usize>,
-        /// Number of parallel chunks for object insertion. Defaults to 8.
+        /// Deprecated: ignored. Partition-level insertion is controlled by --num-parallel-ingest.
         #[clap(long = "num-parallel-chunks", default_value = "8")]
         num_parallel_chunks: usize,
+        /// Number of snapshot object partitions decoded, checksummed and inserted concurrently.
+        /// Defaults to min(8, available cores / 2).
+        /// Also configurable via SUI_RESTORE_INGEST_PARALLELISM.
+        #[clap(long = "num-parallel-ingest")]
+        num_parallel_ingest: Option<usize>,
         /// Number of threads used for post-restore strict verification (`--verify strict`).
         /// Defaults to min(16, available cores), capped at the 32 object-ID shards.
         /// Also configurable via SUI_STRICT_VERIFY_THREADS.
@@ -610,6 +615,7 @@ impl ToolCommand {
                 path,
                 num_parallel_downloads,
                 num_parallel_chunks,
+                num_parallel_ingest,
                 num_verify_threads,
                 verify,
                 network,
@@ -760,6 +766,24 @@ impl ToolCommand {
                     },
                 };
                 let num_verify_threads = sui_snapshot::resolve_verify_threads(num_verify_threads);
+                let num_parallel_ingest = match num_parallel_ingest {
+                    Some(partitions) => Some(partitions),
+                    None => match env::var("SUI_RESTORE_INGEST_PARALLELISM") {
+                        Ok(value) => Some(value.parse::<usize>().map_err(|error| {
+                            anyhow::anyhow!(
+                                "Invalid SUI_RESTORE_INGEST_PARALLELISM={value:?}: {error}"
+                            )
+                        })?),
+                        Err(env::VarError::NotPresent) => None,
+                        Err(error) => {
+                            return Err(anyhow::anyhow!(
+                                "Failed to read SUI_RESTORE_INGEST_PARALLELISM: {error}"
+                            ));
+                        }
+                    },
+                };
+                let num_parallel_ingest =
+                    sui_snapshot::resolve_ingest_parallelism(num_parallel_ingest);
                 download_formal_snapshot(
                     &path,
                     epoch_to_download,
@@ -768,6 +792,7 @@ impl ToolCommand {
                     ingestion_url,
                     num_parallel_downloads,
                     num_parallel_chunks,
+                    num_parallel_ingest,
                     num_verify_threads,
                     network,
                     verify,

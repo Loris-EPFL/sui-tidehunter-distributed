@@ -15,7 +15,7 @@ use futures::{StreamExt, TryStreamExt};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use integer_encoding::VarIntReader;
 use object_store::path::Path;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -35,7 +35,7 @@ use sui_storage::object_store::{ObjectStoreGetExt, ObjectStoreListExt, ObjectSto
 use sui_types::base_types::{ObjectDigest, ObjectID, ObjectRef, SequenceNumber};
 use sui_types::global_state_hash::GlobalStateHash;
 use tokio::sync::{Mutex, mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tracing::{debug, error, info};
 
@@ -58,7 +58,7 @@ pub struct StateSnapshotReaderV1 {
     object_files: BTreeMap<u32, BTreeMap<u32, FileMetadata>>,
     m: MultiProgress,
     concurrency: usize,
-    num_parallel_chunks: usize,
+    ingest_parallelism: usize,
     remote_epoch_prefix: Path,
 }
 
@@ -119,7 +119,7 @@ impl StateSnapshotReaderV1 {
         m: MultiProgress,
         skip_reset_local_store: bool,
         max_retries: usize,
-        num_parallel_chunks: usize,
+        _num_parallel_chunks: usize,
     ) -> Result<Self> {
         let remote_object_store = if remote_store_config.no_sign_request {
             remote_store_config.make_http()?
@@ -306,9 +306,16 @@ impl StateSnapshotReaderV1 {
             object_files,
             m,
             concurrency: download_concurrency.get(),
-            num_parallel_chunks,
+            ingest_parallelism: crate::resolve_ingest_parallelism(None),
             remote_epoch_prefix,
         })
+    }
+
+    /// Override the number of partitions decoded, checksummed and inserted
+    /// concurrently during object ingest.
+    pub fn with_ingest_parallelism(mut self, ingest_parallelism: usize) -> Self {
+        self.ingest_parallelism = crate::resolve_ingest_parallelism(Some(ingest_parallelism));
+        self
     }
 
     pub async fn read(
@@ -512,7 +519,7 @@ impl StateSnapshotReaderV1 {
     ) -> Result<(), anyhow::Error> {
         let epoch_dir = self.remote_epoch_prefix.clone();
         let concurrency = self.concurrency;
-        let num_parallel_chunks = self.num_parallel_chunks;
+        let ingest_parallelism = self.ingest_parallelism;
         let remote_object_store = self.remote_object_store.clone();
         let input_files: Vec<_> = self
             .object_files
@@ -544,73 +551,122 @@ impl StateSnapshotReaderV1 {
 
         let ret = Abortable::new(
             async move {
-                futures::stream::iter(input_files.iter())
+                let download_stream = futures::stream::iter(input_files.iter())
                     .map(|(bucket, (part_num, file_metadata))| {
                         let epoch_dir_clone = epoch_dir.clone();
                         let remote_object_store_clone = remote_object_store.clone();
                         let sha3_digests_clone = sha3_digests.clone();
+                        let bucket = **bucket;
+                        let part_num = *part_num;
+                        let file_metadata = (*file_metadata).clone();
                         async move {
                             // Download object file with retries
+                            let bucket_ref = &bucket;
                             let (bytes, sha3_digest) = download_bytes(
                                 remote_object_store_clone,
-                                file_metadata,
+                                &file_metadata,
                                 epoch_dir_clone,
                                 sha3_digests_clone,
-                                bucket,
-                                part_num,
+                                &bucket_ref,
+                                &part_num,
                                 None,
                             )
                             .await;
-                            Ok::<(Bytes, FileMetadata, [u8; 32]), anyhow::Error>((
+                            Ok::<ObjectPartitionWork, anyhow::Error>(ObjectPartitionWork {
+                                bucket,
+                                part_num,
                                 bytes,
-                                (*file_metadata).clone(),
+                                file_metadata,
                                 sha3_digest,
-                            ))
+                            })
                         }
                     })
                     .boxed()
-                    .buffer_unordered(concurrency)
-                    .try_for_each(|(bytes, file_metadata, sha3_digest)| {
+                    .buffer_unordered(concurrency);
+                tokio::pin!(download_stream);
+
+                let pending_limit = ingest_parallelism.max(1);
+                let mut pending: VecDeque<ObjectPartitionWork> = VecDeque::new();
+                let mut ingest_tasks: JoinSet<Result<(u64, usize), anyhow::Error>> =
+                    JoinSet::new();
+                let mut downloads_done = false;
+                let mut first_error: Option<anyhow::Error> = None;
+
+                loop {
+                    while first_error.is_none() && ingest_tasks.len() < ingest_parallelism {
+                        let Some(work) = pending.pop_front() else {
+                            break;
+                        };
                         let perpetual_db = perpetual_db.clone();
-                        let obj_progress_bar_clone = obj_progress_bar_clone.clone();
-                        let downloaded_bytes = downloaded_bytes.clone();
-                        let objects_done = objects_done.clone();
-                        let partitions_done = partitions_done.clone();
-                        async move {
-                            let bytes_len = bytes.len();
-                            let objects: Vec<LiveObject> =
-                                LiveObjectIter::new(&file_metadata, bytes)?.collect();
-                            let object_count = objects.len() as u64;
-                            AuthorityStore::bulk_insert_live_objects(
-                                perpetual_db,
-                                objects,
-                                &sha3_digest,
-                                num_parallel_chunks,
-                            )
-                            .await?;
-                            let total_bytes = downloaded_bytes
-                                .fetch_add(bytes_len, Ordering::Relaxed)
-                                + bytes_len;
-                            let total_objects = objects_done
-                                .fetch_add(object_count, Ordering::Relaxed)
-                                + object_count;
-                            let total_partitions = partitions_done
-                                .fetch_add(1, Ordering::Relaxed)
-                                + 1;
-                            println!(
-                                "OBJECT_PARTITION_DONE objects={total_objects} compressed_bytes={total_bytes} partitions={total_partitions}"
-                            );
-                            obj_progress_bar_clone.inc(1);
-                            obj_progress_bar_clone.set_message(format!(
-                                "Download speed: {} MiB/s",
-                                downloaded_bytes.load(Ordering::Relaxed) as f64
-                                    / (1024 * 1024) as f64
-                                    / instant.elapsed().as_secs_f64(),
-                            ));
-                            Ok(())
+                        ingest_tasks.spawn_blocking(move || {
+                            process_object_partition(perpetual_db, work)
+                        });
+                    }
+                    if downloads_done && pending.is_empty() && ingest_tasks.is_empty() {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        Some(joined) = ingest_tasks.join_next(), if !ingest_tasks.is_empty() => {
+                            let outcome = match joined {
+                                Ok(result) => result,
+                                Err(join_error) => Err(anyhow!(
+                                    "Object partition ingest task failed: {join_error}"
+                                )),
+                            };
+                            match outcome {
+                                Ok((object_count, bytes_len)) => {
+                                    downloaded_bytes.fetch_add(bytes_len, Ordering::Relaxed);
+                                    objects_done.fetch_add(object_count, Ordering::Relaxed);
+                                    let total_partitions = partitions_done
+                                        .fetch_add(1, Ordering::Relaxed)
+                                        + 1;
+                                    println!(
+                                        "OBJECT_PARTITION_DONE objects={} compressed_bytes={} partitions={total_partitions}",
+                                        objects_done.load(Ordering::Relaxed),
+                                        downloaded_bytes.load(Ordering::Relaxed),
+                                    );
+                                    obj_progress_bar_clone.inc(1);
+                                    obj_progress_bar_clone.set_message(format!(
+                                        "Download speed: {} MiB/s",
+                                        downloaded_bytes.load(Ordering::Relaxed) as f64
+                                            / (1024 * 1024) as f64
+                                            / instant.elapsed().as_secs_f64(),
+                                    ));
+                                }
+                                Err(error) => {
+                                    if first_error.is_none() {
+                                        first_error = Some(error);
+                                    }
+                                    pending.clear();
+                                    downloads_done = true;
+                                }
+                            }
                         }
-                    })
-                    .await
+                        maybe_item = download_stream.next(),
+                            if !downloads_done
+                                && first_error.is_none()
+                                && pending.len() < pending_limit =>
+                        {
+                            match maybe_item {
+                                Some(Ok(work)) => pending.push_back(work),
+                                Some(Err(error)) => {
+                                    if first_error.is_none() {
+                                        first_error = Some(error);
+                                    }
+                                    pending.clear();
+                                    downloads_done = true;
+                                }
+                                None => downloads_done = true,
+                            }
+                        }
+                        else => break,
+                    }
+                }
+                if let Some(error) = first_error {
+                    return Err(error);
+                }
+                Ok(())
             },
             abort_registration,
         )
@@ -774,6 +830,41 @@ pub async fn download_bytes(
         .get(part_num)
         .expect("sha3 digest not in bucket map");
     (bytes, sha3_digest)
+}
+
+struct ObjectPartitionWork {
+    bucket: u32,
+    part_num: u32,
+    bytes: Bytes,
+    file_metadata: FileMetadata,
+    sha3_digest: [u8; 32],
+}
+
+/// Decode, checksum-verify and insert one object partition on the current
+/// blocking thread. Returns `(objects, compressed_bytes)`.
+fn process_object_partition(
+    perpetual_db: Arc<AuthorityPerpetualTables>,
+    work: ObjectPartitionWork,
+) -> Result<(u64, usize), anyhow::Error> {
+    let ObjectPartitionWork {
+        bucket,
+        part_num,
+        bytes,
+        file_metadata,
+        sha3_digest,
+    } = work;
+    let bytes_len = bytes.len();
+    let objects: Vec<LiveObject> = LiveObjectIter::new(&file_metadata, bytes)
+        .with_context(|| {
+            format!("Failed to decode object partition bucket={bucket} part={part_num}")
+        })?
+        .collect();
+    let object_count = objects.len() as u64;
+    AuthorityStore::bulk_insert_live_objects_sync(perpetual_db, objects, &sha3_digest)
+        .with_context(|| {
+            format!("Failed to insert object partition bucket={bucket} part={part_num}")
+        })?;
+    Ok((object_count, bytes_len))
 }
 
 /// An iterator over all object refs in a .ref file.

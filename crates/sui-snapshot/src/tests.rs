@@ -7,7 +7,7 @@ use crate::uploader::StateSnapshotUploader;
 use crate::writer::StateSnapshotWriterV1;
 use crate::{
     SHARD_BITS, SHARDS, accumulate_live_object_iter, accumulate_live_object_set_parallel,
-    resolve_verify_threads, shard_range,
+    resolve_ingest_parallelism, resolve_verify_threads, shard_range,
 };
 use fastcrypto::hash::MultisetHash;
 use futures::StreamExt;
@@ -44,6 +44,36 @@ pub fn insert_keys(
     for id in ids {
         let object = Object::immutable_with_id_for_testing(id);
         db.insert_object_test_only(object)?;
+    }
+    Ok(())
+}
+
+/// Populate a store with several versions per object, wrapped tombstones and
+/// wrapped versions superseded by a later normal version.
+fn insert_ingest_fixture(
+    db: &AuthorityPerpetualTables,
+    total_unique_object_ids: u64,
+) -> Result<(), anyhow::Error> {
+    let ids = ObjectID::in_range(ObjectID::ZERO, total_unique_object_ids)?;
+    for id in &ids {
+        for version in 1..=3u64 {
+            db.insert_object_test_only(Object::with_id_owner_version_for_testing(
+                *id,
+                version.into(),
+                Owner::Immutable,
+            ))?;
+        }
+    }
+    for id in ids.iter().take(16) {
+        db.insert_wrapped_object_test_only(*id, 4.into())?;
+    }
+    for id in ids.iter().skip(16).take(16) {
+        db.insert_wrapped_object_test_only(*id, 4.into())?;
+        db.insert_object_test_only(Object::with_id_owner_version_for_testing(
+            *id,
+            5.into(),
+            Owner::Immutable,
+        ))?;
     }
     Ok(())
 }
@@ -450,6 +480,226 @@ async fn strict_verify_parallel_matches_serial_with_tombstones_and_versions()
     assert_ne!(
         serial_hashes[0], serial_hashes[1],
         "strict verification hashes with and without tombstones must differ"
+    );
+    Ok(())
+}
+
+#[test]
+fn resolve_ingest_parallelism_defaults_and_minimum() {
+    assert_eq!(
+        resolve_ingest_parallelism(Some(0)),
+        1,
+        "zero requested ingest partitions must clamp to one"
+    );
+    assert_eq!(
+        resolve_ingest_parallelism(Some(3)),
+        3,
+        "explicit ingest parallelism must be preserved"
+    );
+    let default = resolve_ingest_parallelism(None);
+    assert!(
+        (1..=8).contains(&default),
+        "default ingest parallelism {default} must be within 1..=8"
+    );
+}
+
+async fn write_fixture_snapshot(
+    perpetual_db: &Arc<AuthorityPerpetualTables>,
+    include_wrapped_tombstone: bool,
+) -> Result<
+    (
+        ObjectStoreConfig,
+        ObjectStoreConfig,
+        ECMHLiveObjectSetDigest,
+    ),
+    anyhow::Error,
+> {
+    let local = temp_dir().join("local_dir");
+    let remote = temp_dir().join("remote_dir");
+    let local_store_config = ObjectStoreConfig {
+        object_store: Some(ObjectStoreType::File),
+        directory: Some(local),
+        ..Default::default()
+    };
+    let remote_store_config = ObjectStoreConfig {
+        object_store: Some(ObjectStoreType::File),
+        directory: Some(remote.clone()),
+        ..Default::default()
+    };
+    let snapshot_writer = StateSnapshotWriterV1::new(
+        &local_store_config,
+        &remote_store_config,
+        FileCompression::Zstd,
+        NonZeroUsize::new(1).unwrap(),
+    )
+    .await?;
+    let root_accumulator = ECMHLiveObjectSetDigest::from(
+        accumulate_live_object_set(perpetual_db, include_wrapped_tombstone).digest(),
+    );
+    snapshot_writer
+        .write_internal(
+            0,
+            include_wrapped_tombstone,
+            perpetual_db.clone(),
+            root_accumulator.clone(),
+        )
+        .await?;
+    Ok((local_store_config, remote_store_config, root_accumulator))
+}
+
+fn count_object_partitions(
+    remote_store_config: &ObjectStoreConfig,
+) -> Result<usize, anyhow::Error> {
+    let remote = remote_store_config
+        .directory
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing fixture directory"))?;
+    let epoch_dir = remote.join("epoch_0");
+    let mut parts = 0usize;
+    for entry in std::fs::read_dir(epoch_dir)? {
+        let entry = entry?;
+        if entry.path().extension().and_then(|ext| ext.to_str()) == Some("obj") {
+            parts += 1;
+        }
+    }
+    Ok(parts)
+}
+
+async fn restore_fixture_snapshot(
+    remote_store_config: &ObjectStoreConfig,
+    ingest_parallelism: usize,
+) -> Result<Arc<AuthorityPerpetualTables>, anyhow::Error> {
+    let restored_db_path = temp_dir();
+    let restored_local = temp_dir().join("local_dir_restore");
+    let local_store_restore_config = ObjectStoreConfig {
+        object_store: Some(ObjectStoreType::File),
+        directory: Some(restored_local),
+        ..Default::default()
+    };
+    let mut snapshot_reader = StateSnapshotReaderV1::new(
+        0,
+        remote_store_config,
+        &local_store_restore_config,
+        NonZeroUsize::new(1).unwrap(),
+        MultiProgress::new(),
+        false, // skip_reset_local_store
+        3,     // max_retries
+        8,     // legacy num_parallel_chunks
+    )
+    .await?
+    .with_ingest_parallelism(ingest_parallelism);
+    let restored_perpetual_db = Arc::new(AuthorityPerpetualTables::open(
+        &restored_db_path,
+        None,
+        None,
+    ));
+    let (_abort_handle, abort_registration) = AbortHandle::new_pair();
+    snapshot_reader
+        .read(restored_perpetual_db.clone(), abort_registration, None)
+        .await?;
+    Ok(restored_perpetual_db)
+}
+
+#[tokio::test]
+async fn test_parallel_ingest_matches_serial() -> Result<(), anyhow::Error> {
+    let db_path = temp_dir();
+    let perpetual_db = Arc::new(AuthorityPerpetualTables::open(&db_path, None, None));
+    insert_ingest_fixture(&perpetual_db, 1000)?;
+    let source_live_count = perpetual_db.iter_live_object_set(true).count() as u64;
+    assert_eq!(
+        source_live_count, 1000,
+        "fixture must have one live object per unique ID including tombstones"
+    );
+
+    let (_local_store_config, remote_store_config, root_accumulator) =
+        write_fixture_snapshot(&perpetual_db, true).await?;
+    let partition_count = count_object_partitions(&remote_store_config)?;
+    assert!(
+        partition_count >= 3,
+        "fixture must span multiple object partitions, got {partition_count}"
+    );
+
+    let source_hash = accumulate_live_object_set(&perpetual_db, true);
+    for ingest_parallelism in [1usize, 3, 8] {
+        let restored_db =
+            restore_fixture_snapshot(&remote_store_config, ingest_parallelism).await?;
+        let restored_live_count = restored_db.iter_live_object_set(true).count() as u64;
+        assert_eq!(
+            restored_live_count, source_live_count,
+            "live object count mismatch for ingest parallelism {ingest_parallelism}"
+        );
+        compare_live_objects(&perpetual_db, &restored_db, true)?;
+        let restored_hash = accumulate_live_object_set(&restored_db, true);
+        assert_eq!(
+            restored_hash, source_hash,
+            "strict-verify accumulator mismatch for ingest parallelism {ingest_parallelism}"
+        );
+        let restored_digest = ECMHLiveObjectSetDigest::from(restored_hash.digest());
+        assert_eq!(
+            restored_digest, root_accumulator,
+            "strict-verify digest mismatch for ingest parallelism {ingest_parallelism}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_parallel_ingest_propagates_partition_error() -> Result<(), anyhow::Error> {
+    let db_path = temp_dir();
+    let perpetual_db = Arc::new(AuthorityPerpetualTables::open(&db_path, None, None));
+    insert_keys(&perpetual_db, 1000)?;
+    let (_local_store_config, remote_store_config, _root_accumulator) =
+        write_fixture_snapshot(&perpetual_db, true).await?;
+
+    let remote = remote_store_config
+        .directory
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing fixture directory"))?;
+    let object_file = std::fs::read_dir(remote.join("epoch_0"))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("obj"))
+        .ok_or_else(|| anyhow::anyhow!("fixture has no object partition"))?;
+    let mut bytes = std::fs::read(&object_file)?;
+    assert!(bytes.len() >= 4, "object file too short: {}", bytes.len());
+    bytes[0..4].copy_from_slice(&0u32.to_be_bytes());
+    std::fs::write(&object_file, bytes)?;
+
+    let restored_db_path = temp_dir();
+    let restored_local = temp_dir().join("local_dir_restore");
+    let local_store_restore_config = ObjectStoreConfig {
+        object_store: Some(ObjectStoreType::File),
+        directory: Some(restored_local),
+        ..Default::default()
+    };
+    let mut snapshot_reader = StateSnapshotReaderV1::new(
+        0,
+        &remote_store_config,
+        &local_store_restore_config,
+        NonZeroUsize::new(1).unwrap(),
+        MultiProgress::new(),
+        false,
+        3,
+        8,
+    )
+    .await?
+    .with_ingest_parallelism(8);
+    let restored_perpetual_db = Arc::new(AuthorityPerpetualTables::open(
+        &restored_db_path,
+        None,
+        None,
+    ));
+    let (_abort_handle, abort_registration) = AbortHandle::new_pair();
+    let error = snapshot_reader
+        .read(restored_perpetual_db, abort_registration, None)
+        .await
+        .expect_err("corrupted object partition must fail the restore");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("Failed to decode object partition")
+            || message.contains("Failed to insert object partition")
+            || message.contains("Unexpected magic string in object file"),
+        "unexpected partition error: {message}"
     );
     Ok(())
 }

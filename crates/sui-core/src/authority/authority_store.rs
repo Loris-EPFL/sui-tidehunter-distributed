@@ -607,18 +607,7 @@ impl AuthorityStore {
         num_parallel_chunks: usize,
     ) -> SuiResult<()> {
         // Verify SHA3 over the full object set before inserting.
-        let mut hasher = Sha3_256::default();
-        for object in &objects {
-            hasher.update(object.object_reference().2.inner());
-        }
-        let sha3_digest = hasher.finalize().digest;
-        if *expected_sha3_digest != sha3_digest {
-            error!(
-                "Sha does not match! expected: {:?}, actual: {:?}",
-                expected_sha3_digest, sha3_digest
-            );
-            return Err(SuiError::from("Sha does not match"));
-        }
+        verify_live_objects_sha3(&objects, expected_sha3_digest)?;
 
         let chunk_size = objects.len().div_ceil(num_parallel_chunks).max(1);
         let mut remaining = objects;
@@ -635,6 +624,23 @@ impl AuthorityStore {
             handle.await.expect("insert task panicked")?;
         }
         Ok(())
+    }
+
+    /// Verify the partition SHA3 digest and insert its live objects on the
+    /// caller's thread, batching commits by `ObjectBatchLimits`.
+    ///
+    /// Callers may invoke this concurrently from several worker threads:
+    /// every call creates independent `DBBatch`es whose commits are safe to
+    /// overlap on both native Tidehunter and sharded-wal (see
+    /// [`Self::bulk_insert_live_objects`], which already commits its chunks
+    /// from multiple `spawn_blocking` threads).
+    pub fn bulk_insert_live_objects_sync(
+        perpetual_db: Arc<AuthorityPerpetualTables>,
+        objects: Vec<LiveObject>,
+        expected_sha3_digest: &[u8; 32],
+    ) -> SuiResult<()> {
+        verify_live_objects_sha3(&objects, expected_sha3_digest)?;
+        Self::insert_objects_chunk(perpetual_db, objects)
     }
 
     fn insert_objects_chunk(
@@ -1488,6 +1494,25 @@ pub struct LockDetailsV1Deprecated {
 
 #[cfg(test)]
 pub type LockDetailsDeprecated = LockDetailsV1Deprecated;
+
+fn verify_live_objects_sha3(
+    objects: &[LiveObject],
+    expected_sha3_digest: &[u8; 32],
+) -> SuiResult<()> {
+    let mut hasher = Sha3_256::default();
+    for object in objects {
+        hasher.update(object.object_reference().2.inner());
+    }
+    let sha3_digest = hasher.finalize().digest;
+    if *expected_sha3_digest != sha3_digest {
+        error!(
+            "Sha does not match! expected: {:?}, actual: {:?}",
+            expected_sha3_digest, sha3_digest
+        );
+        return Err(SuiError::from("Sha does not match"));
+    }
+    Ok(())
+}
 
 fn insert_objects_with_limits(
     objects: Vec<LiveObject>,

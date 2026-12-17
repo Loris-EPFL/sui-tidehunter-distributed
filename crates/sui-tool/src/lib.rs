@@ -795,6 +795,7 @@ pub async fn download_formal_snapshot(
     ingestion_url: &str,
     num_parallel_downloads: usize,
     num_parallel_chunks: usize,
+    num_parallel_ingest: usize,
     num_verify_threads: usize,
     network: Chain,
     verify: SnapshotVerifyMode,
@@ -952,7 +953,8 @@ pub async fn download_formal_snapshot(
             num_parallel_chunks,
         )
         .await
-        .context("Failed to create snapshot reader")?;
+        .context("Failed to create snapshot reader")?
+        .with_ingest_parallelism(num_parallel_ingest);
         reader
             .read(
                 perpetual_db_clone.clone(),
