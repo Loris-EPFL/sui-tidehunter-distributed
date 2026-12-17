@@ -125,7 +125,12 @@ const ADDRESS_LENGTH_BYTES: usize = 8;
 const PADDING_BYTES: usize = 3;
 const MANIFEST_FILE_HEADER_BYTES: usize =
     MAGIC_BYTES + SNAPSHOT_VERSION_BYTES + ADDRESS_LENGTH_BYTES + PADDING_BYTES;
+#[cfg(not(test))]
 const FILE_MAX_BYTES: usize = 128 * 1024 * 1024;
+// Keep unit-test snapshots multi-partition so the parallel ingest path is
+// exercised without materializing hundreds of MiB of fixture data.
+#[cfg(test)]
+const FILE_MAX_BYTES: usize = 8 * 1024;
 const OBJECT_ID_BYTES: usize = ObjectID::LENGTH;
 const SEQUENCE_NUM_BYTES: usize = 8;
 const OBJECT_DIGEST_BYTES: usize = 32;
@@ -306,6 +311,9 @@ const SHARD_PREFIX_SHIFT: u32 = 8 - SHARD_BITS;
 /// Upper bound on the default strict-verification worker count.
 const DEFAULT_MAX_VERIFY_THREADS: usize = 16;
 
+/// Upper bound on the default formal-snapshot ingest partition worker count.
+const DEFAULT_MAX_INGEST_PARALLELISM: usize = 8;
+
 /// Objects between per-shard progress lines during strict verification.
 const SHARD_PROGRESS_INTERVAL: u64 = 1_000_000;
 
@@ -325,6 +333,22 @@ pub fn resolve_verify_threads(requested: Option<usize>) -> usize {
             .unwrap_or(1)
             .min(DEFAULT_MAX_VERIFY_THREADS)
             .min(max_shards),
+    }
+}
+
+/// Resolve the number of partitions decoded, checksummed and inserted concurrently.
+///
+/// Defaults to `min(8, available cores / 2)` (at least 1), and clamps an
+/// explicit request to at least 1.
+pub fn resolve_ingest_parallelism(requested: Option<usize>) -> usize {
+    match requested {
+        Some(partitions) => partitions.max(1),
+        None => {
+            let cores = std::thread::available_parallelism()
+                .map(|cores| cores.get())
+                .unwrap_or(1);
+            (cores / 2).clamp(1, DEFAULT_MAX_INGEST_PARALLELISM)
+        }
     }
 }
 
