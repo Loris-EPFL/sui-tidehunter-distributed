@@ -10,9 +10,7 @@ use serde::de::DeserializeOwned;
 use std::env;
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(not(feature = "sharded-wal"))]
 use tidehunter::compressed_batch::BatchCodec;
-#[cfg(not(feature = "sharded-wal"))]
 use tidehunter::config::Config;
 pub use tidehunter::distributed::sui::Db;
 use tidehunter::distributed::sui::DbIterator;
@@ -76,14 +74,33 @@ pub fn open(
     (db, registry_id, sampler)
 }
 
+#[cfg(feature = "sharded-wal")]
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ShardedWalConfig {
     root: std::path::PathBuf,
-    databases: std::collections::BTreeMap<
-        String,
-        tidehunter::distributed::remote_db::RemoteDatabaseConfig,
-    >,
+    databases: std::collections::BTreeMap<String, ShardedDatabaseConfig>,
+}
+
+/// One namespace of `SUI_SHARDED_WAL_CONFIG`, with its hybrid index section as
+/// stated: the index takes Sui's resolved native rows, and the section
+/// overrides only the keys it states.
+#[cfg(feature = "sharded-wal")]
+struct ShardedDatabaseConfig {
+    remote: tidehunter::distributed::remote_db::RemoteDatabaseConfig,
+    index: Option<serde_json::Value>,
+}
+
+#[cfg(feature = "sharded-wal")]
+impl<'de> serde::Deserialize<'de> for ShardedDatabaseConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let document = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+        let index = document.get("index").cloned();
+        // `RemoteDatabaseConfig` keeps `deny_unknown_fields`, so a misspelled
+        // namespace row still fails at parse.
+        let remote = serde_json::from_value(document).map_err(serde::de::Error::custom)?;
+        Ok(Self { remote, index })
+    }
 }
 
 #[cfg(feature = "sharded-wal")]
@@ -115,6 +132,58 @@ fn namespace(path: &Path, root: &Path) -> String {
     relative.to_str().expect("UTF-8 DB namespace").to_owned()
 }
 
+/// Hybrid index keys whose value a `TH_*` variable sets in [`thdb_config`].
+#[cfg(feature = "sharded-wal")]
+const TH_INDEX_ROWS: [(&str, &str); 7] = [
+    ("frag_size", "TH_FRAG_SIZE"),
+    ("max_maps", "TH_MAX_MAPS"),
+    ("max_index_maps", "TH_MAX_INDEX_MAPS"),
+    ("max_dirty_keys", "TH_DEFAULT_MAX_DIRTY_KEYS"),
+    ("snapshot_written_bytes", "TH_SNAPSHOT_WRITTEN_BYTES"),
+    ("snapshot_unload_threshold", "TH_SNAPSHOT_UNLOAD_THRESHOLD"),
+    ("index_auto_shard_threshold", "TH_AUTOSHARD"),
+];
+
+/// Overlays the keys an `index` section states on Sui's resolved native rows.
+/// A key whose `TH_*` variable is set keeps the native value, so one row
+/// configures both measured arms.
+#[cfg(feature = "sharded-wal")]
+fn overlay_index_rows(
+    rows: &mut serde_json::Value,
+    stated: &serde_json::Map<String, serde_json::Value>,
+    env_set: impl Fn(&str) -> bool,
+) {
+    for (key, value) in stated {
+        if !TH_INDEX_ROWS
+            .iter()
+            .any(|(row, variable)| row == key && env_set(variable))
+        {
+            rows[key.as_str()] = value.clone();
+        }
+    }
+}
+
+/// The remote configuration one namespace opens with. The coordinator's hybrid
+/// index runs Sui's resolved native index rows, the values the native path
+/// gives `Db::open`, so both arms take the same `TH_*` rows and defaults.
+#[cfg(feature = "sharded-wal")]
+fn remote_config(
+    database: &ShardedDatabaseConfig,
+    metric_conf: &MetricConf,
+) -> tidehunter::distributed::remote_db::RemoteDatabaseConfig {
+    let native = thdb_config(metric_conf);
+    let mut remote = database.remote.clone().with_native_index(&native);
+    if let Some(serde_json::Value::Object(stated)) = &database.index {
+        let mut rows = serde_json::to_value(&remote.index).expect("serialize hybrid index rows");
+        overlay_index_rows(&mut rows, stated, |variable| {
+            env::var_os(variable).is_some()
+        });
+        remote.index =
+            serde_json::from_value(rows).expect("apply SUI_SHARDED_WAL_CONFIG index section");
+    }
+    remote
+}
+
 fn open_backend(
     path: &Path,
     shape: KeyShape,
@@ -126,16 +195,21 @@ fn open_backend(
         let config = sharded_config()
             .expect("sharded-wal requires SUI_SHARDED_WAL_CONFIG; native fallback is forbidden");
         let name = namespace(path, &config.root);
-        let remote = config
+        let database = config
             .databases
             .get(&name)
-            .unwrap_or_else(|| panic!("missing exact sharded-wal namespace {name:?}"))
-            .clone();
+            .unwrap_or_else(|| panic!("missing exact sharded-wal namespace {name:?}"));
+        let remote = remote_config(database, metric_conf);
+        assert!(
+            parse_env_bool("TH_SYNC_WRITES") != Some(true),
+            "TH_SYNC_WRITES=true: the sharded-wal backend has no synchronous durability; \
+             unset it or use the native backend"
+        );
         let batch_limits = (
             remote.storage.batch_limits.max_operations as usize,
             remote.storage.batch_limits.max_encoded_bytes,
         );
-        let _ = (metric_conf, metrics);
+        let _ = metrics;
         (
             Db::open_remote(path, shape, remote).expect("open sharded-wal Sui database"),
             Some(batch_limits),
@@ -614,7 +688,9 @@ pub fn default_max_dirty_keys() -> usize {
     parse_env_usize("TH_DEFAULT_MAX_DIRTY_KEYS", 1).unwrap_or(1024)
 }
 
-#[cfg(not(feature = "sharded-wal"))]
+/// Sui's resolved native index rows. The native backend hands them to
+/// `Db::open`; the sharded-wal backend hands them to the coordinator hybrid
+/// and then applies the namespace's `index` section.
 fn thdb_config(metric_conf: &MetricConf) -> Config {
     let frag_size = if let Ok(frag_size) = env::var("TH_FRAG_SIZE") {
         let frag_size = frag_size.parse().expect("Failed to parse TH_FRAG_SIZE");
@@ -918,3 +994,7 @@ mod adapter_metrics_tests {
         assert_eq!(stat_value(&stopped, "local_sampler_stopped"), Some(1.0));
     }
 }
+
+#[cfg(test)]
+#[path = "tidehunter_util_tests.rs"]
+mod tidehunter_util_tests;
