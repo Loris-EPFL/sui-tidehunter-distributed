@@ -17,7 +17,6 @@ distributed-tidehunter-bulk = []
 distributed-tidehunter-durability = ["testing"]
 distributed-tidehunter-session = ["testing"]
 sharded-wal = ["tidehunter", "distributed-tidehunter-bulk"]
-sharded-wal-fabric = ["sharded-wal", "tidehunter/experimental-fabric"]
 
 [dependencies]
 anyhow.workspace = true
