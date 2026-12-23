@@ -119,17 +119,78 @@ fn configured_root() -> Option<std::path::PathBuf> {
     env::var_os("SUI_SHARDED_WAL_ROOT").map(Into::into)
 }
 
-fn namespace(path: &Path, root: &Path) -> String {
+/// The store path relative to the configured root, or `None` for a store
+/// outside that root, which the configuration cannot name.
+fn namespace(path: &Path, root: &Path) -> Option<String> {
     let root = root.canonicalize().expect("canonicalize Sui database root");
     let path = path.canonicalize().expect("canonicalize Sui database path");
-    let relative = path
-        .strip_prefix(root)
-        .expect("Tidehunter DB outside configured Sui root");
+    let relative = path.strip_prefix(root).ok()?;
     assert!(
         !relative.as_os_str().is_empty(),
         "DB namespace must not be empty"
     );
-    relative.to_str().expect("UTF-8 DB namespace").to_owned()
+    Some(relative.to_str().expect("UTF-8 DB namespace").to_owned())
+}
+
+/// Stores that a validator or full node may place on owners. Every other store
+/// stays local: the consensus store needs batch compression, which the
+/// distributed engine does not have, and the epoch stores are created for each
+/// epoch.
+#[cfg(all(
+    feature = "sharded-wal",
+    any(test, feature = "distributed-tidehunter-session")
+))]
+const OWNER_STORES: [&str; 2] = ["store/perpetual", "checkpoints"];
+
+/// The store name without the `live/` directory: the configured root may be the
+/// node's `live` directory or its parent.
+#[cfg(feature = "sharded-wal")]
+fn store_name(namespace: &str) -> &str {
+    namespace.strip_prefix("live/").unwrap_or(namespace)
+}
+
+/// Why a node with the stores `configured` for owners must not start, or `None`.
+/// A bounded non-consensus checkpoint replay is exempt: it opens a fixed set of
+/// stores, its epoch store included.
+#[cfg(all(
+    feature = "sharded-wal",
+    any(test, feature = "distributed-tidehunter-session")
+))]
+fn policy_error<'a>(
+    configured: impl Iterator<Item = &'a str>,
+    runs_consensus: bool,
+    bounded_replay: bool,
+) -> Option<String> {
+    if bounded_replay && !runs_consensus {
+        return None;
+    }
+    let refused: Vec<&str> = configured
+        .filter(|name| !OWNER_STORES.contains(&store_name(name)))
+        .collect();
+    (!refused.is_empty()).then(|| {
+        format!(
+            "a validator or full node may place only {OWNER_STORES:?} on owners, but \
+             SUI_SHARDED_WAL_CONFIG also lists {refused:?}: the consensus store needs batch \
+             compression, which the distributed engine does not have, and epoch stores are \
+             created for each epoch. Remove these entries to open the stores locally"
+        )
+    })
+}
+
+/// [`policy_error`] of the process configuration.
+#[cfg(all(feature = "sharded-wal", feature = "distributed-tidehunter-session"))]
+pub(crate) fn distributed_policy_error(
+    runs_consensus: bool,
+    bounded_replay: bool,
+) -> Option<String> {
+    let Some(config) = sharded_config() else {
+        return Some("sharded-wal requires SUI_SHARDED_WAL_CONFIG".to_owned());
+    };
+    policy_error(
+        config.databases.keys().map(String::as_str),
+        runs_consensus,
+        bounded_replay,
+    )
 }
 
 /// Hybrid index keys whose value a `TH_*` variable sets in [`thdb_config`].
@@ -192,28 +253,8 @@ fn open_backend(
 ) -> (Arc<Db>, Option<(usize, usize)>) {
     #[cfg(feature = "sharded-wal")]
     {
-        let config = sharded_config()
-            .expect("sharded-wal requires SUI_SHARDED_WAL_CONFIG; native fallback is forbidden");
-        let name = namespace(path, &config.root);
-        let database = config
-            .databases
-            .get(&name)
-            .unwrap_or_else(|| panic!("missing exact sharded-wal namespace {name:?}"));
-        let remote = remote_config(database, metric_conf);
-        assert!(
-            parse_env_bool("TH_SYNC_WRITES") != Some(true),
-            "TH_SYNC_WRITES=true: the sharded-wal backend has no synchronous durability; \
-             unset it or use the native backend"
-        );
-        let batch_limits = (
-            remote.storage.batch_limits.max_operations as usize,
-            remote.storage.batch_limits.max_encoded_bytes,
-        );
-        let _ = metrics;
-        (
-            Db::open_remote(path, shape, remote).expect("open sharded-wal Sui database"),
-            Some(batch_limits),
-        )
+        let config = sharded_config().expect("sharded-wal requires SUI_SHARDED_WAL_CONFIG");
+        open_routed(&config, path, shape, metric_conf, metrics)
     }
     #[cfg(not(feature = "sharded-wal"))]
     {
@@ -221,16 +262,84 @@ fn open_backend(
             env::var_os("SUI_SHARDED_WAL_CONFIG").is_none(),
             "SUI_SHARDED_WAL_CONFIG requires the sharded-wal feature"
         );
-        assert!(
-            !path.join("tcp-database-authority-v1").exists(),
-            "native control cannot open a sharded-wal authority"
-        );
-        (
-            Db::open_native(path, shape, Arc::new(thdb_config(metric_conf)), metrics)
-                .expect("open native Tidehunter database"),
-            None,
-        )
+        open_local(path, shape, metric_conf, metrics)
     }
+}
+
+/// Opens one store as local Tidehunter.
+fn open_local(
+    path: &Path,
+    shape: KeyShape,
+    metric_conf: &MetricConf,
+    metrics: Arc<Metrics>,
+) -> (Arc<Db>, Option<(usize, usize)>) {
+    // A store never changes backend without a migration.
+    assert!(
+        !path.join("tcp-database-authority-v1").exists(),
+        "native control cannot open a sharded-wal authority"
+    );
+    (
+        Db::open_native(path, shape, Arc::new(thdb_config(metric_conf)), metrics)
+            .expect("open native Tidehunter database"),
+        None,
+    )
+}
+
+/// The configuration entry of the store at `path`, or `None` for a local store.
+#[cfg(feature = "sharded-wal")]
+fn owner_entry<'a>(config: &'a ShardedWalConfig, path: &Path) -> Option<&'a ShardedDatabaseConfig> {
+    let name = namespace(path, &config.root)?;
+    let entry = config.databases.get(&name);
+    if entry.is_none()
+        && let Some(listed) = config
+            .databases
+            .keys()
+            .find(|listed| store_name(listed) == store_name(&name))
+    {
+        // Opening the store locally would hide that the entry names it.
+        panic!(
+            "SUI_SHARDED_WAL_CONFIG lists {listed:?}, but below its root {:?} this store is {name:?}",
+            config.root
+        );
+    }
+    entry
+}
+
+/// Opens a listed store on its owners and every other store locally.
+#[cfg(feature = "sharded-wal")]
+fn open_routed(
+    config: &ShardedWalConfig,
+    path: &Path,
+    shape: KeyShape,
+    metric_conf: &MetricConf,
+    metrics: Arc<Metrics>,
+) -> (Arc<Db>, Option<(usize, usize)>) {
+    let Some(database) = owner_entry(config, path) else {
+        return open_local(path, shape, metric_conf, metrics);
+    };
+    assert!(
+        !path.join("shape_v2.yaml").exists(),
+        "sharded-wal cannot open a native Tidehunter database"
+    );
+    let remote = remote_config(database, metric_conf);
+    assert!(
+        parse_env_bool("TH_SYNC_WRITES") != Some(true),
+        "TH_SYNC_WRITES=true: the sharded-wal backend has no synchronous durability; \
+         unset it or use the native backend"
+    );
+    let batch_limits = (
+        remote.storage.batch_limits.max_operations as usize,
+        remote.storage.batch_limits.max_encoded_bytes,
+    );
+    #[cfg(not(test))]
+    let db = Db::open_remote(path, shape, remote);
+    // Tests reach their owners over ordinary files instead of kernel NVMe-oF.
+    #[cfg(test)]
+    let db = Db::open_remote_with_local_live_fixture(path, shape, remote, true);
+    (
+        db.expect("open sharded-wal Sui database"),
+        Some(batch_limits),
+    )
 }
 
 fn export_schema(path: &Path, db: &Db) {
@@ -239,7 +348,9 @@ fn export_schema(path: &Path, db: &Db) {
     };
     let root = configured_root()
         .expect("schema export requires SUI_SHARDED_WAL_ROOT or remote config root");
-    let name = namespace(path, &root);
+    let Some(name) = namespace(path, &root) else {
+        return;
+    };
     let output = std::path::PathBuf::from(output).join(&name);
     std::fs::create_dir_all(&output).expect("create schema output directory");
     std::fs::write(
@@ -515,7 +626,9 @@ fn register_remote_metrics(
     path: &Path,
 ) -> AdapterMetricsSampler {
     let root = configured_root();
-    let name = root.map_or_else(|| path.display().to_string(), |root| namespace(path, &root));
+    let name = root
+        .and_then(|root| namespace(path, &root))
+        .unwrap_or_else(|| path.display().to_string());
     let values = prometheus::IntGaugeVec::new(
         prometheus::Opts::new(
             "tidehunter_adapter",

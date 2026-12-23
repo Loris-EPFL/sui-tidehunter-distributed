@@ -53,6 +53,10 @@ once_cell.workspace = true
 rstest.workspace = true
 uint.workspace = true
 
+# `test-utils`: the owner and coordinator ordinary-file fixtures of the placement tests.
+[target.'cfg(not(windows))'.dev-dependencies]
+tidehunter = { git = "https://github.com/Loris-EPFL/tidehunter-distributed.git", rev = "69cf3e5c10d9602acadfea052b52f97b72df1537", version = "0.1.0", features = ["experimental-distributed", "test-utils"] }
+
 # Most packages should depend on sui-simulator instead of directly on msim, but for typed-store
 # that creates a circular dependency.
 [target.'cfg(msim)'.dependencies]

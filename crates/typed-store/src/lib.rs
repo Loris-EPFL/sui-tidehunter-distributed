@@ -24,18 +24,28 @@ pub use rocks::init_write_sync;
 pub use typed_store_error::TypedStoreError;
 pub use util::be_fix_int_ser;
 
-/// TEST-ONLY handshake before opening an experimental distributed storage session.
+/// Refuses, before any store opens, a node whose distributed store placement its
+/// role does not allow: a validator or full node may place only
+/// `store/perpetual` and `checkpoints` on owners. A bounded non-consensus
+/// checkpoint replay may place any store.
 #[cfg(feature = "distributed-tidehunter-session")]
 pub fn validate_distributed_node_role(
     runs_consensus: bool,
     bounded_replay: bool,
 ) -> std::io::Result<()> {
-    if cfg!(feature = "sharded-wal") && (!cfg!(tidehunter) || runs_consensus || !bounded_replay) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "sharded-wal requires USE_TIDEHUNTER and bounded non-consensus checkpoint replay",
+    let unsupported = |reason| std::io::Error::new(std::io::ErrorKind::Unsupported, reason);
+    if cfg!(feature = "sharded-wal") && !cfg!(tidehunter) {
+        return Err(unsupported(
+            "sharded-wal requires USE_TIDEHUNTER".to_owned(),
         ));
     }
+    #[cfg(all(feature = "sharded-wal", tidehunter))]
+    if let Some(reason) = tidehunter_util::distributed_policy_error(runs_consensus, bounded_replay)
+    {
+        return Err(unsupported(reason));
+    }
+    // Without the feature every store is local.
+    let _ = (runs_consensus, bounded_replay);
     Ok(())
 }
 
