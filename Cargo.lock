@@ -8372,7 +8372,7 @@ dependencies = [
 [[package]]
 name = "minibytes"
 version = "0.1.0"
-source = "git+https://github.com/Loris-EPFL/tidehunter-distributed.git?rev=128fe2bdfd2fda422502cf93b981a397f967f468#128fe2bdfd2fda422502cf93b981a397f967f468"
+source = "git+https://github.com/Loris-EPFL/tidehunter-distributed.git?rev=69cf3e5c10d9602acadfea052b52f97b72df1537#69cf3e5c10d9602acadfea052b52f97b72df1537"
 dependencies = [
  "bytes",
  "memmap2 0.7.1",
@@ -18021,7 +18021,7 @@ dependencies = [
 [[package]]
 name = "tidehunter"
 version = "0.1.0"
-source = "git+https://github.com/Loris-EPFL/tidehunter-distributed.git?rev=128fe2bdfd2fda422502cf93b981a397f967f468#128fe2bdfd2fda422502cf93b981a397f967f468"
+source = "git+https://github.com/Loris-EPFL/tidehunter-distributed.git?rev=69cf3e5c10d9602acadfea052b52f97b72df1537#69cf3e5c10d9602acadfea052b52f97b72df1537"
 dependencies = [
  "arc-swap",
  "bincode 1.3.3",
@@ -18035,7 +18035,7 @@ dependencies = [
  "lru 0.12.5",
  "lz4_flex",
  "memmap2 0.7.1",
- "minibytes 0.1.0 (git+https://github.com/Loris-EPFL/tidehunter-distributed.git?rev=128fe2bdfd2fda422502cf93b981a397f967f468)",
+ "minibytes 0.1.0 (git+https://github.com/Loris-EPFL/tidehunter-distributed.git?rev=69cf3e5c10d9602acadfea052b52f97b72df1537)",
  "parking_lot 0.12.3",
  "prometheus",
  "rand 0.8.5",
@@ -18080,7 +18080,7 @@ dependencies = [
 [[package]]
 name = "tidehunter-sync-core"
 version = "0.1.0"
-source = "git+https://github.com/Loris-EPFL/tidehunter-distributed.git?rev=128fe2bdfd2fda422502cf93b981a397f967f468#128fe2bdfd2fda422502cf93b981a397f967f468"
+source = "git+https://github.com/Loris-EPFL/tidehunter-distributed.git?rev=69cf3e5c10d9602acadfea052b52f97b72df1537#69cf3e5c10d9602acadfea052b52f97b72df1537"
 
 [[package]]
 name = "tikv-jemalloc-ctl"
@@ -18986,7 +18986,7 @@ dependencies = [
  "tap",
  "tempfile",
  "thiserror 1.0.69",
- "tidehunter 0.1.0 (git+https://github.com/Loris-EPFL/tidehunter-distributed.git?rev=128fe2bdfd2fda422502cf93b981a397f967f468)",
+ "tidehunter 0.1.0 (git+https://github.com/Loris-EPFL/tidehunter-distributed.git?rev=69cf3e5c10d9602acadfea052b52f97b72df1537)",
  "tokio",
  "tracing",
  "typed-store-derive",
