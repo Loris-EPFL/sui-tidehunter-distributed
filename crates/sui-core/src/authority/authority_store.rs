@@ -1556,17 +1556,12 @@ impl ObjectBatchLimits {
     const FIXED_HEADER_HEADROOM: usize = 4096;
     /// Per-mutation WAL record and batch member header slack.
     const PER_MUTATION_HEADROOM: usize = 64;
-    /// Bytes of one distributed bulk ingest batch, however large a batch the
-    /// engine accepts: a pending batch holds about twice its bytes, so 14
-    /// ingest workers fill `max_pending_bytes` = 256 MiB without waiting for
-    /// one another.
-    const REMOTE_BULK_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
     pub(crate) fn new(remote_limits: Option<(usize, usize)>) -> Self {
         match remote_limits {
             Some((max_operations, max_encoded_bytes)) => Self {
                 max_operations: max_operations.min(Self::NATIVE_MAX_OPERATIONS),
-                max_encoded_bytes: Some(max_encoded_bytes.min(Self::REMOTE_BULK_BATCH_BYTES)),
+                max_encoded_bytes: Some(max_encoded_bytes),
                 reserve_bytes: Self::OBJECT_HEADROOM + Self::FIXED_HEADER_HEADROOM,
             },
             None => Self {
