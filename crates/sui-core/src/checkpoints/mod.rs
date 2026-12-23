@@ -871,14 +871,44 @@ impl CheckpointStore {
             .next()
             .transpose()?
         {
-            let mut batch = self.tables.locally_computed_checkpoints.batch();
-            batch.schedule_delete_range(
-                &self.tables.locally_computed_checkpoints,
-                &0,
-                &last_local_summary,
-            )?;
-            batch.write()?;
+            #[cfg(not(tidehunter))]
+            {
+                let mut batch = self.tables.locally_computed_checkpoints.batch();
+                batch.schedule_delete_range(
+                    &self.tables.locally_computed_checkpoints,
+                    &0,
+                    &last_local_summary,
+                )?;
+                batch.write()?;
+            }
+            #[cfg(tidehunter)]
+            self.delete_local_summaries_below(last_local_summary)?;
             info!("Pruned local summaries up to {:?}", last_local_summary);
+        }
+        Ok(())
+    }
+
+    /// Tidehunter has no range tombstones (a local store ignores the range
+    /// delete and a distributed store refuses it), so delete by point in bounded
+    /// batches. Sequence numbers are deleted without reading their values; the
+    /// summaries are contiguous from the first one.
+    #[cfg(tidehunter)]
+    fn delete_local_summaries_below(&self, end: CheckpointSequenceNumber) -> SuiResult {
+        const DELETES_PER_BATCH: u64 = 1024;
+        let table = &self.tables.locally_computed_checkpoints;
+        let Some((mut next, _)) = table
+            .safe_iter_with_bounds(None, Some(end))
+            .next()
+            .transpose()?
+        else {
+            return Ok(());
+        };
+        while next < end {
+            let batch_end = end.min(next + DELETES_PER_BATCH);
+            let mut batch = table.batch();
+            batch.delete_batch(table, next..batch_end)?;
+            batch.write()?;
+            next = batch_end;
         }
         Ok(())
     }
@@ -3578,6 +3608,30 @@ mod tests {
         VerifiedCheckpoint::new_unchecked(
             CertifiedCheckpointSummary::new(summary, vec![signed.into_sig()], &committee).unwrap(),
         )
+    }
+
+    // RocksDB reads ignore range deletions until compaction.
+    #[cfg(tidehunter)]
+    #[tokio::test]
+    async fn prune_local_summaries_keeps_only_the_last_one() {
+        let (_directory, store) = control_cache_store();
+        let table = &store.tables.locally_computed_checkpoints;
+        // More rows than one delete batch, and a first row above zero.
+        let sequences = 5..1200;
+        let summary = control_cache_checkpoint(0).data().clone();
+        let mut batch = table.batch();
+        batch
+            .insert_batch(table, sequences.clone().map(|seq| (seq, summary.clone())))
+            .unwrap();
+        batch.write().unwrap();
+
+        store.prune_local_summaries().unwrap();
+
+        let left: Vec<u64> = table
+            .safe_iter_with_bounds(None, None)
+            .map(|row| row.unwrap().0)
+            .collect();
+        assert_eq!(left, vec![sequences.end - 1]);
     }
 
     #[tokio::test]
