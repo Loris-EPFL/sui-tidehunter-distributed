@@ -134,7 +134,7 @@ fn namespace(path: &Path, root: &Path) -> String {
 
 /// Hybrid index keys whose value a `TH_*` variable sets in [`thdb_config`].
 #[cfg(feature = "sharded-wal")]
-const TH_INDEX_ROWS: [(&str, &str); 7] = [
+const TH_INDEX_ROWS: [(&str, &str); 8] = [
     ("frag_size", "TH_FRAG_SIZE"),
     ("max_maps", "TH_MAX_MAPS"),
     ("max_index_maps", "TH_MAX_INDEX_MAPS"),
@@ -142,6 +142,10 @@ const TH_INDEX_ROWS: [(&str, &str); 7] = [
     ("snapshot_written_bytes", "TH_SNAPSHOT_WRITTEN_BYTES"),
     ("snapshot_unload_threshold", "TH_SNAPSHOT_UNLOAD_THRESHOLD"),
     ("index_auto_shard_threshold", "TH_AUTOSHARD"),
+    (
+        "memory_gauge_interval_secs",
+        "TH_MEMORY_GAUGE_INTERVAL_SECS",
+    ),
 ];
 
 /// Overlays the keys an `index` section states on Sui's resolved native rows.
@@ -755,6 +759,9 @@ fn thdb_config(metric_conf: &MetricConf) -> Config {
         batch_codec,
         compressed_batch_cache_bytes,
         relocation_max_reclaim_pct: 100,
+        // The walk over all cells is off unless a run asks for the gauges.
+        memory_gauge_interval_secs: parse_env_usize("TH_MEMORY_GAUGE_INTERVAL_SECS", 0).unwrap_or(0)
+            as u64,
         ..Config::default()
     };
 
