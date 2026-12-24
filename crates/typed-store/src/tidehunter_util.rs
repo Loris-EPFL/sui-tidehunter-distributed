@@ -285,6 +285,31 @@ fn open_local(
     )
 }
 
+/// Fails unless the configuration places the store at every one of `paths` on
+/// owners, for a caller that must not open any of them locally. Creates the
+/// directories, which the stores need anyway.
+#[cfg(feature = "sharded-wal")]
+pub fn require_owner_stores(paths: &[&Path]) -> Result<(), String> {
+    let config = sharded_config().ok_or("sharded-wal requires SUI_SHARDED_WAL_CONFIG")?;
+    require_entries(&config, paths)
+}
+
+#[cfg(feature = "sharded-wal")]
+fn require_entries(config: &ShardedWalConfig, paths: &[&Path]) -> Result<(), String> {
+    for path in paths {
+        std::fs::create_dir_all(path)
+            .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+        if owner_entry(config, path).is_none() {
+            return Err(format!(
+                "SUI_SHARDED_WAL_CONFIG (root {:?}) does not list the store {}",
+                config.root,
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The configuration entry of the store at `path`, or `None` for a local store.
 #[cfg(feature = "sharded-wal")]
 fn owner_entry<'a>(config: &'a ShardedWalConfig, path: &Path) -> Option<&'a ShardedDatabaseConfig> {

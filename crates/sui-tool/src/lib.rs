@@ -851,6 +851,15 @@ pub async fn download_formal_snapshot(
         staging
     };
 
+    // A node opens an unlisted store locally; a restore must not, or it would
+    // silently fill a local database instead of the distributed one.
+    #[cfg(all(tidehunter, feature = "sharded-wal"))]
+    typed_store::tidehunter_util::require_owner_stores(&[
+        &path.join("store").join("perpetual"),
+        &path.join("checkpoints"),
+    ])
+    .map_err(|error| anyhow!(error))?;
+
     // Start prometheus server so that we can serve metrics during snapshot download
     let metrics_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), metrics_port);
     let registry_service = mysten_metrics::start_prometheus_server(metrics_addr);

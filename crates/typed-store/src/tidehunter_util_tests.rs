@@ -133,6 +133,12 @@ mod placement {
         assert_eq!(stores.map(remote), [true, true, false]);
         assert!(owner_entry(&listed, &outside).is_none());
 
+        // A restore must find both of its stores on owners.
+        let [perpetual, checkpoints, _] = stores.map(|store| root.join(store));
+        assert_eq!(require_entries(&listed, &[&perpetual, &checkpoints]), Ok(()));
+        let partial = config(&root, serde_json::json!({"store/perpetual": entry}));
+        assert!(require_entries(&partial, &[&perpetual, &checkpoints]).is_err());
+
         // The same stores named relative to another root must not open locally.
         let shifted = config(directory.path(), serde_json::json!({"checkpoints": entry}));
         let opened =
