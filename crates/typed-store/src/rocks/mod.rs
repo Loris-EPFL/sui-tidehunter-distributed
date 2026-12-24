@@ -1840,6 +1840,33 @@ impl DBBatch {
     }
 }
 
+#[cfg(tidehunter)]
+impl<V: Serialize + DeserializeOwned> DBMap<u64, V> {
+    /// Deletes the rows below `end` by point, in bounded batches. Tidehunter has
+    /// no range tombstones: a local store ignores a range delete and a
+    /// distributed store refuses it. Every number from the first row on is
+    /// deleted, so the rows are expected to be contiguous and only the first
+    /// one is read.
+    pub fn delete_below_by_point(&self, end: u64) -> Result<(), TypedStoreError> {
+        const DELETES_PER_BATCH: u64 = 1024;
+        let Some((mut next, _)) = self
+            .safe_iter_with_bounds(None, Some(end))
+            .next()
+            .transpose()?
+        else {
+            return Ok(());
+        };
+        while next < end {
+            let batch_end = end.min(next + DELETES_PER_BATCH);
+            let mut batch = self.batch();
+            batch.delete_batch(self, next..batch_end)?;
+            batch.write()?;
+            next = batch_end;
+        }
+        Ok(())
+    }
+}
+
 impl<'a, K, V> Map<'a, K, V> for DBMap<K, V>
 where
     K: Serialize + DeserializeOwned,

@@ -205,6 +205,61 @@ mod placement {
         }
     }
 
+    /// The batched point delete that prunes the local checkpoint summaries, on a
+    /// store held by an owner.
+    #[tokio::test]
+    async fn a_batched_prune_on_an_owner_store_leaves_exactly_the_newer_rows() {
+        use crate::rocks::{DBMap, Database, Storage};
+        use crate::traits::Map;
+
+        let directory = tempfile::tempdir().unwrap();
+        let owner = Owner::start(directory.path().join("owner"));
+        let root = directory.path().join("live");
+        let path = root.join("checkpoints");
+        std::fs::create_dir_all(&path).unwrap();
+        let config = config(
+            &root,
+            serde_json::json!({"checkpoints": database(&owner.address)}),
+        );
+        let open = || {
+            let mut shape = KeyShapeBuilder::new();
+            shape.add_key_space("rows", 8, 1, KeyType::uniform(1));
+            let metric_conf = MetricConf::new("owner_prune");
+            let (db, limits) =
+                open_routed(&config, &path, shape.build(), &metric_conf, Metrics::new());
+            assert!(limits.is_some(), "the store must be on the owner");
+            let database = Arc::new(Database::new(
+                Storage::TideHunter(db.clone()),
+                metric_conf,
+                None,
+            ));
+            let table = DBMap::<u64, u64>::reopen_th(database, "rows", db.ks("rows"), None);
+            (db, table)
+        };
+
+        let (db, table) = open();
+        let mut batch = table.batch();
+        batch
+            .insert_batch(&table, (5u64..3000).map(|row| (row, row * 2)))
+            .unwrap();
+        batch.write().unwrap();
+        // Several delete batches, and rows above the bound that must stay.
+        table.delete_below_by_point(2500).unwrap();
+        drop(table);
+        db.wait_for_background_threads_to_finish().unwrap();
+
+        let (db, table) = open();
+        let left: Vec<(u64, u64)> = table.safe_iter().map(Result::unwrap).collect();
+        assert_eq!(
+            left,
+            (2500u64..3000)
+                .map(|row| (row, row * 2))
+                .collect::<Vec<_>>()
+        );
+        drop(table);
+        db.wait_for_background_threads_to_finish().unwrap();
+    }
+
     // `MetricConf` spawns its sampling task on the runtime.
     #[tokio::test]
     async fn a_mixed_placement_closes_and_reopens_with_every_write() {
