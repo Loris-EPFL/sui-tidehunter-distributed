@@ -356,11 +356,13 @@ fn open_routed(
         remote.storage.batch_limits.max_operations as usize,
         remote.storage.batch_limits.max_encoded_bytes,
     );
+    // The registry Sui scrapes, as the local backend gets it, so that the
+    // coordinator's index and flusher metrics are exported.
     #[cfg(not(test))]
-    let db = Db::open_remote(path, shape, remote);
+    let db = Db::open_remote_with_metrics(path, shape, remote, metrics);
     // Tests reach their owners over ordinary files instead of kernel NVMe-oF.
     #[cfg(test)]
-    let db = Db::open_remote_with_local_live_fixture(path, shape, remote, true);
+    let db = Db::open_remote_with_local_live_fixture_metrics(path, shape, remote, true, metrics);
     (
         db.expect("open sharded-wal Sui database"),
         Some(batch_limits),
