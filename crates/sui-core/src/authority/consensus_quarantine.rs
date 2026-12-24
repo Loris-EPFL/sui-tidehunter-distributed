@@ -1185,7 +1185,7 @@ mod tests {
     async fn test_shared_version_initialization_propagates_storage_read_error() {
         let state = TestAuthorityBuilder::new().build().await;
         let epoch_store = state.epoch_store_for_testing();
-        let tables = epoch_store.tables().unwrap();
+        let tables = epoch_store.tables();
         let corrupt_key = (ObjectID::random(), SequenceNumber::from_u64(1));
         let absent_key = (ObjectID::random(), SequenceNumber::from_u64(1));
 

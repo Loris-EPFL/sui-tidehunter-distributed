@@ -1169,6 +1169,7 @@ impl NodeConfig {
                 download_concurrency: NonZeroUsize::new(config.concurrency)
                     .unwrap_or(NonZeroUsize::new(5).unwrap()),
                 remote_store_config: ObjectStoreConfig::default(),
+                sync_without_peers: config.sync_without_peers,
             })
     }
 
@@ -1540,11 +1541,19 @@ pub struct ArchiveReaderConfig {
     pub ingestion_url: Option<String>,
     pub remote_store_options: Vec<(String, String)>,
     pub remote_store_headers: Vec<(String, String)>,
+    /// See [`StateArchiveConfig::sync_without_peers`].
+    pub sync_without_peers: bool,
 }
 
 #[derive(Default, Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct StateArchiveConfig {
+    /// Read checkpoints from the archive even when no peer is connected. Without
+    /// this the archive only fills the gap below the oldest checkpoint a peer
+    /// still holds. Meant for replaying a recorded range on a node without peers;
+    /// checkpoints are verified as usual.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sync_without_peers: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object_store_config: Option<ObjectStoreConfig>,
     pub concurrency: usize,
