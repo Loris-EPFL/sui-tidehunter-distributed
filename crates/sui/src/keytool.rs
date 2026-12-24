@@ -104,11 +104,11 @@ pub enum KeyToolCommand {
         #[clap(long, default_value = "0")]
         cur_epoch: u64,
     },
-    /// Generate a new keypair with key scheme flag {ed25519 | secp256k1 | secp256r1}
+    /// Generate a new keypair with key scheme flag {ed25519 | secp256k1 | secp256r1 | mldsa65}
     /// with optional derivation path, default to m/44'/784'/0'/0'/0' for ed25519 or
-    /// m/54'/784'/0'/0/0 for secp256k1 or m/74'/784'/0'/0/0 for secp256r1. Word
-    /// length can be { word12 | word15 | word18 | word21 | word24} default to word12
-    /// if not specified.
+    /// m/54'/784'/0'/0/0 for secp256k1 or m/74'/784'/0'/0/0 for secp256r1 or
+    /// m/94'/784'/0'/0'/0' for mldsa65. Word length can be { word12 | word15 | word18 |
+    /// word21 | word24} default to word12 if not specified.
     ///
     /// The keypair file is output to the current directory. The content of the file is
     /// a Base64 encoded string of 33-byte `flag || privkey`.
@@ -121,11 +121,11 @@ pub enum KeyToolCommand {
     },
 
     /// Add a new key to Sui CLI Keystore using either the input mnemonic phrase or a Bech32 encoded 33-byte
-    /// `flag || privkey` starting with "suiprivkey", the key scheme flag {ed25519 | secp256k1 | secp256r1}
+    /// `flag || privkey` starting with "suiprivkey", the key scheme flag {ed25519 | secp256k1 | secp256r1 | mldsa65}
     /// and an optional derivation path, default to m/44'/784'/0'/0'/0' for ed25519 or m/54'/784'/0'/0/0
-    /// for secp256k1 or m/74'/784'/0'/0/0 for secp256r1. Supports mnemonic phrase of word length 12, 15,
-    /// 18, 21, 24. Set an alias for the key with the --alias flag. If no alias is provided, the tool will
-    /// automatically generate one.
+    /// for secp256k1 or m/74'/784'/0'/0/0 for secp256r1 or m/94'/784'/0'/0'/0' for mldsa65. Supports
+    /// mnemonic phrase of word length 12, 15, 18, 21, 24. Set an alias for the key with the --alias flag.
+    /// If no alias is provided, the tool will automatically generate one.
     Import {
         /// Sets an alias for this address. The alias must start with a letter and can contain only letters, digits, hyphens (-), or underscores (_).
         #[clap(long)]
@@ -168,9 +168,7 @@ pub enum KeyToolCommand {
     /// result can be used as signature field for `sui client execute-signed-tx`. The sum
     /// of weights of all signatures must be >= the threshold.
     ///
-    /// The order of `sigs` must be the same as the order of `pks`.
-    /// e.g. for [pk1, pk2, pk3, pk4, pk5], [sig1, sig2, sig5] is valid, but
-    /// [sig2, sig1, sig5] is invalid.
+    /// The `sigs` may be given in any order.
     MultiSigCombinePartialSig {
         #[clap(long, num_args(1..))]
         sigs: Vec<GenericSignature>,
@@ -550,6 +548,8 @@ impl KeyToolCommand {
                     let tx_bytes = Base64::decode(&tx_bytes)
                         .map_err(|e| anyhow!("Invalid base64 tx bytes: {:?}", e))?;
                     let tx_data: TransactionData = bcs::from_bytes(&tx_bytes)?;
+                    // Aliases live on chain, so a multisig that signs as one cannot be confirmed here.
+                    let is_signer = tx_data.required_signers().contains(&address);
                     let s = GenericSignature::MultiSig(multisig);
                     let res = s.verify_authenticator(
                         &IntentMessage::new(Intent::sui_transaction(), tx_data),
@@ -560,6 +560,13 @@ impl KeyToolCommand {
                     );
 
                     match res {
+                        Ok(()) if !is_signer => {
+                            output.sig_verify_result = format!(
+                                "The signature is valid, but {address} is not the sender or gas \
+                                 owner of this transaction. It counts only if {address} is an \
+                                 address alias of one of them."
+                            )
+                        }
                         Ok(()) => output.sig_verify_result = "OK".to_string(),
                         Err(e) => output.sig_verify_result = format!("{:?}", e),
                     };
@@ -729,6 +736,7 @@ impl KeyToolCommand {
                             SuiKeyPair::Ed25519(kp) => kp.encode_base64(),
                             SuiKeyPair::Secp256k1(kp) => kp.encode_base64(),
                             SuiKeyPair::Secp256r1(kp) => kp.encode_base64(),
+                            SuiKeyPair::MLDSA65(kp) => kp.encode_base64(),
                         };
                         KeypairData {
                             account_keypair: keypair.encode_base64(),
@@ -1420,6 +1428,12 @@ impl Display for CommandOutput {
                     .with(tabled::settings::Style::rounded().horizontals([]))
                     .to_string();
 
+                let sui_signature = if uses_mldsa65(&data.sui_signature) {
+                    abbreviate(&data.sui_signature, "signature")
+                } else {
+                    data.sui_signature.clone()
+                };
+
                 let mut builder = Builder::default();
                 builder
                     .set_header([
@@ -1431,7 +1445,7 @@ impl Display for CommandOutput {
                         "suiAddress",
                     ])
                     .push_record([
-                        &data.sui_signature,
+                        &sui_signature,
                         &data.digest,
                         &data.raw_intent_msg,
                         &intent_table,
@@ -1445,7 +1459,8 @@ impl Display for CommandOutput {
                 write!(formatter, "{}", table)
             }
             _ => {
-                let json_obj = json![self];
+                let mut json_obj = json![self];
+                abbreviate_mldsa65(&mut json_obj);
                 let mut table = json_to_table(&json_obj);
                 let style = tabled::settings::Style::rounded().horizontals([]);
                 table.with(style);
@@ -1453,6 +1468,65 @@ impl Display for CommandOutput {
                 write!(formatter, "{}", table)
             }
         }
+    }
+}
+
+// A base64 ML-DSA-65 public key is 2,604 chars vs. 44 for Ed25519, and a signature is 4,412
+// vs. 88. In the table the cell wraps into many lines and every other cell in the row is padded
+// to match, so for that scheme the pretty view shows only the ends. `--json` shows all of it.
+const ABBREVIATED_EDGE: usize = 16;
+
+fn abbreviate(encoded: &str, what: &str) -> String {
+    format!(
+        "{}...{} ({} chars, add --json for the full {what})",
+        &encoded[..ABBREVIATED_EDGE],
+        &encoded[encoded.len() - ABBREVIATED_EDGE..],
+        encoded.len()
+    )
+}
+
+/// Whether a serialized signature is an ML-DSA-65 one, or a multisig with an ML-DSA-65 member.
+fn uses_mldsa65(serialized_sig: &str) -> bool {
+    match GenericSignature::decode_base64(serialized_sig) {
+        Ok(GenericSignature::MultiSig(multisig)) => multisig.uses_mldsa65(),
+        Ok(GenericSignature::MultiSigLegacy(multisig)) => multisig.uses_mldsa65(),
+        Ok(sig) => sig.is_mldsa65(),
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn abbreviate_mldsa65(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mldsa65_key = map
+                .get("publicBase64Key")
+                .and_then(|pk| pk.as_str())
+                .is_some_and(|pk| {
+                    matches!(PublicKey::decode_base64(pk), Ok(PublicKey::MLDSA65(_)))
+                });
+            for (key, inner) in map.iter_mut() {
+                let serde_json::Value::String(encoded) = inner else {
+                    abbreviate_mldsa65(inner);
+                    continue;
+                };
+                match key.as_str() {
+                    "publicBase64Key" if mldsa65_key => *encoded = abbreviate(encoded, "key"),
+                    // The signature of a multisig member, next to the member's public key.
+                    "sigBase64" if mldsa65_key => *encoded = abbreviate(encoded, "signature"),
+                    "multisigParsed"
+                    | "multisigSerialized"
+                    | "multisigLegacyParsed"
+                    | "multisigLegacySerialized"
+                        if uses_mldsa65(encoded) =>
+                    {
+                        *encoded = abbreviate(encoded, "signature")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(abbreviate_mldsa65),
+        _ => {}
     }
 }
 

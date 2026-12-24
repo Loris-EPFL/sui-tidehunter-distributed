@@ -26,6 +26,7 @@ Sui object identifiers
 -  [Function `bridge`](#sui_object_bridge)
 -  [Function `address_alias_state`](#sui_object_address_alias_state)
 -  [Function `forwarding_address_registry`](#sui_object_forwarding_address_registry)
+-  [Function `freeze_list`](#sui_object_freeze_list)
 -  [Function `uid_as_inner`](#sui_object_uid_as_inner)
 -  [Function `uid_to_inner`](#sui_object_uid_to_inner)
 -  [Function `uid_to_bytes`](#sui_object_uid_to_bytes)
@@ -38,8 +39,10 @@ Sui object identifiers
 -  [Function `id_address`](#sui_object_id_address)
 -  [Function `borrow_uid`](#sui_object_borrow_uid)
 -  [Function `new_uid_from_hash`](#sui_object_new_uid_from_hash)
+-  [Function `is_shared_input`](#sui_object_is_shared_input)
 -  [Function `delete_impl`](#sui_object_delete_impl)
 -  [Function `record_new_uid_from_hash`](#sui_object_record_new_uid_from_hash)
+-  [Function `is_shared_input_impl`](#sui_object_is_shared_input_impl)
 
 
 <pre><code><b>use</b> <a href="../std/ascii.md#std_ascii">std::ascii</a>;
@@ -229,6 +232,16 @@ The hardcoded ID for the singleton ForwardingAddressRegistry object.
 
 
 <pre><code><b>const</b> <a href="../sui/object.md#sui_object_SUI_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID">SUI_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID</a>: <b>address</b> = 0xfa;
+</code></pre>
+
+
+
+<a name="sui_object_SUI_FREEZE_LIST_OBJECT_ID"></a>
+
+The hardcoded ID for the singleton FreezeList object.
+
+
+<pre><code><b>const</b> <a href="../sui/object.md#sui_object_SUI_FREEZE_LIST_OBJECT_ID">SUI_FREEZE_LIST_OBJECT_ID</a>: <b>address</b> = 0xcf;
 </code></pre>
 
 
@@ -722,6 +735,34 @@ This should only be called once from <code><a href="../sui/forwarding_address.md
 
 </details>
 
+<a name="sui_object_freeze_list"></a>
+
+## Function `freeze_list`
+
+Create the <code><a href="../sui/object.md#sui_object_UID">UID</a></code> for the singleton <code>FreezeList</code> object.
+This should only be called once from <code><a href="../sui/coin_regulation.md#sui_coin_regulation">coin_regulation</a></code>.
+
+
+<pre><code><b>public</b>(<a href="../sui/package.md#sui_package">package</a>) <b>fun</b> <a href="../sui/object.md#sui_object_freeze_list">freeze_list</a>(): <a href="../sui/object.md#sui_object_UID">sui::object::UID</a>
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(<a href="../sui/package.md#sui_package">package</a>) <b>fun</b> <a href="../sui/object.md#sui_object_freeze_list">freeze_list</a>(): <a href="../sui/object.md#sui_object_UID">UID</a> {
+    <a href="../sui/object.md#sui_object_UID">UID</a> {
+        <a href="../sui/object.md#sui_object_id">id</a>: <a href="../sui/object.md#sui_object_ID">ID</a> { bytes: <a href="../sui/object.md#sui_object_SUI_FREEZE_LIST_OBJECT_ID">SUI_FREEZE_LIST_OBJECT_ID</a> },
+    }
+}
+</code></pre>
+
+
+
+</details>
+
 <a name="sui_object_uid_as_inner"></a>
 
 ## Function `uid_as_inner`
@@ -1033,6 +1074,31 @@ Generate a new UID specifically used for creating a UID from a hash
 
 </details>
 
+<a name="sui_object_is_shared_input"></a>
+
+## Function `is_shared_input`
+
+Returns true if <code><a href="../sui/object.md#sui_object_id">id</a></code> belongs to a shared object that is an input to this transaction.
+
+
+<pre><code><b>public</b>(<a href="../sui/package.md#sui_package">package</a>) <b>fun</b> <a href="../sui/object.md#sui_object_is_shared_input">is_shared_input</a>(<a href="../sui/object.md#sui_object_id">id</a>: &<a href="../sui/object.md#sui_object_UID">sui::object::UID</a>): bool
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>public</b>(<a href="../sui/package.md#sui_package">package</a>) <b>fun</b> <a href="../sui/object.md#sui_object_is_shared_input">is_shared_input</a>(<a href="../sui/object.md#sui_object_id">id</a>: &<a href="../sui/object.md#sui_object_UID">UID</a>): bool {
+    <a href="../sui/object.md#sui_object_is_shared_input_impl">is_shared_input_impl</a>(<a href="../sui/object.md#sui_object_id">id</a>.<a href="../sui/object.md#sui_object_id">id</a>.bytes)
+}
+</code></pre>
+
+
+
+</details>
+
 <a name="sui_object_delete_impl"></a>
 
 ## Function `delete_impl`
@@ -1071,6 +1137,28 @@ Generate a new UID specifically used for creating a UID from a hash
 
 
 <pre><code><b>native</b> <b>fun</b> <a href="../sui/object.md#sui_object_record_new_uid_from_hash">record_new_uid_from_hash</a>(parent: <b>address</b>, bytes: <b>address</b>);
+</code></pre>
+
+
+
+</details>
+
+<a name="sui_object_is_shared_input_impl"></a>
+
+## Function `is_shared_input_impl`
+
+
+
+<pre><code><b>fun</b> <a href="../sui/object.md#sui_object_is_shared_input_impl">is_shared_input_impl</a>(<a href="../sui/object.md#sui_object_id">id</a>: <b>address</b>): bool
+</code></pre>
+
+
+
+<details>
+<summary>Implementation</summary>
+
+
+<pre><code><b>native</b> <b>fun</b> <a href="../sui/object.md#sui_object_is_shared_input_impl">is_shared_input_impl</a>(<a href="../sui/object.md#sui_object_id">id</a>: <b>address</b>): bool;
 </code></pre>
 
 

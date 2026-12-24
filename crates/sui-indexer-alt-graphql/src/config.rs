@@ -10,9 +10,8 @@ use serde::Serialize;
 use sui_indexer_alt_reader::ledger_grpc_reader::MAX_BATCH_GET_OBJECTS;
 use sui_indexer_alt_reader::ledger_grpc_reader::MAX_BATCH_GET_TRANSACTIONS;
 use sui_name_service::NameServiceConfig;
-use sui_protocol_config::Chain;
 use sui_protocol_config::ProtocolConfig;
-use sui_protocol_config::ProtocolVersion;
+use sui_protocol_config::max_across_protocol;
 use sui_types::base_types::ObjectID;
 use sui_types::base_types::SuiAddress;
 
@@ -134,6 +133,10 @@ pub struct Limits {
     /// `max_batch_get_transactions`.
     pub max_batch_get_objects: u32,
 
+    /// Number of HTTP/2 connections each ledger gRPC (kv-rpc) reader spreads its requests over, so
+    /// concurrent calls are not capped by one connection's flow-control window.
+    pub ledger_grpc_num_connections: usize,
+
     /// Maximum (and default) number of object changes that can be returned in a single page of
     /// `TransactionEffects.objectChanges`.
     pub page_size_override_fx_object_changes: u32,
@@ -149,12 +152,14 @@ pub struct Limits {
     /// Maximum number of type parameters a type can have.
     pub max_type_argument_width: usize,
 
-    /// Maximum number of datatypes that need to be processed when calculating the layout of a
-    /// single type.
+    /// Maximum number of datatypes processed and nodes in each type tag during resolution.
     pub max_type_nodes: usize,
 
     /// Maximum nesting allowed in datatype fields when calculating the layout of a single type.
     pub max_move_value_depth: usize,
+
+    /// Maximum cumulative number of layout and type-tag nodes constructed or copied.
+    pub max_type_resolution_work: usize,
 
     /// Maximum budget in bytes to spend when outputting a structured Move value.
     pub max_move_value_bound: usize,
@@ -194,12 +199,14 @@ pub struct LimitsLayer {
     pub max_multi_get_size: Option<u32>,
     pub max_batch_get_transactions: Option<u32>,
     pub max_batch_get_objects: Option<u32>,
+    pub ledger_grpc_num_connections: Option<usize>,
     pub page_size_override_fx_object_changes: Option<u32>,
     pub page_size_override_packages: Option<u32>,
     pub max_type_argument_depth: Option<usize>,
     pub max_type_argument_width: Option<usize>,
     pub max_type_nodes: Option<usize>,
     pub max_move_value_depth: Option<usize>,
+    pub max_type_resolution_work: Option<usize>,
     pub max_move_value_bound: Option<usize>,
     pub max_display_field_depth: Option<usize>,
     pub max_display_format_nodes: Option<usize>,
@@ -248,8 +255,8 @@ pub struct SubscriptionConfig {
     /// Subscribers that fall behind by this many checkpoints receive a lagged error.
     pub broadcast_buffer: usize,
 
-    /// How often (in milliseconds) the eviction task checks the `kv_packages` watermark
-    /// and evicts indexed packages from the streaming index.
+    /// How often (in milliseconds) the eviction task checks the `ledger_grpc` watermark
+    /// and evicts indexed packages, transactions, and objects from the streamed caches.
     pub package_eviction_interval_ms: u64,
 
     /// Number of checkpoints fetched concurrently per chunk during upstream gap recovery.
@@ -277,7 +284,18 @@ pub struct SubscriptionConfig {
     /// reach that checkpoint; a far-future request would hold a connection open indefinitely, so it
     /// is rejected instead. Raising this admits starts further past the tip, at the cost of
     /// connections parked waiting longer.
+    ///
+    /// `afterCheckpoint` and the `after` cursor's checkpoint are checked when the subscription
+    /// starts.
     pub max_start_checkpoints_ahead_of_tip: u64,
+
+    /// For a subscription that opted into progress (the `progress` argument), the number of
+    /// consecutive live checkpoints with no match after which it delivers a live progress edge (a
+    /// cursor with a `null` node), letting a client on a sparse filter resume from near the tip
+    /// instead of from its last match. Lower values advance the resume point sooner at the cost of
+    /// more payloads on sparse filters. 0 disables live progress edges; backfill still delivers one
+    /// per scan page that ends past its last match.
+    pub unmatched_checkpoints_before_progress: u64,
 
     /// Maximum number of concurrent subscriptions the server admits at once. A subscription opened
     /// while this many are already active is rejected so it can retry later.
@@ -294,6 +312,8 @@ impl Default for SubscriptionConfig {
             per_subscriber_max_output_nodes_per_second: 1_000_000,
             // About a minute at the average checkpoint rate.
             max_start_checkpoints_ahead_of_tip: 300,
+            // About a minute on mainnet.
+            unmatched_checkpoints_before_progress: 240,
             max_subscribers: 512,
         }
     }
@@ -308,6 +328,7 @@ pub struct SubscriptionLayer {
     pub max_concurrent_resolutions: Option<usize>,
     pub per_subscriber_max_output_nodes_per_second: Option<u32>,
     pub max_start_checkpoints_ahead_of_tip: Option<u64>,
+    pub unmatched_checkpoints_before_progress: Option<u64>,
     pub max_subscribers: Option<usize>,
 }
 
@@ -330,6 +351,9 @@ impl SubscriptionLayer {
             max_start_checkpoints_ahead_of_tip: self
                 .max_start_checkpoints_ahead_of_tip
                 .unwrap_or(base.max_start_checkpoints_ahead_of_tip),
+            unmatched_checkpoints_before_progress: self
+                .unmatched_checkpoints_before_progress
+                .unwrap_or(base.unmatched_checkpoints_before_progress),
             max_subscribers: self.max_subscribers.unwrap_or(base.max_subscribers),
         }
     }
@@ -470,6 +494,7 @@ impl Limits {
             max_type_argument_width: self.max_type_argument_width,
             max_type_nodes: self.max_type_nodes,
             max_move_value_depth: self.max_move_value_depth,
+            max_type_resolution_work: self.max_type_resolution_work,
         }
     }
 
@@ -503,6 +528,9 @@ impl LimitsLayer {
             max_batch_get_objects: self
                 .max_batch_get_objects
                 .unwrap_or(base.max_batch_get_objects),
+            ledger_grpc_num_connections: self
+                .ledger_grpc_num_connections
+                .unwrap_or(base.ledger_grpc_num_connections),
             page_size_override_fx_object_changes: self
                 .page_size_override_fx_object_changes
                 .unwrap_or(base.page_size_override_fx_object_changes),
@@ -519,6 +547,9 @@ impl LimitsLayer {
             max_move_value_depth: self
                 .max_move_value_depth
                 .unwrap_or(base.max_move_value_depth),
+            max_type_resolution_work: self
+                .max_type_resolution_work
+                .unwrap_or(base.max_type_resolution_work),
             max_move_value_bound: self
                 .max_move_value_bound
                 .unwrap_or(base.max_move_value_bound),
@@ -597,12 +628,14 @@ impl From<Limits> for LimitsLayer {
             max_multi_get_size: Some(value.max_multi_get_size),
             max_batch_get_transactions: Some(value.max_batch_get_transactions),
             max_batch_get_objects: Some(value.max_batch_get_objects),
+            ledger_grpc_num_connections: Some(value.ledger_grpc_num_connections),
             page_size_override_fx_object_changes: Some(value.page_size_override_fx_object_changes),
             page_size_override_packages: Some(value.page_size_override_packages),
             max_type_argument_depth: Some(value.max_type_argument_depth),
             max_type_argument_width: Some(value.max_type_argument_width),
             max_type_nodes: Some(value.max_type_nodes),
             max_move_value_depth: Some(value.max_move_value_depth),
+            max_type_resolution_work: Some(value.max_type_resolution_work),
             max_move_value_bound: Some(value.max_move_value_bound),
             max_display_field_depth: Some(value.max_display_field_depth),
             max_display_format_nodes: Some(value.max_display_format_nodes),
@@ -652,6 +685,9 @@ impl From<SubscriptionConfig> for SubscriptionLayer {
                 value.per_subscriber_max_output_nodes_per_second,
             ),
             max_start_checkpoints_ahead_of_tip: Some(value.max_start_checkpoints_ahead_of_tip),
+            unmatched_checkpoints_before_progress: Some(
+                value.unmatched_checkpoints_before_progress,
+            ),
             max_subscribers: Some(value.max_subscribers),
         }
     }
@@ -705,6 +741,7 @@ impl Default for Limits {
             max_multi_get_size: 200,
             max_batch_get_transactions: MAX_BATCH_GET_TRANSACTIONS as u32,
             max_batch_get_objects: MAX_BATCH_GET_OBJECTS as u32,
+            ledger_grpc_num_connections: 4,
             // A much larger page size than the default, to make it unlikely that users need to
             // fetch a second page.
             page_size_override_fx_object_changes: 1024,
@@ -713,6 +750,7 @@ impl Default for Limits {
             max_type_argument_width,
             max_type_nodes,
             max_move_value_depth,
+            max_type_resolution_work: sui_package_resolver::DEFAULT_MAX_TYPE_RESOLUTION_WORK,
             max_move_value_bound: 1024 * 1024,
             max_display_field_depth: display_limits.max_depth,
             max_display_format_nodes: display_limits.max_nodes,
@@ -741,18 +779,4 @@ impl Default for ZkLoginConfig {
             ),
         }
     }
-}
-
-/// Fetch the maximum value of a protocol config across all chains and versions.
-fn max_across_protocol<T: Ord>(f: impl Fn(&ProtocolConfig) -> Option<T>) -> Option<T> {
-    let mut x = None;
-    let mut v = ProtocolVersion::MIN;
-    while v <= ProtocolVersion::MAX {
-        x = x.max(f(&ProtocolConfig::get_for_version(v, Chain::Unknown)));
-        x = x.max(f(&ProtocolConfig::get_for_version(v, Chain::Mainnet)));
-        x = x.max(f(&ProtocolConfig::get_for_version(v, Chain::Testnet)));
-        v = v + 1;
-    }
-
-    x
 }

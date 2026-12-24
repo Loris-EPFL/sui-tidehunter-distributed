@@ -22,8 +22,10 @@ use move_command_line_common::{
 use move_compiler::{
     PreCompiledProgramInfo,
     compiled_unit::AnnotatedCompiledUnit,
-    diagnostics::{Diagnostics, filter::unused_for_test_filter_scope},
+    diagnostics::{Diagnostics, config::DiagnosticFilterSettings},
     editions::{Edition, Flavor},
+    expansion::ast::Address,
+    linters::LintSelection,
     shared::{NumericalAddress, PackageConfig, files::MappedFiles},
 };
 use move_core_types::parsing::{
@@ -45,9 +47,12 @@ use std::{
     future::Future,
     io::Write,
     path::Path,
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 use tempfile::NamedTempFile;
+
+/// Lazily initialized dependency type and macro information.
+pub type PreCompiledDeps = &'static LazyLock<Arc<PreCompiledProgramInfo>>;
 
 pub struct CompiledState {
     pre_compiled_program_info_opt: Option<Arc<PreCompiledProgramInfo>>,
@@ -120,11 +125,22 @@ pub trait MoveTestAdapter<'a>: Sized + Send {
 
     fn compiled_state(&mut self) -> &mut CompiledState;
     fn default_syntax(&self) -> SyntaxChoice;
+    /// `tasks` is the list of tasks, excluding the `init` itself. This may be helpful for test
+    /// adapters that need to initialize differently depending on the tasks/commands being run.
     async fn init(
         default_syntax: SyntaxChoice,
-        pre_compiled_module_info_opt: Option<Arc<PreCompiledProgramInfo>>,
+        pre_compiled_deps: Option<PreCompiledDeps>,
         init_data: Option<TaskInput<(InitCommand, Self::ExtraInitArgs)>>,
         path: &Path,
+        tasks: &[TaskInput<
+            TaskCommand<
+                Self::ExtraInitArgs,
+                Self::ExtraPublishArgs,
+                Self::ExtraValueArgs,
+                Self::ExtraRunArgs,
+                Self::Subcommand,
+            >,
+        >],
     ) -> (Self, Option<String>);
 
     async fn publish_modules(
@@ -508,50 +524,71 @@ fn display_return_values(
 }
 
 impl CompiledState {
+    /// `dep_modules` is the bytecode for exactly the modules in `pre_compiled_deps`.
     pub fn new(
         named_address_mapping: BTreeMap<String, NumericalAddress>,
         pre_compiled_deps: Option<Arc<PreCompiledProgramInfo>>,
+        dep_modules: impl IntoIterator<Item = CompiledModule>,
         default_named_address_mapping: Option<NumericalAddress>,
         compiler_edition: Option<Edition>,
         flavor: Option<Flavor>,
     ) -> Self {
-        let pre_compiled_ids = match pre_compiled_deps.clone() {
-            None => BTreeSet::new(),
-            Some(pre_compiled_deps) => pre_compiled_deps
-                .iter()
-                .map(|(ident, _)| {
-                    (
-                        ident.value.address.into_addr_bytes().into_inner(),
-                        ident.value.module.to_string(),
-                    )
-                })
-                .collect(),
-        };
-        let mut state = Self {
-            pre_compiled_program_info_opt: pre_compiled_deps.clone(),
+        let mut pre_compiled_ids = BTreeSet::new();
+        let mut compiled_module_named_address_mapping = BTreeMap::new();
+        for (ident, _) in pre_compiled_deps.iter().flat_map(|deps| deps.iter()) {
+            let addr = ident.value.address.into_addr_bytes().into_inner();
+            let name = ident.value.module.to_string();
+            if let Address::Numerical {
+                name: Some(addr_name),
+                ..
+            } = ident.value.address
+            {
+                let id = ModuleId::new(addr, Identifier::new(name.as_str()).unwrap());
+                compiled_module_named_address_mapping.insert(id, addr_name.value);
+            }
+            pre_compiled_ids.insert((addr, name));
+        }
+        let modules = dep_modules
+            .into_iter()
+            .map(|module| {
+                let id = module.self_id();
+                assert!(
+                    pre_compiled_ids.contains(&(*id.address(), id.name().to_string())),
+                    "dependency module {id} has bytecode but was not pre-compiled; \
+                     add its source to the pre-compiled dependencies"
+                );
+                (id, module)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let missing_bytecode = pre_compiled_ids
+            .iter()
+            .filter(|(addr, name)| {
+                !modules.contains_key(&ModuleId::new(
+                    *addr,
+                    Identifier::new(name.as_str()).unwrap(),
+                ))
+            })
+            .map(|(addr, name)| format!("{addr}::{name}"))
+            .collect::<Vec<_>>();
+        assert!(
+            missing_bytecode.is_empty(),
+            "pre-compiled modules have no bytecode: {}; \
+             add their compiled modules to the dependency bytecode",
+            missing_bytecode.join(", ")
+        );
+        Self {
+            pre_compiled_program_info_opt: pre_compiled_deps,
             pre_compiled_ids,
-            modules: BTreeMap::new(),
+            modules,
             source_maps: BTreeMap::new(),
             syntax_choices: BTreeMap::new(),
-            compiled_module_named_address_mapping: BTreeMap::new(),
+            compiled_module_named_address_mapping,
             named_address_mapping,
             edition: compiler_edition.unwrap_or(Edition::LEGACY),
             flavor: flavor.unwrap_or(Flavor::Core),
             default_named_address_mapping,
             temp_files: BTreeMap::new(),
-        };
-
-        if let Some(pre_compiled_deps) = pre_compiled_deps {
-            for (_, module_info) in pre_compiled_deps.iter() {
-                let unit = module_info.compiled_unit.clone().unwrap();
-                let (named_addr_opt, _id) = unit.module_id();
-                state.add_precompiled(
-                    named_addr_opt.map(|n| n.value),
-                    unit.named_module.module.clone(),
-                );
-            }
         }
-        state
     }
 
     pub fn dep_modules(&self) -> impl Iterator<Item = &CompiledModule> {
@@ -622,15 +659,6 @@ impl CompiledState {
         if let Some(source_map) = source_map {
             self.source_maps.insert(id, source_map);
         }
-    }
-
-    fn add_precompiled(&mut self, named_addr_opt: Option<Symbol>, module: CompiledModule) {
-        let id = module.self_id();
-        if let Some(named_addr) = named_addr_opt {
-            self.compiled_module_named_address_mapping
-                .insert(id.clone(), named_addr);
-        }
-        self.modules.insert(id, module);
     }
 
     pub fn is_precompiled_dep(&self, id: &ModuleId) -> bool {
@@ -762,10 +790,6 @@ pub fn compile_source_units(
 
     use move_compiler::PASS_COMPILATION;
     let named_address_mapping = state.named_address_mapping.clone();
-    // txn testing framework test code includes private unused functions and unused struct types on
-    // purpose and generating warnings for all of them does not make much sense (and there would be
-    // a lot of them!) so let's suppress them function warnings, so let's suppress these
-    let warning_filter = unused_for_test_filter_scope();
     let (mut files, compiler_res) = move_compiler::Compiler::from_files(
         None,
         vec![file_name.as_ref().to_str().unwrap().to_owned()],
@@ -774,12 +798,12 @@ pub fn compile_source_units(
     )
     .set_pre_compiled_program_opt(state.pre_compiled_program_info_opt.clone())
     .set_flags(move_compiler::Flags::empty().set_sources_shadow_deps(true))
-    .set_warning_filter(Some(warning_filter))
-    .set_default_config(PackageConfig {
-        edition: state.edition,
-        flavor: state.flavor,
-        ..PackageConfig::default()
-    })
+    .set_diagnostic_filters(LintSelection::None, DiagnosticFilterSettings::for_testing())
+    .set_default_config(
+        PackageConfig::default()
+            .set_edition(state.edition)
+            .set_flavor(state.flavor),
+    )
     .run::<PASS_COMPILATION>()?;
     let units_or_diags = compiler_res.map(|move_compiler| move_compiler.into_compiled_units());
 
@@ -815,7 +839,7 @@ pub fn compile_ir_module(
 /// adapter if it is a `TaskCommand::Init`. Returns the adapter, output string, and remaining tasks.
 pub async fn create_adapter_and_taskify<'a, Adapter>(
     path: &Path,
-    pre_compiled_program: Option<Arc<PreCompiledProgramInfo>>,
+    pre_compiled_deps: Option<PreCompiledDeps>,
 ) -> Result<
     (
         String,
@@ -892,8 +916,14 @@ where
             None
         }
     };
-    let (adapter, result_opt) =
-        Adapter::init(default_syntax, pre_compiled_program, init_opt, path).await;
+    let (adapter, result_opt) = Adapter::init(
+        default_syntax,
+        pre_compiled_deps,
+        init_opt,
+        path,
+        tasks.make_contiguous(),
+    )
+    .await;
 
     if let Some(result) = result_opt {
         if !init_comments.is_empty() {
@@ -954,7 +984,7 @@ where
 /// not need to extend the adapter.
 pub async fn run_test_impl<'a, Adapter>(
     path: &Path,
-    pre_compiled_program: Option<Arc<PreCompiledProgramInfo>>,
+    pre_compiled_deps: Option<PreCompiledDeps>,
     insta_options: Option<InstaOptions>,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
@@ -966,7 +996,7 @@ where
     Adapter::Subcommand: Debug,
 {
     let (output, adapter, tasks) =
-        create_adapter_and_taskify::<Adapter>(path, pre_compiled_program).await?;
+        create_adapter_and_taskify::<Adapter>(path, pre_compiled_deps).await?;
     run_tasks_with_adapter(path, adapter, output, tasks, insta_options).await?;
     Ok(())
 }

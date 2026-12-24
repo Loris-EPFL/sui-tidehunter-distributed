@@ -56,7 +56,6 @@ fn test_protocol_overrides_2() {
 mod sim_only_tests {
 
     use super::*;
-    use fastcrypto::encoding::Base64;
     use move_binary_format::CompiledModule;
     use move_core_types::ident_str;
     use mysten_common::register_debug_fatal_handler;
@@ -66,12 +65,16 @@ mod sim_only_tests {
         atomic::{AtomicUsize, Ordering},
     };
     use std::{fs, io, path::Path};
+    use sui_core::authority::authority_test_utils::dev_inspect_for_testing;
     use sui_core::authority::framework_injection;
     use sui_framework::BuiltInFramework;
-    use sui_json_rpc_api::WriteApiClient;
     use sui_macros::*;
     use sui_move_build::{BuildConfig, CompiledPackage};
     use sui_protocol_config::Chain;
+    use sui_rpc::proto::sui::rpc::v2::{
+        GetPackageRequest, ListSystemPackagesRequest, PackageVersion,
+        get_package_request::Selector, move_package_service_client::MovePackageServiceClient,
+    };
     use sui_types::base_types::ConciseableName;
     use sui_types::base_types::{FullObjectID, FullObjectRef, ObjectID, ObjectRef};
     use sui_types::effects::{TransactionEffects, TransactionEffectsAPI};
@@ -87,6 +90,7 @@ mod sim_only_tests {
         CallArg, Command, ObjectArg, ProgrammableMoveCall, ProgrammableTransaction,
         TEST_ONLY_GAS_UNIT_FOR_GENERIC, TransactionData,
     };
+    use sui_types::transaction_executor::TransactionChecks;
     use sui_types::{
         MOVE_STDLIB_PACKAGE_ID, SUI_BRIDGE_OBJECT_ID, SUI_FRAMEWORK_PACKAGE_ID,
         SUI_SYSTEM_PACKAGE_ID,
@@ -104,6 +108,13 @@ mod sim_only_tests {
     use test_cluster::TestCluster;
     use tokio::time::{Duration, sleep};
     use tracing::info;
+
+    // Upgrade tests need several validators so that version votes can reach or miss quorum.
+    fn upgrade_test_cluster_builder() -> TestClusterBuilder {
+        TestClusterBuilder::new()
+            .with_num_validators(4)
+            .with_epoch_duration_ms(20000)
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum BuildKind {
@@ -143,8 +154,7 @@ mod sim_only_tests {
     async fn test_protocol_version_upgrade() {
         ProtocolConfig::poison_get_for_min_version();
 
-        let test_cluster = TestClusterBuilder::new()
-            .with_epoch_duration_ms(20000)
+        let test_cluster = upgrade_test_cluster_builder()
             .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(
                 START, FINISH,
             ))
@@ -163,8 +173,7 @@ mod sim_only_tests {
 
         ProtocolConfig::poison_get_for_min_version();
 
-        let test_cluster = TestClusterBuilder::new()
-            .with_epoch_duration_ms(20000)
+        let test_cluster = upgrade_test_cluster_builder()
             .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(
                 START, FINISH,
             ))
@@ -212,8 +221,7 @@ mod sim_only_tests {
 
         ProtocolConfig::poison_get_for_min_version();
 
-        let test_cluster = TestClusterBuilder::new()
-            .with_epoch_duration_ms(20000)
+        let test_cluster = upgrade_test_cluster_builder()
             .with_supported_protocol_version_callback(Arc::new(|idx, name| {
                 if name.is_some() && idx == 0 {
                     // first validator only does not support version FINISH.
@@ -248,8 +256,7 @@ mod sim_only_tests {
     async fn test_protocol_version_upgrade_forced() {
         ProtocolConfig::poison_get_for_min_version();
 
-        let test_cluster = TestClusterBuilder::new()
-            .with_epoch_duration_ms(20000)
+        let test_cluster = upgrade_test_cluster_builder()
             .with_supported_protocol_version_callback(Arc::new(|idx, name| {
                 if name.is_some() && idx == 0 {
                     // first validator only does not support version 2.
@@ -281,8 +288,7 @@ mod sim_only_tests {
             config
         });
 
-        let test_cluster = TestClusterBuilder::new()
-            .with_epoch_duration_ms(20000)
+        let test_cluster = upgrade_test_cluster_builder()
             .with_supported_protocol_version_callback(Arc::new(|idx, name| {
                 if name.is_some() && idx == 0 {
                     // first validator only does not support version FINISH.
@@ -324,8 +330,7 @@ mod sim_only_tests {
 
         ProtocolConfig::poison_get_for_min_version();
 
-        let test_cluster = TestClusterBuilder::new()
-            .with_epoch_duration_ms(20000)
+        let test_cluster = upgrade_test_cluster_builder()
             .with_supported_protocol_version_callback(Arc::new(|idx, name| {
                 if name.is_some() && idx <= 1 {
                     // two validators don't support version FINISH, so we never advance to FINISH.
@@ -358,6 +363,137 @@ mod sim_only_tests {
         let (modified_at, mutated_to) = get_framework_upgrade_versions(&cluster).await;
         assert_eq!(Some(SequenceNumber::from(1)), modified_at);
         assert_eq!(Some(SequenceNumber::from(2)), mutated_to);
+    }
+
+    /// `ListSystemPackages` answers with the sui-system package's version as of the requested
+    /// checkpoint across its in-place upgrade, which lands in the last checkpoint of epoch 0.
+    /// Without a checkpoint it answers at the highest indexed checkpoint, so once the indexes have
+    /// recorded the upgrade, as at the upgrade checkpoint: nothing upgrades afterwards.
+    #[sim_test]
+    async fn test_list_system_packages_across_framework_upgrade() {
+        let cluster = framework_upgrade_cluster("extend/base", "extend/compatible")
+            .await
+            // Keep epoch 0's object history, which the reads below need after it has ended.
+            .disable_fullnode_pruning()
+            .build()
+            .await;
+        expect_upgrade_succeeded(&cluster).await;
+        cluster.wait_for_rpc_index_ready().await;
+
+        let upgrade_checkpoint = framework_upgrade_checkpoint(&cluster);
+
+        let before = list_system_packages_at(&cluster, Some(upgrade_checkpoint - 1)).await;
+        let after = list_system_packages_at(&cluster, Some(upgrade_checkpoint)).await;
+        assert_eq!(list_system_packages_at(&cluster, None).await, after);
+
+        // Genesis publishes version 1 at checkpoint 0, and the upgrade publishes version 2 in
+        // the last checkpoint of epoch 0. No other system package is upgraded.
+        let sui_system_id = SUI_SYSTEM_PACKAGE_ID.to_canonical_string(true);
+        let sui_system_at = |version, checkpoint| {
+            PackageVersion::new(&SUI_SYSTEM_PACKAGE_ID.into(), version)
+                .with_checkpoint(checkpoint)
+                .with_original_id(sui_system_id.clone())
+        };
+        let split_sui_system = |packages: Vec<PackageVersion>| -> (Vec<_>, Vec<_>) {
+            packages
+                .into_iter()
+                .partition(|p| p.original_id.as_ref() == Some(&sui_system_id))
+        };
+        let (sui_system_before, others_before) = split_sui_system(before);
+        let (sui_system_after, others_after) = split_sui_system(after);
+        assert_eq!(sui_system_before, vec![sui_system_at(1, 0)]);
+        assert_eq!(sui_system_after, vec![sui_system_at(2, upgrade_checkpoint)]);
+        assert_eq!(others_before, others_after);
+        // The other system packages are listed too, each at the version genesis published.
+        assert!(
+            others_before
+                .iter()
+                .all(|p| p.version == Some(1) && p.checkpoint == Some(0)),
+            "{others_before:?}"
+        );
+        for package_id in [MOVE_STDLIB_PACKAGE_ID, SUI_FRAMEWORK_PACKAGE_ID] {
+            let original_id = package_id.to_canonical_string(true);
+            assert!(
+                others_before
+                    .iter()
+                    .any(|p| p.original_id.as_ref() == Some(&original_id)),
+                "{package_id} missing from {others_before:?}"
+            );
+        }
+    }
+
+    /// The checkpoint a framework upgrade at the end of epoch 0 lands in: the epoch's last.
+    fn framework_upgrade_checkpoint(cluster: &TestCluster) -> u64 {
+        cluster.fullnode_handle.sui_node.with(|node| {
+            node.state()
+                .get_checkpoint_store()
+                .get_epoch_last_checkpoint_seq_number(0)
+                .unwrap()
+                .unwrap()
+        })
+    }
+
+    async fn list_system_packages_at(
+        cluster: &TestCluster,
+        at_checkpoint: Option<u64>,
+    ) -> Vec<PackageVersion> {
+        let request = at_checkpoint.map_or_else(
+            ListSystemPackagesRequest::default,
+            ListSystemPackagesRequest::new,
+        );
+        MovePackageServiceClient::connect(cluster.rpc_url().to_owned())
+            .await
+            .unwrap()
+            .list_system_packages(request)
+            .await
+            .unwrap()
+            .into_inner()
+            .system_packages
+    }
+
+    #[sim_test]
+    async fn test_get_package_serves_system_package_versions_replaced_in_place() {
+        // The fullnode keeps every object version, so the package the upgrade replaced can
+        // still be served.
+        let cluster = framework_upgrade_cluster("extend/base", "extend/compatible")
+            .await
+            .disable_fullnode_pruning()
+            .build()
+            .await;
+        expect_upgrade_succeeded(&cluster).await;
+        // The fullnode has executed the upgrade, so once its indexes reach its highest executed
+        // checkpoint, every read below is served.
+        cluster.wait_for_rpc_index_ready().await;
+        let upgrade_checkpoint = framework_upgrade_checkpoint(&cluster);
+
+        let mut packages = MovePackageServiceClient::connect(cluster.rpc_url().to_owned())
+            .await
+            .unwrap();
+        for (selector, version) in [
+            (Some(Selector::AtCheckpoint(upgrade_checkpoint)), 2),
+            (Some(Selector::AtCheckpoint(upgrade_checkpoint - 1)), 1),
+            (Some(Selector::Version(1)), 1),
+            (Some(Selector::Version(2)), 2),
+            (None, 2),
+        ] {
+            let mut request = GetPackageRequest::default();
+            request.package_id = Some(SUI_SYSTEM_PACKAGE_ID.to_string());
+            request.selector = selector;
+            let package = packages
+                .get_package(request.clone())
+                .await
+                .unwrap_or_else(|status| panic!("{request:?}: {status}"))
+                .into_inner()
+                .package
+                .unwrap();
+            assert_eq!(package.version, Some(version), "{request:?}");
+            // Only the upgraded package has `msim_extra_2`.
+            let has_new_module = package
+                .modules
+                .iter()
+                .any(|module| module.name() == "msim_extra_2");
+            assert_eq!(has_new_module, version == 2, "{request:?}");
+        }
     }
 
     #[sim_test]
@@ -453,8 +589,7 @@ mod sim_only_tests {
         let sui_extra = ObjectID::from_single_byte(0x42);
         framework_injection::set_override(sui_extra, fixture_modules("extra_package").await);
 
-        let cluster = TestClusterBuilder::new()
-            .with_epoch_duration_ms(20000)
+        let cluster = upgrade_test_cluster_builder()
             .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(
                 START, FINISH,
             ))
@@ -511,17 +646,20 @@ mod sim_only_tests {
     }
 
     async fn run_framework_upgrade(from: &str, to: &str) -> TestCluster {
+        framework_upgrade_cluster(from, to).await.build().await
+    }
+
+    /// A cluster that starts with the sui-system package built from `from` and upgrades it in
+    /// place to the one built from `to` at the end of epoch 0.
+    async fn framework_upgrade_cluster(from: &str, to: &str) -> TestClusterBuilder {
         ProtocolConfig::poison_get_for_min_version();
 
         override_sui_system_modules(to).await;
-        TestClusterBuilder::new()
-            .with_epoch_duration_ms(20000)
+        upgrade_test_cluster_builder()
             .with_objects([sui_system_package_object(from).await])
             .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(
                 START, FINISH,
             ))
-            .build()
-            .await
     }
 
     async fn call_canary(cluster: &TestCluster) -> u64 {
@@ -597,7 +735,6 @@ mod sim_only_tests {
     }
 
     async fn dev_inspect_call(cluster: &TestCluster, call: ProgrammableMoveCall) -> u64 {
-        let client = cluster.rpc_client();
         let sender = cluster.get_address_0();
 
         let pt = {
@@ -607,21 +744,23 @@ mod sim_only_tests {
         };
         let txn = TransactionKind::programmable(pt);
 
-        let response = client
-            .dev_inspect_transaction_block(
-                sender,
-                Base64::from_bytes(&bcs::to_bytes(&txn).unwrap()),
-                /* gas_price */ None,
-                /* epoch_id */ None,
-                /* additional_args */ None,
-            )
-            .await
-            .unwrap();
+        let response = dev_inspect_for_testing(
+            &cluster.fullnode_handle.sui_node.state(),
+            sender,
+            txn,
+            None,
+            None,
+            None,
+            None,
+            TransactionChecks::Disabled,
+        )
+        .unwrap();
 
-        let results = response.results.unwrap();
-        let return_ = &results.first().unwrap().return_values.first().unwrap().0;
+        let results = response.execution_result.unwrap();
+        let (_, return_values) = results.first().unwrap();
+        let (return_, _) = return_values.first().unwrap();
 
-        bcs::from_bytes(&return_).unwrap()
+        bcs::from_bytes(return_).unwrap()
     }
 
     async fn execute_creating(
@@ -726,8 +865,7 @@ mod sim_only_tests {
 
         // Even though a new framework is available, the required new protocol version is not.
         override_sui_system_modules("extend/compatible").await;
-        let test_cluster = TestClusterBuilder::new()
-            .with_epoch_duration_ms(20000)
+        let test_cluster = upgrade_test_cluster_builder()
             .with_objects([sui_system_package_object("extend/base").await])
             .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(
                 START, START,
@@ -747,6 +885,7 @@ mod sim_only_tests {
         });
 
         let test_cluster = TestClusterBuilder::new()
+            .with_num_validators(4)
             .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(
                 START, FINISH,
             ))
@@ -815,6 +954,7 @@ mod sim_only_tests {
         });
 
         let test_cluster = TestClusterBuilder::new()
+            .with_num_validators(4)
             .with_epoch_duration_ms(40000)
             .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(
                 START, FINISH,
@@ -848,8 +988,7 @@ mod sim_only_tests {
         });
 
         override_sui_system_modules("mock_sui_systems/base").await;
-        let test_cluster = TestClusterBuilder::new()
-            .with_epoch_duration_ms(20000)
+        let test_cluster = upgrade_test_cluster_builder()
             // Overrides with a sui system package that would abort during epoch change txn
             .with_objects([sui_system_package_object("mock_sui_systems/safe_mode").await])
             .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(
@@ -883,6 +1022,10 @@ mod sim_only_tests {
         assert!(system_state.safe_mode()); // enters safe mode
         assert!(system_state.epoch_start_timestamp_ms() >= genesis_epoch_start_time + 20000);
 
+        // wait_for_epoch only waits for the fullnode. Every validator must finish
+        // entering safe mode before we clear its safe-mode expectation.
+        test_cluster.wait_for_epoch_all_nodes(1).await;
+
         // We are getting out of safe mode soon.
         test_cluster.set_safe_mode_expected(false);
 
@@ -900,8 +1043,7 @@ mod sim_only_tests {
             config
         });
 
-        let test_cluster = TestClusterBuilder::new()
-            .with_epoch_duration_ms(20000)
+        let test_cluster = upgrade_test_cluster_builder()
             .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(
                 START, START,
             ))
@@ -921,8 +1063,7 @@ mod sim_only_tests {
 
         override_sui_system_modules("mock_sui_systems/shallow_upgrade").await;
 
-        let test_cluster = TestClusterBuilder::new()
-            .with_epoch_duration_ms(20000)
+        let test_cluster = upgrade_test_cluster_builder()
             .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(
                 START, FINISH,
             ))
@@ -958,8 +1099,7 @@ mod sim_only_tests {
 
         override_sui_system_modules("mock_sui_systems/deep_upgrade").await;
 
-        let test_cluster = TestClusterBuilder::new()
-            .with_epoch_duration_ms(20000)
+        let test_cluster = upgrade_test_cluster_builder()
             .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(
                 START, FINISH,
             ))
@@ -1024,8 +1164,7 @@ mod sim_only_tests {
         // put the new sui system in a new path and point to it in the override.
         // It's important to also handle the new protocol version in protocol-config/lib.rs.
         // The MAX_PROTOCOL_VERSION must not be changed yet when testing this.
-        let test_cluster = TestClusterBuilder::new()
-            .with_epoch_duration_ms(20000)
+        let test_cluster = upgrade_test_cluster_builder()
             .with_supported_protocol_versions(SupportedProtocolVersions::new_for_testing(
                 START, FINISH,
             ))

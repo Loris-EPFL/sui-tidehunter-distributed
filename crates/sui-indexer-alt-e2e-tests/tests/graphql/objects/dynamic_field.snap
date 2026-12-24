@@ -1,7 +1,7 @@
 ---
 source: external-crates/move/crates/move-transactional-test-runner/src/framework.rs
 ---
-processed 23 tasks
+processed 29 tasks
 
 init:
 A: object(0,0)
@@ -88,7 +88,7 @@ task 12, line 42:
 //# create-checkpoint
 Checkpoint created: 3
 
-task 13, lines 44-68:
+task 13, lines 44-70:
 //# run-graphql --cursors bcs(42u64)
 Response: {
   "data": {
@@ -156,7 +156,7 @@ Response: {
   }
 }
 
-task 14, lines 70-94:
+task 14, lines 72-98:
 //# run-graphql --cursors bcs(43u64)
 Response: {
   "data": {
@@ -236,7 +236,7 @@ Response: {
   }
 }
 
-task 15, lines 96-125:
+task 15, lines 100-131:
 //# run-graphql --cursors bcs(44u64)
 Response: {
   "data": {
@@ -332,7 +332,7 @@ Response: {
   }
 }
 
-task 16, lines 127-149:
+task 16, lines 133-157:
 //# run-graphql
 Response: {
   "data": {
@@ -340,7 +340,7 @@ Response: {
   }
 }
 
-task 17, lines 151-162:
+task 17, lines 159-172:
 //# run-graphql
 Response: {
   "data": {
@@ -351,7 +351,7 @@ Response: {
   }
 }
 
-task 18, lines 164-170:
+task 18, lines 174-182:
 //# run-graphql
 Response: {
   "data": {
@@ -359,7 +359,7 @@ Response: {
   }
 }
 
-task 19, lines 172-184:
+task 19, lines 184-198:
 //# run-graphql
 Response: {
   "data": {
@@ -381,7 +381,7 @@ Response: {
   }
 }
 
-task 20, lines 186-202:
+task 20, lines 200-218:
 //# run-graphql
 Response: {
   "data": {
@@ -440,7 +440,7 @@ Response: {
   }
 }
 
-task 21, lines 204-234:
+task 21, lines 220-252:
 //# run-graphql --cursors bcs(42u64) bcs(43u64) bcs(45u64)
 Response: {
   "data": {
@@ -723,7 +723,7 @@ Response: {
   }
 }
 
-task 22, lines 236-260:
+task 22, lines 254-280:
 //# run-graphql --cursors bcs(42u64) bcs(43u64) bcs(45u64)
 Response: {
   "data": {
@@ -862,5 +862,194 @@ Response: {
         }
       }
     }
+  }
+}
+
+task 23, lines 282-284:
+//# programmable --sender A --inputs object(1,0) 42u64 1000u64
+//> 0: sui::bag::remove<u64, u64>(Input(0), Input(1));
+//> 1: sui::bag::add<u64, u64>(Input(0), Input(1), Input(2));
+mutated: object(0,0), object(1,0), object(6,0)
+gas summary: computation_cost: 1000000, storage_cost: 3754400,  storage_rebate: 3716856, non_refundable_storage_fee: 37544
+
+task 24, line 286:
+//# create-checkpoint
+Checkpoint created: 4
+
+task 25, lines 288-308:
+//# run-graphql --cursors bcs(42u64)
+Response: {
+  "data": {
+    "multiGetDynamicFields": [
+      {
+        "name": {
+          "json": "43"
+        },
+        "value": {
+          "json": {
+            "id": "0xc46b6eceeac93b04321eccf1e4528f96b02cf116ee2cdb594a1f9564334b09a7",
+            "balance": "100"
+          }
+        }
+      },
+      {
+        "name": {
+          "json": "42"
+        },
+        "value": {
+          "json": "1000"
+        }
+      },
+      null,
+      null,
+      {
+        "name": {
+          "json": "42"
+        },
+        "value": {
+          "json": "1000"
+        }
+      },
+      {
+        "name": {
+          "json": "42"
+        },
+        "value": {
+          "json": "1000"
+        }
+      },
+      {
+        "name": {
+          "json": "42"
+        },
+        "value": {
+          "json": "999"
+        }
+      },
+      {
+        "name": {
+          "json": "42"
+        },
+        "value": {
+          "json": "999"
+        }
+      },
+      {
+        "name": {
+          "json": "42"
+        },
+        "value": {
+          "json": "999"
+        }
+      }
+    ]
+  }
+}
+
+task 26, lines 310-314:
+//# programmable --sender A --inputs object(2,0) 44u64 50u64
+//> 0: sui::object_bag::remove<u64, sui::coin::Coin<sui::sui::SUI>>(Input(0), Input(1));
+//> 1: SplitCoins(Gas, [Input(2)]);
+//> 2: sui::coin::join<sui::sui::SUI>(Result(0), Result(1));
+//> 3: sui::object_bag::add<u64, sui::coin::Coin<sui::sui::SUI>>(Input(0), Input(1), Result(0));
+mutated: object(0,0), object(2,0), object(4,0)
+gas summary: computation_cost: 1000000, storage_cost: 3374400,  storage_rebate: 3340656, non_refundable_storage_fee: 33744
+
+task 27, line 316:
+//# create-checkpoint
+Checkpoint created: 5
+
+task 28, lines 318-342:
+//# run-graphql --cursors bcs(44u64)
+Response: {
+  "data": {
+    "multiGetDynamicObjectFields": [
+      {
+        "name": {
+          "json": "44"
+        },
+        "value": {
+          "address": "0x026d2248cd86cc1048b935146c4e90de89cd8eb9a6860db863e471d6c94e0c63",
+          "contents": {
+            "json": {
+              "id": "0x026d2248cd86cc1048b935146c4e90de89cd8eb9a6860db863e471d6c94e0c63",
+              "balance": "250"
+            }
+          }
+        }
+      },
+      {
+        "name": {
+          "json": "44"
+        },
+        "value": {
+          "address": "0x026d2248cd86cc1048b935146c4e90de89cd8eb9a6860db863e471d6c94e0c63",
+          "contents": {
+            "json": {
+              "id": "0x026d2248cd86cc1048b935146c4e90de89cd8eb9a6860db863e471d6c94e0c63",
+              "balance": "250"
+            }
+          }
+        }
+      },
+      null,
+      null,
+      {
+        "name": {
+          "json": "44"
+        },
+        "value": {
+          "address": "0x026d2248cd86cc1048b935146c4e90de89cd8eb9a6860db863e471d6c94e0c63",
+          "contents": {
+            "json": {
+              "id": "0x026d2248cd86cc1048b935146c4e90de89cd8eb9a6860db863e471d6c94e0c63",
+              "balance": "250"
+            }
+          }
+        }
+      },
+      {
+        "name": {
+          "json": "44"
+        },
+        "value": {
+          "address": "0x026d2248cd86cc1048b935146c4e90de89cd8eb9a6860db863e471d6c94e0c63",
+          "contents": {
+            "json": {
+              "id": "0x026d2248cd86cc1048b935146c4e90de89cd8eb9a6860db863e471d6c94e0c63",
+              "balance": "200"
+            }
+          }
+        }
+      },
+      {
+        "name": {
+          "json": "44"
+        },
+        "value": {
+          "address": "0x026d2248cd86cc1048b935146c4e90de89cd8eb9a6860db863e471d6c94e0c63",
+          "contents": {
+            "json": {
+              "id": "0x026d2248cd86cc1048b935146c4e90de89cd8eb9a6860db863e471d6c94e0c63",
+              "balance": "200"
+            }
+          }
+        }
+      },
+      {
+        "name": {
+          "json": "44"
+        },
+        "value": {
+          "address": "0x026d2248cd86cc1048b935146c4e90de89cd8eb9a6860db863e471d6c94e0c63",
+          "contents": {
+            "json": {
+              "id": "0x026d2248cd86cc1048b935146c4e90de89cd8eb9a6860db863e471d6c94e0c63",
+              "balance": "200"
+            }
+          }
+        }
+      }
+    ]
   }
 }

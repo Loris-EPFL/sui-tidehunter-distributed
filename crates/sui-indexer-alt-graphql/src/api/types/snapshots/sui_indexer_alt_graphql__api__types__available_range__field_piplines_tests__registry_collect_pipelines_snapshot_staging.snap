@@ -50,6 +50,9 @@ Address.balances
 Address.defaultNameRecord
   => {"obj_versions"}
 
+Address.derivedObject
+  => {"obj_versions"}
+
 Address.dynamicField
   => {"obj_versions"}
 
@@ -57,6 +60,9 @@ Address.dynamicFields
   => {"consistent"}
 
 Address.dynamicObjectField
+  => {"obj_versions"}
+
+Address.multiGetDerivedObjects
   => {"obj_versions"}
 
 Address.multiGetDynamicFields
@@ -72,7 +78,7 @@ Address.objects
   => {"consistent"}
 
 Address.transactions
-  => {"cp_sequence_numbers", "tx_affected_addresses", "tx_digests"}
+  => {"ledger_grpc"}
 
 AddressAliasStateCreateTransaction._
   => {}
@@ -119,6 +125,9 @@ Balance.coinBalance
 Balance.addressBalance
   => {}
 
+Balance.coinMetadata
+  => {"consistent", "obj_versions"}
+
 BalanceChange.owner
   => {}
 
@@ -141,6 +150,12 @@ BalanceWithdraw.funder
   => {}
 
 BalanceWithdraw.allowance
+  => {}
+
+BalanceWithdraw.seizeAuth
+  => {}
+
+BalanceWithdraw.seizedFrom
   => {}
 
 BridgeCommitteeInitTransaction.bridgeObjectVersion
@@ -216,22 +231,7 @@ Checkpoint.validatorSignatures
   => {}
 
 Checkpoint.transactions
-  => {"cp_sequence_numbers", "tx_digests"}
-
-Checkpoint.transactions (filter: function)
-  => {"cp_sequence_numbers", "tx_calls", "tx_digests"}
-
-Checkpoint.transactions (filter: kind)
-  => {"cp_sequence_numbers", "tx_digests", "tx_kinds"}
-
-Checkpoint.transactions (filter: affectedAddress)
-  => {"cp_sequence_numbers", "tx_affected_addresses", "tx_digests"}
-
-Checkpoint.transactions (filter: affectedObject)
-  => {"cp_sequence_numbers", "tx_affected_objects", "tx_digests"}
-
-Checkpoint.transactions (filter: sentAddress)
-  => {"cp_sequence_numbers", "tx_affected_addresses", "tx_digests"}
+  => {"ledger_grpc"}
 
 CircomG1.e0
   => {}
@@ -296,6 +296,9 @@ CoinMetadata.defaultNameRecord
 CoinMetadata.description
   => {}
 
+CoinMetadata.derivedObject
+  => {"obj_versions"}
+
 CoinMetadata.dynamicField
   => {"obj_versions"}
 
@@ -310,6 +313,9 @@ CoinMetadata.hasPublicTransfer
 
 CoinMetadata.iconUrl
   => {}
+
+CoinMetadata.multiGetDerivedObjects
+  => {"obj_versions"}
 
 CoinMetadata.multiGetDynamicFields
   => {"obj_versions"}
@@ -351,7 +357,7 @@ CoinMetadata.storageRebate
   => {}
 
 CoinMetadata.receivedTransactions
-  => {"cp_sequence_numbers", "tx_affected_addresses", "tx_digests"}
+  => {"ledger_grpc"}
 
 CoinMetadata.regulatedState
   => {"consistent"}
@@ -458,6 +464,9 @@ DynamicField.contents
 DynamicField.defaultNameRecord
   => {"obj_versions"}
 
+DynamicField.derivedObject
+  => {"obj_versions"}
+
 DynamicField.dynamicField
   => {"obj_versions"}
 
@@ -469,6 +478,9 @@ DynamicField.dynamicObjectField
 
 DynamicField.hasPublicTransfer
   => {}
+
+DynamicField.multiGetDerivedObjects
+  => {"obj_versions"}
 
 DynamicField.multiGetDynamicFields
   => {"obj_versions"}
@@ -510,7 +522,7 @@ DynamicField.storageRebate
   => {}
 
 DynamicField.receivedTransactions
-  => {"cp_sequence_numbers", "tx_affected_addresses", "tx_digests"}
+  => {"ledger_grpc"}
 
 DynamicField.value
   => {}
@@ -588,22 +600,7 @@ Epoch.totalTransactions
   => {}
 
 Epoch.transactions
-  => {"cp_sequence_numbers", "tx_digests"}
-
-Epoch.transactions (filter: function)
-  => {"cp_sequence_numbers", "tx_calls", "tx_digests"}
-
-Epoch.transactions (filter: kind)
-  => {"cp_sequence_numbers", "tx_digests", "tx_kinds"}
-
-Epoch.transactions (filter: affectedAddress)
-  => {"cp_sequence_numbers", "tx_affected_addresses", "tx_digests"}
-
-Epoch.transactions (filter: affectedObject)
-  => {"cp_sequence_numbers", "tx_affected_objects", "tx_digests"}
-
-Epoch.transactions (filter: sentAddress)
-  => {"cp_sequence_numbers", "tx_affected_addresses", "tx_digests"}
+  => {"ledger_grpc"}
 
 Epoch.validatorSet
   => {}
@@ -665,6 +662,9 @@ FeatureFlag.value
 ForwardingAddressRegistryCreateTransaction._
   => {}
 
+FreezeListCreateTransaction._
+  => {}
+
 GasCoin._
   => {}
 
@@ -719,8 +719,14 @@ IAddressable.balances
 IAddressable.defaultNameRecord
   => {"obj_versions"}
 
+IAddressable.derivedObject
+  => {"obj_versions"}
+
 IAddressable.multiGetBalances
   => {"consistent"}
+
+IAddressable.multiGetDerivedObjects
+  => {"obj_versions"}
 
 IAddressable.objects
   => {"consistent"}
@@ -792,7 +798,7 @@ IObject.storageRebate
   => {}
 
 IObject.receivedTransactions
-  => {"cp_sequence_numbers", "tx_affected_addresses", "tx_digests"}
+  => {"ledger_grpc"}
 
 Immutable._
   => {}
@@ -819,6 +825,15 @@ MergeCoinsCommand.coin
   => {}
 
 MergeCoinsCommand.coins
+  => {}
+
+MlDsa65PublicKey.bytes
+  => {}
+
+MlDsa65Signature.signature
+  => {}
+
+MlDsa65Signature.publicKey
   => {}
 
 MoveCallCommand.function
@@ -992,6 +1007,9 @@ MoveObject.contents
 MoveObject.defaultNameRecord
   => {"obj_versions"}
 
+MoveObject.derivedObject
+  => {"obj_versions"}
+
 MoveObject.dynamicField
   => {"obj_versions"}
 
@@ -1003,6 +1021,9 @@ MoveObject.dynamicObjectField
 
 MoveObject.hasPublicTransfer
   => {}
+
+MoveObject.multiGetDerivedObjects
+  => {"obj_versions"}
 
 MoveObject.multiGetDynamicFields
   => {"obj_versions"}
@@ -1041,7 +1062,7 @@ MoveObject.storageRebate
   => {}
 
 MoveObject.receivedTransactions
-  => {"cp_sequence_numbers", "tx_affected_addresses", "tx_digests"}
+  => {"ledger_grpc"}
 
 MovePackage.id
   => {}
@@ -1076,11 +1097,17 @@ MovePackage.module
 MovePackage.modules
   => {}
 
+MovePackage.derivedObject
+  => {"obj_versions"}
+
 MovePackage.moduleBcs
   => {}
 
 MovePackage.multiGetBalances
   => {"consistent"}
+
+MovePackage.multiGetDerivedObjects
+  => {"obj_versions"}
 
 MovePackage.objects
   => {"consistent"}
@@ -1122,7 +1149,7 @@ MovePackage.storageRebate
   => {}
 
 MovePackage.receivedTransactions
-  => {"cp_sequence_numbers", "tx_affected_addresses", "tx_digests"}
+  => {"ledger_grpc"}
 
 MovePackage.typeOrigins
   => {}
@@ -1259,6 +1286,9 @@ Object.balances
 Object.defaultNameRecord
   => {"obj_versions"}
 
+Object.derivedObject
+  => {"obj_versions"}
+
 Object.dynamicField
   => {"obj_versions"}
 
@@ -1266,6 +1296,9 @@ Object.dynamicFields
   => {"consistent"}
 
 Object.dynamicObjectField
+  => {"obj_versions"}
+
+Object.multiGetDerivedObjects
   => {"obj_versions"}
 
 Object.multiGetDynamicFields
@@ -1302,7 +1335,7 @@ Object.storageRebate
   => {}
 
 Object.receivedTransactions
-  => {"cp_sequence_numbers", "tx_affected_addresses", "tx_digests"}
+  => {"ledger_grpc"}
 
 ObjectChange.address
   => {}
@@ -1431,10 +1464,7 @@ Query.epochs
   => {}
 
 Query.events
-  => {"ev_struct_inst", "tx_digests"}
-
-Query.events (filter: module)
-  => {"ev_emit_mod", "tx_digests"}
+  => {"ledger_grpc"}
 
 Query.multiGetAddresses
   => {}
@@ -1447,6 +1477,15 @@ Query.multiGetCheckpoints
 
 Query.multiGetEpochs
   => {}
+
+Query.multiGetDerivedObjects
+  => {"obj_versions"}
+
+Query.multiGetDynamicFields
+  => {"obj_versions"}
+
+Query.multiGetDynamicObjectFields
+  => {"obj_versions"}
 
 Query.multiGetObjects
   => {}
@@ -1500,22 +1539,7 @@ Query.transactionEffects
   => {}
 
 Query.transactions
-  => {"cp_sequence_numbers", "tx_digests"}
-
-Query.transactions (filter: function)
-  => {"cp_sequence_numbers", "tx_calls", "tx_digests"}
-
-Query.transactions (filter: kind)
-  => {"cp_sequence_numbers", "tx_digests", "tx_kinds"}
-
-Query.transactions (filter: affectedAddress)
-  => {"cp_sequence_numbers", "tx_affected_addresses", "tx_digests"}
-
-Query.transactions (filter: affectedObject)
-  => {"cp_sequence_numbers", "tx_affected_objects", "tx_digests"}
-
-Query.transactions (filter: sentAddress)
-  => {"cp_sequence_numbers", "tx_affected_addresses", "tx_digests"}
+  => {"ledger_grpc"}
 
 Query.type
   => {}

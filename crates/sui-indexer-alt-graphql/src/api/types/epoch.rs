@@ -290,15 +290,15 @@ impl Epoch {
                 return Ok(None);
             };
 
-            Ok(Some(
-                MovePackage::paginate_system_packages(
-                    ctx,
-                    self.scope.clone(),
-                    page,
-                    contents.cp_lo as u64,
-                )
-                .await?,
-            ))
+            // System packages only change in an epoch's last checkpoint, so the packages as of
+            // the end of the checkpoint before this epoch's first are the ones used throughout it.
+            MovePackage::paginate_system_packages(
+                ctx,
+                self.scope.clone(),
+                page,
+                (contents.cp_lo as u64).saturating_sub(1),
+            )
+            .await
         }
         .await
         .transpose()
@@ -556,20 +556,6 @@ impl Epoch {
             Ok(Epoch::with_id(scope.clone(), id as u64))
         })
         .map(Some)
-    }
-
-    /// The protocol version this epoch runs at.
-    ///
-    /// Returns `None` when the epoch start information is not available in scope.
-    pub(crate) async fn protocol_version(
-        &self,
-        ctx: &Context<'_>,
-    ) -> Result<Option<u64>, RpcError> {
-        Ok(self
-            .start(ctx)
-            .await?
-            .as_ref()
-            .map(|start| start.protocol_version as u64))
     }
 
     /// Get the epoch start information.

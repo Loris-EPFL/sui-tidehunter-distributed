@@ -38,6 +38,7 @@ pub mod bridge;
 pub mod clock;
 pub mod coin;
 pub mod coin_registry;
+pub mod coin_regulation;
 pub mod coin_reservation;
 pub mod collection_types;
 pub mod committee;
@@ -146,6 +147,7 @@ built_in_ids! {
     SUI_ACCUMULATOR_ROOT_ADDRESS / SUI_ACCUMULATOR_ROOT_OBJECT_ID = 0xacc;
     SUI_ADDRESS_ALIAS_STATE_ADDRESS / SUI_ADDRESS_ALIAS_STATE_OBJECT_ID = 0xa;
     SUI_FORWARDING_ADDRESS_REGISTRY_ADDRESS / SUI_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID = 0xfa;
+    SUI_FREEZE_LIST_ADDRESS / SUI_FREEZE_LIST_OBJECT_ID = 0xcf;
 }
 
 pub const SUI_SYSTEM_STATE_OBJECT_SHARED_VERSION: SequenceNumber = OBJECT_START_VERSION;
@@ -155,15 +157,20 @@ pub const SUI_CLOCK_OBJECT_SHARED_VERSION: SequenceNumber = OBJECT_START_VERSION
 /// them as shared inputs. Their read version is recorded in effects (as a read-only consensus
 /// object) and reproduced when executing from effects (checkpoint execution during state sync, and
 /// crash recovery) so the read resolves to the same version on every node. Execution paths that are
-/// not sequenced by consensus (dev-inspect / dry-run) pin these objects at their latest committed
-/// versions instead.
+/// not sequenced by consensus (dev-inspect / dry-run) pin these objects at their declared input
+/// versions, or else their latest committed versions, instead.
 ///
 /// Membership here only says the object *may* be read implicitly, so its read version must be
 /// reproducible. A transaction can still declare such an object as an explicit shared input (e.g.
 /// a settlement transaction mutating the accumulator root, or a user transaction that passes it
 /// in); declared inputs are version-assigned through the normal shared-input path, independent of
 /// this set. Extend this as more implicitly-read system objects arise.
-pub const IMPLICITLY_READ_SYSTEM_OBJECTS: &[ObjectID] = &[SUI_ACCUMULATOR_ROOT_OBJECT_ID];
+pub const IMPLICITLY_READ_SYSTEM_OBJECTS: &[ObjectID] = &[
+    SUI_ACCUMULATOR_ROOT_OBJECT_ID,
+    SUI_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID,
+    SUI_CLOCK_OBJECT_ID,
+    SUI_FREEZE_LIST_OBJECT_ID,
+];
 
 pub fn sui_framework_address_concat_string(suffix: &str) -> String {
     format!("{}{suffix}", SUI_FRAMEWORK_ADDRESS.to_hex_literal())
@@ -234,6 +241,12 @@ pub trait MoveTypeTagTrait {
 
     fn get_instance_type_tag(&self) -> TypeTag {
         Self::get_type_tag()
+    }
+}
+
+impl MoveTypeTagTrait for bool {
+    fn get_type_tag() -> TypeTag {
+        TypeTag::Bool
     }
 }
 
@@ -362,6 +375,7 @@ fn is_object_struct(
 mod tests {
     use super::*;
     use expect_test::expect;
+    use sui_protocol_config::ProtocolConfig;
 
     #[test]
     fn test_parse_sui_numeric_address() {
@@ -519,5 +533,42 @@ mod tests {
             "0x0000000000000000000000000000000000000000000000000000000000000002::dynamic_field::Field<address,0x000000000000000000000000000000000000000000000000000000000000dee9::custodian_v2::Account<0x0000000000000000000000000000000000000000000000000000000000000234::coin::COIN>>"
         ];
         expected.assert_eq(&result.to_canonical_string(/* with_prefix */ true));
+    }
+
+    // The clock is immutable, and accumulator settlement uses a non-exclusive system transaction.
+    // Neither should pay the exclusive mutable-input charge.
+    const IMPLICITLY_READ_SYSTEM_OBJECTS_EXEMPT_FROM_INPUT_CHARGE: &[ObjectID] =
+        &[SUI_CLOCK_OBJECT_ID, SUI_ACCUMULATOR_ROOT_OBJECT_ID];
+
+    #[test]
+    fn implicitly_read_system_objects_are_classified_for_input_charge() {
+        let config = ProtocolConfig::get_for_max_version_UNSAFE();
+        let charge_ids = config
+            .mutable_system_object_input_charge_ids()
+            .expect("latest protocol version configures mutable system object input charges");
+        assert!(
+            !charge_ids.is_empty(),
+            "latest protocol version configures at least one mutable system object input charge"
+        );
+
+        for id in charge_ids {
+            let object_id = ObjectID::from(*id);
+            assert!(
+                IMPLICITLY_READ_SYSTEM_OBJECTS.contains(&object_id),
+                "configured mutable system object input charge ID {id} is not implicitly read",
+            );
+        }
+
+        for object_id in IMPLICITLY_READ_SYSTEM_OBJECTS {
+            let is_charged = charge_ids.contains(&(*object_id).into());
+            let is_exempt =
+                IMPLICITLY_READ_SYSTEM_OBJECTS_EXEMPT_FROM_INPUT_CHARGE.contains(object_id);
+            assert_ne!(
+                is_charged, is_exempt,
+                "implicitly read system object {object_id} must be added to \
+                 mutable_system_object_input_charge_ids or \
+                 IMPLICITLY_READ_SYSTEM_OBJECTS_EXEMPT_FROM_INPUT_CHARGE"
+            );
+        }
     }
 }

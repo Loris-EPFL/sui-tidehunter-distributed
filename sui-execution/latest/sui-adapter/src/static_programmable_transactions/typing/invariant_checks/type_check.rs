@@ -65,6 +65,7 @@ fn verify_<Mode: ExecutionMode>(env: &Env<Mode>, txn: &T::Transaction) -> anyhow
         withdrawals,
         pure,
         receiving,
+        receiving_ids: _,
         withdrawal_compatibility_conversions,
         original_command_len: _,
         commands,
@@ -115,7 +116,7 @@ fn withdrawal_input(w: &T::WithdrawalInput) -> anyhow::Result<()> {
     );
     // The source and the type must agree on the withdrawal's kind.
     match &w.source {
-        T::WithdrawalSource::Direct { .. } => {
+        T::WithdrawalSource::Direct { .. } | T::WithdrawalSource::Seize { .. } => {
             anyhow::ensure!(
                 dt.qualified_ident() == RESOLVED_WITHDRAWAL_STRUCT,
                 "direct withdrawal input must be sui::funds_accumulator::Withdrawal, got {:?}",

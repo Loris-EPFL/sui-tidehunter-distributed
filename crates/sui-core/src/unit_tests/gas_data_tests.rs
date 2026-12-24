@@ -4,6 +4,7 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use sui_macros::sim_test;
 
 use super::*;
 
@@ -14,7 +15,6 @@ use crate::authority::test_authority_builder::TestAuthorityBuilder;
 use move_core_types::identifier::Identifier;
 use move_core_types::language_storage::{StructTag, TypeTag};
 use sui_framework::BuiltInFramework;
-use sui_json_rpc_types::SuiTransactionBlockEffectsAPI;
 use sui_move_build::BuildConfig;
 use sui_protocol_config::ProtocolConfig;
 use sui_types::base_types::FullObjectRef;
@@ -40,9 +40,6 @@ use sui_types::{SUI_FRAMEWORK_ADDRESS, SUI_FRAMEWORK_PACKAGE_ID};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NodeEntryPoint {
     Validator, // submit_and_execute() -> try_execute_executable_for_test() -> try_execute_immediately()
-    DryRun,    // dry_exec_transaction()
-    DevInspectSkipChecks, // dev_inspect_transaction_block(skip_checks=true)
-    DevInspectFullChecks, // dev_inspect_transaction_block(skip_checks=false)
     SimulateFullChecks, // simulate_transaction(TransactionChecks::Enabled, mock_gas=false)
     SimulateFullChecksMockGas, // simulate_transaction(TransactionChecks::Enabled, mock_gas=true)
     SimulateSkipChecks, // simulate_transaction(TransactionChecks::Disabled, mock_gas=false)
@@ -59,7 +56,6 @@ const TEST_GAS_BUDGET: u64 = 500_000_000;
 
 // Different forms of dev inspect
 const DEV_INSPECT_ENTRY_POINTS: &[NodeEntryPoint] = &[
-    NodeEntryPoint::DevInspectSkipChecks,
     NodeEntryPoint::SimulateSkipChecks,
     NodeEntryPoint::SimulateSkipChecksMockGas,
 ];
@@ -67,8 +63,6 @@ const DEV_INSPECT_ENTRY_POINTS: &[NodeEntryPoint] = &[
 // API that perform more rigorous transaction data checks
 const CHECKED_ENTRY_POINTS: &[NodeEntryPoint] = &[
     NodeEntryPoint::Validator,
-    NodeEntryPoint::DryRun,
-    NodeEntryPoint::DevInspectFullChecks,
     NodeEntryPoint::SimulateFullChecks,
     NodeEntryPoint::SimulateFullChecksMockGas,
 ];
@@ -197,7 +191,6 @@ fn build_transfer(env: &TestEnv, budget: u64, gas_price: u64) -> TransactionData
 type EntryPointResult = (NodeEntryPoint, Result<GasCostSummary, SuiError>);
 
 async fn run_all_entry_points(env: &TestEnv, data: TransactionData) -> Vec<EntryPointResult> {
-    let sender = env.sender;
     let mut results: Vec<EntryPointResult> = Vec::new();
 
     // Path 1: Validator execute
@@ -208,60 +201,7 @@ async fn run_all_entry_points(env: &TestEnv, data: TransactionData) -> Vec<Entry
     };
     results.push((NodeEntryPoint::Validator, mapped));
 
-    // Path 2: Fullnode dry_exec_transaction
-    let mapped = match env.fullnode.dry_exec_transaction(data.clone()).await {
-        Ok((_, _, effects, _)) => Ok(effects.gas_cost_summary().clone()),
-        Err(e) => Err(e),
-    };
-    results.push((NodeEntryPoint::DryRun, mapped));
-
-    // Path 3: Fullnode dev_inspect_transaction_block (skip_checks=true)
-    {
-        let dev_kind = data.clone().into_kind();
-        let mapped = match env
-            .fullnode
-            .dev_inspect_transaction_block(
-                sender,
-                dev_kind,
-                Some(data.gas_data().price),
-                Some(data.gas_data().budget),
-                None,
-                Some(data.gas_data().payment.clone()),
-                None,
-                Some(true),
-            )
-            .await
-        {
-            Ok(r) => Ok(r.effects.gas_cost_summary().clone()),
-            Err(e) => Err(e),
-        };
-        results.push((NodeEntryPoint::DevInspectSkipChecks, mapped));
-    }
-
-    // Path 4: Fullnode dev_inspect_transaction_block (skip_checks=false)
-    {
-        let dev_kind = data.clone().into_kind();
-        let mapped = match env
-            .fullnode
-            .dev_inspect_transaction_block(
-                sender,
-                dev_kind,
-                Some(data.gas_data().price),
-                Some(data.gas_data().budget),
-                None,
-                Some(data.gas_data().payment.clone()),
-                None,
-                Some(false),
-            )
-            .await
-        {
-            Ok(r) => Ok(r.effects.gas_cost_summary().clone()),
-            Err(e) => Err(e),
-        };
-        results.push((NodeEntryPoint::DevInspectFullChecks, mapped));
-    }
-
-    // Path 5-8: Fullnode simulate_transaction — all combos
+    // Fullnode simulate_transaction, all combos
     for (entry_point, checks, mock_gas) in [
         (
             NodeEntryPoint::SimulateFullChecks,
@@ -353,7 +293,7 @@ fn assert_simulate_err(
 // Tests
 // =============================================================================
 
-#[tokio::test]
+#[sim_test]
 async fn test_simulate_transaction_returns_objects_with_real_gas() {
     let env = setup_test_env().await;
     let data = build_transfer(&env, TEST_GAS_BUDGET, env.rgp);
@@ -380,7 +320,7 @@ async fn test_simulate_transaction_returns_objects_with_real_gas() {
     );
 }
 
-#[tokio::test]
+#[sim_test]
 async fn test_simulate_transaction_without_payment_fails_without_mock_gas() {
     let env = setup_test_env().await;
     let mut no_payment = build_transfer(&env, TEST_GAS_BUDGET, env.rgp);
@@ -402,7 +342,7 @@ async fn test_simulate_transaction_without_payment_fails_without_mock_gas() {
     );
 }
 
-#[tokio::test]
+#[sim_test]
 async fn test_simulate_transaction_with_mock_gas_returns_mock_object() {
     let env = setup_test_env().await;
     let mut no_payment = build_transfer(&env, TEST_GAS_BUDGET, env.rgp);
@@ -461,7 +401,7 @@ async fn test_simulate_transaction_returns_events_when_effects_have_event_digest
     );
 }
 
-#[tokio::test]
+#[sim_test]
 async fn test_simulate_transaction_preserves_command_outputs() {
     let env = setup_test_env().await;
     let recipient = SuiAddress::random_for_testing_only();
@@ -507,7 +447,7 @@ fn assert_gas_coin_output(actual_value: &[u8], actual_type: &TypeTag) {
     let _: GasCoin = bcs::from_bytes(actual_value).unwrap();
 }
 
-#[tokio::test]
+#[sim_test]
 async fn test_simulate_transaction_guard_errors() {
     let env = setup_test_env().await;
     let data = build_transfer(&env, TEST_GAS_BUDGET, env.rgp);
@@ -550,7 +490,7 @@ async fn test_simulate_transaction_guard_errors() {
     );
 }
 
-#[tokio::test]
+#[sim_test]
 async fn test_simulate_transaction_dev_inspect_disabled_guard() {
     let (sender, _sender_key): (_, AccountKeyPair) = get_key_pair();
     let gas_object =
@@ -606,7 +546,7 @@ async fn test_simulate_transaction_dev_inspect_disabled_guard() {
     assert!(enabled.effects.status().is_ok());
 }
 
-#[tokio::test]
+#[sim_test]
 async fn test_simple_transfer_gas_all_paths() {
     let env = setup_test_env().await;
     let data = build_transfer(&env, TEST_GAS_BUDGET, env.rgp);
@@ -614,7 +554,7 @@ async fn test_simple_transfer_gas_all_paths() {
     assert_all_equal(&results);
 }
 
-#[tokio::test]
+#[sim_test]
 async fn test_bad_gas_budget_all_paths() {
     let env = setup_test_env().await;
     let protocol_config = ProtocolConfig::get_for_max_version_UNSAFE();
@@ -629,7 +569,7 @@ async fn test_bad_gas_budget_all_paths() {
     }
 }
 
-#[tokio::test]
+#[sim_test]
 async fn test_bad_gas_price_all_paths() {
     let env = setup_test_env().await;
     let protocol_config = ProtocolConfig::get_for_max_version_UNSAFE();
@@ -643,7 +583,7 @@ async fn test_bad_gas_price_all_paths() {
     }
 }
 
-#[tokio::test]
+#[sim_test]
 async fn test_bad_gas_payment_all_paths() {
     let env = setup_test_env().await;
 
@@ -667,9 +607,6 @@ async fn test_bad_gas_payment_all_paths() {
             check_withdraw,
             "InvalidWithdrawReservation",
         );
-        assert_ok(&results, NodeEntryPoint::DryRun);
-        assert_ok(&results, NodeEntryPoint::DevInspectSkipChecks);
-        assert_ok(&results, NodeEntryPoint::DevInspectFullChecks);
         assert_err(
             &results,
             NodeEntryPoint::SimulateFullChecks,
@@ -807,10 +744,8 @@ async fn test_bad_gas_payment_all_paths() {
     }
 
     // Package object as sole payment.
-    // All entry points return GasObjectNotOwnedObject { owner: Immutable }: even
-    // dev-inspect paths that pass gas_ownership_checks=false still hit the ownership
-    // check, because check_gas_balance in gas_v2.rs calls check_gas_objects
-    // unconditionally.
+    // All entry points return GasObjectNotOwnedObject { owner: Immutable }, dev-inspect
+    // included: every path checks ownership in check_gas_budget_and_balance.
     let package_ref = env
         .validator
         .get_object(&SUI_FRAMEWORK_PACKAGE_ID)
@@ -849,7 +784,7 @@ async fn test_bad_gas_payment_all_paths() {
     }
 }
 
-#[tokio::test]
+#[sim_test]
 async fn test_gas_coin_smash_with_pure_arg() {
     let env = setup_test_env().await;
 
@@ -877,23 +812,6 @@ async fn test_gas_coin_smash_with_pure_arg() {
 
     for &entry_point in DEV_INSPECT_ENTRY_POINTS {
         let result = match entry_point {
-            NodeEntryPoint::DevInspectSkipChecks => {
-                let kind = TransactionKind::programmable(pt.clone());
-                env.fullnode
-                    .dev_inspect_transaction_block(
-                        env.sender,
-                        kind,
-                        Some(env.rgp),
-                        Some(TEST_GAS_BUDGET),
-                        None,
-                        Some(payment.clone()),
-                        None,
-                        Some(true),
-                    )
-                    .await
-                    .map(|r| format!("{:?}", r.effects.status()))
-                    .map_err(|e| format!("{e:?}"))
-            }
             NodeEntryPoint::SimulateSkipChecks | NodeEntryPoint::SimulateSkipChecksMockGas => {
                 let mock_gas = entry_point == NodeEntryPoint::SimulateSkipChecksMockGas;
                 let mut data = TransactionData::new(

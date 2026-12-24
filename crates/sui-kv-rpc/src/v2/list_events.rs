@@ -9,13 +9,13 @@ use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use prost::Message;
-use sui_inverted_index::ScanDirection;
 use sui_inverted_index::ScanStop;
 use sui_inverted_index::event_seq;
-use sui_kvstore::BitmapIndexSpec;
+use sui_kvstore::RowFilter;
 use sui_kvstore::TransactionData;
 use sui_kvstore::TxSeqDigestData;
 use sui_kvstore::tables::transactions::col;
+use sui_kvstore::tables::tx_seq_digest;
 use sui_rpc::field::FieldMask;
 use sui_rpc::field::FieldMaskTree;
 use sui_rpc::field::FieldMaskUtil;
@@ -28,20 +28,21 @@ use sui_rpc::proto::sui::rpc::v2::QueryEndReason;
 use sui_rpc::proto::sui::rpc::v2::Watermark;
 use sui_rpc_api::ErrorReason;
 use sui_rpc_api::RpcError;
+use sui_rpc_api::ledger_history::checkpoint_positions::CheckpointPositions;
+use sui_rpc_api::ledger_history::cursor::LedgerPoint;
+use sui_rpc_api::ledger_history::cursor::Position;
 use sui_rpc_api::ledger_history::query_options::IntraTxCoordinate;
 use sui_rpc_api::ledger_history::query_options::IntraTxScanBounds;
 use sui_rpc_api::ledger_history::query_options::QueryOptions;
-use sui_rpc_api::ledger_history::query_options::RangeExhaustion;
 use sui_rpc_api::ledger_history::query_options::ResolvedCheckpointRange;
 use sui_rpc_api::ledger_history::query_options::ResolvedScan;
 use sui_rpc_api::ledger_history::query_options::validate_checkpoint_bounds;
+use sui_rpc_api::ledger_history::watermark::RangeEnd;
 use sui_rpc_api::ledger_history::watermark::ScanTerminal;
 use sui_rpc_api::ledger_history::watermark::advance_covered_bound_before_checkpoint;
 use sui_rpc_api::ledger_history::watermark::boundary_watermark;
 use sui_rpc_api::ledger_history::watermark::item_watermark;
-use sui_rpc_api::ledger_history::watermark::scan_frontier_cursor_cp;
 use sui_rpc_api::proto::google::rpc::bad_request::FieldViolation;
-use sui_rpc_cursor::Position;
 use sui_types::digests::TransactionDigest;
 use tracing::Instrument;
 use tracing::debug_span;
@@ -50,17 +51,22 @@ use tracing::info;
 use crate::PackageResolver;
 use crate::bigtable_client::BigTableClient;
 use crate::config::PipelineStage;
+use crate::config::ResolvedStageConfig;
 use crate::operation::QueryContext;
 use crate::pipeline::InputOrderEmitter;
+use crate::pipeline::MissingRow;
 use crate::pipeline::RenderAheadError;
 use crate::pipeline::ResolvedScanStop;
 use crate::pipeline::ResolvedWatermarked;
+use crate::pipeline::SeekUnit;
 use crate::pipeline::Watermarked;
 use crate::pipeline::pipelined_chunks;
+use crate::pipeline::pipelined_keyed_batches;
 use crate::pipeline::render_ahead;
 use crate::pipeline::resolve_scan_watermarks;
 use crate::pipeline::take_items;
 use crate::render::render_json;
+use crate::request_cache::CacheFetcher;
 
 const EVENT_READ_MASK_DEFAULT: &str = sui_rpc_api::read_mask_defaults::EVENT;
 
@@ -85,12 +91,20 @@ pub(crate) async fn list_events(
     let transactions_stage = ctx.stage(PipelineStage::Transactions);
 
     validate_checkpoint_bounds(request.start_checkpoint, request.end_checkpoint)?;
+    let positions = CheckpointPositions::from_events_request(&request)?;
     let read_mask = Arc::new(validate_event_read_mask(request.read_mask)?);
     let options = QueryOptions::events_from_proto(
         request.options.as_ref(),
         endpoint.default_limit_items,
         endpoint.max_limit_items,
     )?;
+    // Compiled before the range resolves, so an invalid filter is `InvalidArgument` even for a
+    // request that leaves nothing to scan.
+    let filter_query = request
+        .filter
+        .as_ref()
+        .map(|filter| ctx.event_filter_query(filter))
+        .transpose()?;
     let checkpoint_range = ResolvedCheckpointRange::from_request(
         request.start_checkpoint,
         request.end_checkpoint,
@@ -103,13 +117,12 @@ pub(crate) async fn list_events(
     let wants_json = read_mask.contains(ProtoEvent::JSON_FIELD.name);
     let resolution = event_resolution(wants_json);
 
-    let event_range = resolve_event_range(&client, checkpoint_range, &options)
-        .instrument(debug_span!("resolve_event_range"))
-        .await?;
+    let (event_range, range_end) =
+        resolve_event_range(&client, checkpoint_range, &positions, &options)
+            .instrument(debug_span!("resolve_event_range"))
+            .await?;
     let exhaustion = event_range.exhaustion;
     let entry_checkpoint = event_range.entry_checkpoint;
-    let range_end_checkpoint = event_range.end_checkpoint;
-    let range_end_position = event_range.end_position;
     let event_bounds = event_range.bounds;
 
     if event_range.is_empty() {
@@ -122,14 +135,10 @@ pub(crate) async fn list_events(
             elapsed_ms = started.elapsed().as_millis(),
             "list_events: empty range"
         );
-        // Empty resolved ranges still surface their terminal cursor, but
-        // natural completion claims no checkpoint.
-        let terminal_position = Position::Events {
-            checkpoint: range_end_checkpoint,
-            tx_seq: range_end_position.tx_seq,
-            event_index: range_end_position.index,
-        };
-        let response = range_end_response(&options, exhaustion, terminal_position, None, true).0;
+        // An empty scan still surfaces its terminal cursor. Its natural end claims the window's
+        // edge, which the cursor that left nothing to scan vouches for, unless the window itself
+        // is empty.
+        let response = range_end_response(range_end, None)?.0;
         return Ok(async_stream::try_stream! {
             ctx.inc_stream_watermark_frames();
             ctx.observe_stream_first_frame_latency(resolution, started.elapsed());
@@ -140,7 +149,8 @@ pub(crate) async fn list_events(
         .boxed());
     }
 
-    let scan_budget = ctx.scan_budget(BitmapIndexSpec::event());
+    let spec = ctx.event_bitmap_spec();
+    let scan_budget = ctx.ledger_history().bitmap_bucket_budget_event();
     let frontier_to_position: fn(u64) -> IntraTxCoordinate = if filtered {
         |seq| IntraTxCoordinate::from(event_seq::decode_event_seq(seq))
     } else {
@@ -153,16 +163,16 @@ pub(crate) async fn list_events(
     let event_ref_stream: BoxStream<
         'static,
         Result<Watermarked<EventRef, IntraTxCoordinate>, ScanStop>,
-    > = if let Some(filter) = &request.filter {
-        let query = ctx.event_filter_query(filter)?;
+    > = if let Some(query) = filter_query {
         client
             .eval_bitmap_query_stream(
                 query,
                 event_seq::packed_range(event_bounds.lo, event_bounds.hi),
-                BitmapIndexSpec::event(),
+                spec,
                 options.scan_direction(),
                 scan_budget,
                 ctx.bitmap_skip_policy(),
+                ctx.watermark_pacing(exhaustion),
                 ctx.bitmap_scan_observer(),
             )
             .map_ok(|m| {
@@ -192,8 +202,18 @@ pub(crate) async fn list_events(
     > = if filtered {
         pipelined_chunks(
             ref_stream,
-            tx_seq_digest_stage.chunk_size,
+            tx_seq_digest_stage.max_seeks_per_read,
             tx_seq_digest_stage.concurrency,
+            tx_seq_digest_stage.min_seeks_per_split_read,
+            // A transaction's events share its `tx_seq_digest` row, so they
+            // count as one key and are never split between reads.
+            SeekUnit::BucketRun {
+                group: |event: &EventRef| tx_seq_digest::forward_bucket_id(event.position.tx_seq),
+                key: |event: &EventRef| event.position.tx_seq,
+                max_keys_per_read: tx_seq_digest_stage
+                    .max_keys_per_read
+                    .expect("tx-seq-digest reads have a key cap"),
+            },
             {
                 let client = client.clone();
                 move |refs| {
@@ -211,28 +231,9 @@ pub(crate) async fn list_events(
         ref_stream
     };
 
-    let columns: Arc<[&'static str]> = Arc::from([col::EVENTS, col::CHECKPOINT_NUMBER]);
-
-    // Stage C: Watermarked<EventRef> -> Watermarked<(EventRef, TransactionData)>.
-    let tx_ref_stream = pipelined_chunks(
-        ref_with_digest_stream,
-        transactions_stage.chunk_size,
-        transactions_stage.concurrency,
-        {
-            let client = client.clone();
-            let columns = columns.clone();
-            move |refs| {
-                let client = client.clone();
-                let columns = columns.clone();
-                async move {
-                    fetch_txs_for_refs(client, columns, refs)
-                        .await
-                        .map(|s| s.map_err(ScanStop::Fault).boxed())
-                        .map_err(ScanStop::Fault)
-                }
-            }
-        },
-    );
+    // Stage C: Watermarked<EventRef> -> Watermarked<(EventRef, Arc<TransactionData>)>.
+    let tx_ref_stream =
+        event_transactions(ref_with_digest_stream, client.clone(), transactions_stage);
 
     let event_stream = resolve_scan_watermarks(
         tx_ref_stream,
@@ -263,7 +264,7 @@ pub(crate) async fn list_events(
             async move {
                 let render_started = Instant::now();
                 let rendered =
-                    render_event(event_ref, tx, &read_mask, &resolver, wants_json).await?;
+                    render_event(event_ref, &tx, &read_mask, &resolver, wants_json).await?;
                 Ok::<_, RpcError>((rendered, render_started.elapsed()))
             }
         }
@@ -275,18 +276,7 @@ pub(crate) async fn list_events(
         let mut covered_checkpoint_bound: Option<u64> = None;
         let terminal_reason = loop {
             let Some(item) = ctx.next_response_item(resolution, &mut rendered_stream).await else {
-                let terminal_position = Position::Events {
-                    checkpoint: range_end_checkpoint,
-                    tx_seq: range_end_position.tx_seq,
-                    event_index: range_end_position.index,
-                };
-                let (response, reason) = range_end_response(
-                    &options,
-                    exhaustion,
-                    terminal_position,
-                    covered_checkpoint_bound,
-                    false,
-                );
+                let (response, reason) = range_end_response(range_end, covered_checkpoint_bound)?;
                 ctx.inc_stream_watermark_frames();
                 if !first_frame_emitted {
                     ctx.observe_stream_first_frame_latency(resolution, started.elapsed());
@@ -307,10 +297,15 @@ pub(crate) async fn list_events(
                     );
                     let watermark = item_watermark(
                         Position::Events {
-                            checkpoint: item_checkpoint,
                             tx_seq: rendered.position.tx_seq,
                             event_index: rendered.position.index,
+                            public_position: LedgerPoint::event(
+                                item_checkpoint,
+                                rendered.tx_offset as u64,
+                                rendered.position.index,
+                            ),
                         },
+                        direction,
                         covered_checkpoint_bound,
                     );
                     emitted += 1;
@@ -334,18 +329,14 @@ pub(crate) async fn list_events(
                         break QueryEndReason::ItemLimit;
                     }
                 }
-                Ok(ResolvedWatermarked::Watermark {
-                    position,
-                    cp: checkpoint_at_frontier,
-                }) => {
+                Ok(ResolvedWatermarked::Watermark { position, frontier }) => {
                     let watermark = event_frontier_watermark(
                         &options,
-                        direction,
                         entry_checkpoint,
                         &mut covered_checkpoint_bound,
                         position,
-                        Some(checkpoint_at_frontier),
-                    )?;
+                        frontier,
+                    );
                     let response = watermark_response(watermark);
                     ctx.inc_stream_watermark_frames();
                     if !first_frame_emitted {
@@ -360,7 +351,6 @@ pub(crate) async fn list_events(
                     let response = terminal_response_from_scan_stop(
                         stop,
                         &options,
-                        direction,
                         entry_checkpoint,
                         &mut covered_checkpoint_bound,
                     )?;
@@ -461,85 +451,137 @@ async fn attach_tx_seq_digests(
     .boxed())
 }
 
-/// Stage C: fetch transactions for a chunk of refs, emitting
-/// `(EventRef, TransactionData)` in input ref-index order.
-async fn fetch_txs_for_refs(
+/// Stage C's output: each event with its transaction's row.
+type EventTransactions = BoxStream<
+    'static,
+    Result<Watermarked<(EventRef, Arc<TransactionData>), IntraTxCoordinate>, ScanStop>,
+>;
+
+/// Stage C: emit each event, in input order, with the `transactions` row of
+/// its transaction, read with the columns events are rendered from.
+///
+/// The reads are planned in transactions, not events: each event lists its
+/// transaction's digest as its one key of [`pipelined_keyed_batches`], so a
+/// read carries up to `max-seeks-per-read` transactions the request has not
+/// already read or started reading. An event whose transaction an earlier event
+/// already covers adds nothing to a read's size, so a transaction is read once
+/// however many events, reads or bursts its events span. Bursts close at
+/// `concurrency × max-seeks-per-read` events.
+fn event_transactions(
+    events: BoxStream<'static, Result<Watermarked<EventRef, IntraTxCoordinate>, ScanStop>>,
     client: BigTableClient,
-    columns: Arc<[&'static str]>,
-    refs: Vec<EventRef>,
-) -> Result<BoxStream<'static, Result<(EventRef, TransactionData), anyhow::Error>>, anyhow::Error> {
-    if refs.is_empty() {
-        return Ok(futures::stream::empty().boxed());
-    }
-
-    let mut unique_digests: Vec<TransactionDigest> = Vec::new();
-    let mut seen_digests: std::collections::HashSet<TransactionDigest> =
-        std::collections::HashSet::new();
-    let mut indices_by_digest: HashMap<TransactionDigest, Vec<usize>> = HashMap::new();
-    for (i, p) in refs.iter().enumerate() {
-        let row = p.tx_seq_digest.ok_or_else(|| {
-            anyhow::anyhow!(
-                "list_events: selected event {}/{} is missing transaction digest",
-                p.position.tx_seq,
-                p.position.index
-            )
-        })?;
-        if seen_digests.insert(row.digest) {
-            unique_digests.push(row.digest);
-        }
-        indices_by_digest.entry(row.digest).or_default().push(i);
-    }
-
-    let column_filter = BigTableClient::column_filter(&columns);
-    let tx_stream = client
-        .get_transactions_stream(unique_digests, Some(column_filter))
-        .await?;
-    Ok(async_stream::try_stream! {
-        let input_indices: Vec<usize> = (0..refs.len()).collect();
-        let mut emitter: InputOrderEmitter<usize, (EventRef, TransactionData)> =
-            InputOrderEmitter::new(input_indices);
-        futures::pin_mut!(tx_stream);
-        while let Some(row) = tx_stream.next().await {
-            let (digest, tx) = row?;
-            // All refs sharing this digest become ready at once. We clone
-            // `tx` per ref so each event from the same tx has its own
-            // `TransactionData`; downstream consumes by-value when reading
-            // `tx.events.data[event_idx]`.
-            let idxs = indices_by_digest.remove(&digest).ok_or_else(|| {
-                anyhow::anyhow!("list_events: unexpected transaction body row {digest}")
-            })?;
-            for idx in idxs {
-                for v in emitter.push(
-                    idx,
-                    (refs[idx], tx.clone()),
-                    "list_events: transaction body lookup for selected event",
-                )? {
-                    yield v;
+    transactions_stage: ResolvedStageConfig,
+) -> EventTransactions {
+    let keyed_events = events
+        .map(|frame| -> Result<_, ScanStop> {
+            Ok(match frame? {
+                Watermarked::Item(event) => {
+                    let digest = transaction_digest(&event)?;
+                    Watermarked::Item((event, vec![digest]))
                 }
+                Watermarked::Watermark(position) => Watermarked::Watermark(position),
+            })
+        })
+        .boxed();
+    let fetcher: Arc<dyn CacheFetcher<TransactionDigest, Arc<TransactionData>>> =
+        Arc::new(EventTransactionFetcher {
+            client,
+            column_filter: BigTableClient::column_filter(&[col::EVENTS, col::CHECKPOINT_NUMBER]),
+        });
+    pipelined_keyed_batches(
+        keyed_events,
+        transactions_stage.max_seeks_per_read,
+        transactions_stage.concurrency,
+        transactions_stage.min_seeks_per_split_read,
+        fetcher,
+        MissingRow::Error,
+    )
+    .map(|frame| -> Result<_, ScanStop> {
+        Ok(match frame? {
+            Watermarked::Item((event, transactions)) => {
+                // `transactions` holds the row of every key the event listed:
+                // its transaction's.
+                let digest = transaction_digest(&event)?;
+                Watermarked::Item((event, transactions[&digest].clone()))
             }
-        }
-        for v in emitter.finish("list_events: missing selected event transaction body")? {
-            yield v;
-        }
-    }
-    .boxed())
+            Watermarked::Watermark(position) => Watermarked::Watermark(position),
+        })
+    })
+    .boxed()
 }
 
-/// Carries the rendered `Event` plus the checkpoint and event position the main
-/// loop needs to update the watermark.
+/// The digest of `event`'s transaction. Every ref reaching stage C carries
+/// its `tx_seq_digest` row: unfiltered discovery reads it, and stage B
+/// attaches it to filtered refs.
+fn transaction_digest(event: &EventRef) -> Result<TransactionDigest, anyhow::Error> {
+    event.tx_seq_digest.map(|row| row.digest).ok_or_else(|| {
+        anyhow::anyhow!(
+            "list_events: selected event {}/{} is missing transaction digest",
+            event.position.tx_seq,
+            event.position.index
+        )
+    })
+}
+
+/// Reads `transactions` rows with the columns events are rendered from.
+struct EventTransactionFetcher {
+    client: BigTableClient,
+    column_filter: RowFilter,
+}
+
+#[async_trait::async_trait]
+impl CacheFetcher<TransactionDigest, Arc<TransactionData>> for EventTransactionFetcher {
+    async fn fetch(
+        &self,
+        digests: Vec<TransactionDigest>,
+    ) -> Result<
+        BoxStream<'static, Result<(TransactionDigest, Arc<TransactionData>), RpcError>>,
+        RpcError,
+    > {
+        let stream = self
+            .client
+            .get_transactions_stream(digests, Some(self.column_filter.clone()))
+            .await?;
+        Ok(stream
+            .map(|row| {
+                row.map(|(digest, tx)| (digest, Arc::new(tx)))
+                    .map_err(RpcError::from)
+            })
+            .boxed())
+    }
+}
+
+/// Carries the rendered `Event` plus the checkpoint, position in its
+/// checkpoint, and event position the main loop needs to update the
+/// watermark.
 struct RenderedEvent {
     event: ProtoEvent,
     checkpoint_number: u64,
+    /// The index of the event's transaction in its checkpoint.
+    tx_offset: u32,
     position: IntraTxCoordinate,
 }
 
 async fn render_event(
     event_ref: EventRef,
-    tx: TransactionData,
+    tx: &TransactionData,
     read_mask: &FieldMaskTree,
     resolver: &PackageResolver,
     wants_json: bool,
 ) -> Result<RenderedEvent, RpcError> {
+    // Stage C requires every ref's `tx_seq_digest` row (see `transaction_digest`).
+    let tx_offset = event_ref
+        .tx_seq_digest
+        .map(|row| row.tx_offset)
+        .ok_or_else(|| {
+            RpcError::new(
+                tonic::Code::Internal,
+                format!(
+                    "list_events: selected event {}/{} is missing its transaction index",
+                    event_ref.position.tx_seq, event_ref.position.index
+                ),
+            )
+        })?;
     let tx_events = tx.events.as_ref().ok_or_else(|| {
         RpcError::new(
             tonic::Code::Internal,
@@ -580,7 +622,7 @@ async fn render_event(
         proto_event.transaction_digest = Some(tx.digest.to_string());
     }
     if read_mask.contains(ProtoEvent::TRANSACTION_INDEX_FIELD.name) {
-        proto_event.transaction_index = event_ref.tx_seq_digest.map(|row| row.tx_offset as u64);
+        proto_event.transaction_index = Some(tx_offset as u64);
     }
     if read_mask.contains(ProtoEvent::EVENT_INDEX_FIELD.name) {
         proto_event.event_index = Some(event_ref.position.index);
@@ -589,6 +631,7 @@ async fn render_event(
     Ok(RenderedEvent {
         event: proto_event,
         checkpoint_number: tx.checkpoint_number,
+        tx_offset,
         position: event_ref.position,
     })
 }
@@ -603,86 +646,67 @@ fn end_response(watermark: Watermark, reason: QueryEndReason) -> ListEventsRespo
     response
 }
 
-/// Trailing terminal frame for range exhaustion. Reason and watermark derive
-/// from one `ScanTerminal`, so they cannot disagree. Natural completion of an
-/// empty interval retains its cursor but claims no checkpoint.
+/// Trailing terminal frame for range exhaustion at `range_end`. Reason and
+/// watermark derive from one `ScanTerminal`, so they cannot disagree. Natural
+/// completion claims the range end's natural end claim, which is `None` when
+/// the window has no checkpoint. Fails only for a terminal that ends with no
+/// `QueryEnd` (a serving floor), which this backend never resolves.
 fn range_end_response(
-    options: &QueryOptions,
-    exhaustion: RangeExhaustion,
-    position: Position,
+    range_end: RangeEnd,
     covered_checkpoint_bound: Option<u64>,
-    interval_empty: bool,
-) -> (ListEventsResponse, QueryEndReason) {
-    let terminal = ScanTerminal::from_range_exhaustion(exhaustion, position, interval_empty);
-    let reason = terminal.reason();
-    (
-        end_response(
-            terminal.into_watermark(options, covered_checkpoint_bound),
-            reason,
-        ),
+) -> Result<(ListEventsResponse, QueryEndReason), RpcError> {
+    let terminal = range_end.terminal();
+    let reason = terminal.reason()?;
+    Ok((
+        end_response(terminal.into_watermark(covered_checkpoint_bound), reason),
         reason,
-    )
+    ))
 }
 
+/// The Boundary watermark of an event scan frontier at `position`, placed as
+/// `frontier` (see [`ResolvedScanStop`]).
 fn event_frontier_watermark(
     options: &QueryOptions,
-    direction: ScanDirection,
     entry_checkpoint: u64,
     covered_checkpoint_bound: &mut Option<u64>,
     position: IntraTxCoordinate,
-    checkpoint_at_frontier: Option<u64>,
-) -> Result<Watermark, RpcError> {
-    if let Some(checkpoint) = checkpoint_at_frontier {
-        *covered_checkpoint_bound = advance_covered_bound_before_checkpoint(
-            *covered_checkpoint_bound,
-            checkpoint,
-            entry_checkpoint,
-            options,
-        );
-    }
-    let cursor_checkpoint =
-        scan_frontier_cursor_cp(checkpoint_at_frontier, position.tx_seq, direction).ok_or_else(
-            || {
-                RpcError::new(
-                    tonic::Code::Internal,
-                    format!(
-                        "event scan frontier {}/{} has no checkpoint mapping",
-                        position.tx_seq, position.index
-                    ),
-                )
-            },
-        )?;
-    Ok(boundary_watermark(
+    frontier: LedgerPoint,
+) -> Watermark {
+    *covered_checkpoint_bound = advance_covered_bound_before_checkpoint(
+        *covered_checkpoint_bound,
+        frontier.checkpoint,
+        entry_checkpoint,
+        options,
+    );
+    boundary_watermark(
         Position::Events {
-            checkpoint: cursor_checkpoint,
             tx_seq: position.tx_seq,
             event_index: position.index,
+            public_position: frontier,
         },
         *covered_checkpoint_bound,
-    ))
+    )
 }
 
 fn terminal_response_from_scan_stop(
     stop: ResolvedScanStop<IntraTxCoordinate>,
     options: &QueryOptions,
-    direction: ScanDirection,
     entry_checkpoint: u64,
     covered_checkpoint_bound: &mut Option<u64>,
 ) -> Result<ListEventsResponse, RpcError> {
-    let (position, checkpoint) = stop.into_scan_limit()?;
+    let (position, frontier) = stop.into_scan_limit()?;
     let terminal = ScanTerminal::ScanLimit {
         watermark: event_frontier_watermark(
             options,
-            direction,
             entry_checkpoint,
             covered_checkpoint_bound,
             position,
-            checkpoint,
-        )?,
+            frontier,
+        ),
     };
-    let reason = terminal.reason();
+    let reason = terminal.reason()?;
     Ok(end_response(
-        terminal.into_watermark(options, *covered_checkpoint_bound),
+        terminal.into_watermark(*covered_checkpoint_bound),
         reason,
     ))
 }
@@ -701,6 +725,13 @@ struct EventRef {
 /// using each row's `event_count` to enumerate real event coordinates per tx
 /// without touching the tx body. This direct driver source speaks the terminal
 /// [`ScanStop`] type because it is its own single-source merge.
+///
+/// The scan stops reading after the row that brings the in-bounds events read
+/// so far to `options.limit_items`. The caller takes this stream through
+/// [`take_items`] with that same limit, which ends the page at its last item
+/// without polling for another, so neither the rows past that row nor the
+/// stream's end after it (natural, or the SCAN_LIMIT stop of a clamped range)
+/// is ever observed.
 fn unfiltered_event_refs(
     client: BigTableClient,
     bounds: IntraTxScanBounds,
@@ -713,8 +744,18 @@ fn unfiltered_event_refs(
         };
         let (scan_range, scan_limited, frontier_tx) =
             clamp_tx_scan_range(tx_range, source_limit, &options);
+        let page_items = options.limit_items;
+        let mut events_read = 0usize;
         let rows = client
-            .scan_tx_seq_digests_stream(scan_range, options.scan_direction(), source_limit)
+            .scan_tx_seq_digests_stream_until(
+                scan_range,
+                options.scan_direction(),
+                source_limit,
+                move |row| {
+                    events_read += in_bounds_event_count(row, bounds);
+                    events_read >= page_items
+                },
+            )
             .await
             .map_err(|e| ScanStop::Fault(anyhow::Error::new(e)))?;
 
@@ -777,16 +818,21 @@ fn expand_event_refs(
     refs
 }
 
+/// How many event refs [`expand_event_refs`] makes of `row`: its events
+/// within `bounds`.
+fn in_bounds_event_count(row: &TxSeqDigestData, bounds: IntraTxScanBounds) -> usize {
+    (0..row.event_count)
+        .filter(|&index| bounds.contains(event_position(row, index)))
+        .count()
+}
+
 fn push_event_ref_if_in_bounds(
     refs: &mut Vec<EventRef>,
     row: TxSeqDigestData,
     index: u32,
     bounds: IntraTxScanBounds,
 ) {
-    let position = IntraTxCoordinate {
-        tx_seq: row.tx_sequence_number,
-        index,
-    };
+    let position = event_position(&row, index);
     if !bounds.contains(position) {
         return;
     }
@@ -794,6 +840,13 @@ fn push_event_ref_if_in_bounds(
         position,
         tx_seq_digest: Some(row),
     });
+}
+
+fn event_position(row: &TxSeqDigestData, index: u32) -> IntraTxCoordinate {
+    IntraTxCoordinate {
+        tx_seq: row.tx_sequence_number,
+        index,
+    }
 }
 
 fn validate_event_read_mask(read_mask: Option<FieldMask>) -> Result<FieldMaskTree, RpcError> {
@@ -807,40 +860,93 @@ fn validate_event_read_mask(read_mask: Option<FieldMask>) -> Result<FieldMaskTre
 }
 
 /// Resolve the explicit event-coordinate scan window from the logical checkpoint
-/// bounds. Filtered scans are additionally bounded at runtime by the per-request
-/// bitmap bucket budget; that limit surfaces as SCAN_LIMIT, not as an up-front
-/// cp-range clamp.
+/// bounds, narrowed to the request's `positions`, along with where the scan
+/// ends (see [`ResolvedScan::range_end`]). Filtered scans are additionally
+/// bounded at runtime by the per-request bitmap bucket budget; that limit
+/// surfaces as SCAN_LIMIT, not as an up-front cp-range clamp.
 async fn resolve_event_range(
     client: &BigTableClient,
     cp_range: ResolvedCheckpointRange,
+    positions: &CheckpointPositions,
     options: &QueryOptions,
-) -> Result<ResolvedScan<IntraTxCoordinate>, RpcError> {
-    let tx_range = client
-        .checkpoint_to_tx_range(cp_range.range.clone())
+) -> Result<(ResolvedScan<IntraTxCoordinate>, RangeEnd), RpcError> {
+    let boundary = client
+        .checkpoint_tx_boundaries(positions.boundary_checkpoints(&cp_range.range))
         .await?;
-    Ok(ResolvedScan::<IntraTxCoordinate>::resolve(
-        cp_range,
-        IntraTxCoordinate::tx_window(tx_range),
-        options,
-    ))
+    let window = positions.event_window(&cp_range.range, boundary)?;
+    let resolved = ResolvedScan::<IntraTxCoordinate>::resolve(cp_range, window.clone(), options)?;
+    let range_end = resolved.range_end(&window, options, |position, point| Position::Events {
+        tx_seq: position.tx_seq,
+        event_index: position.index,
+        public_position: point,
+    });
+    Ok((resolved, range_end))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use sui_kvstore::testing::MockBigtableServer;
     use sui_kvstore::testing::insert_checkpoint_rows;
     use sui_types::digests::TransactionDigest;
 
     use super::*;
+    use crate::AlphaFeatures;
+    use crate::StageConfig;
+    use crate::bigtable_client::stage;
+    use crate::config::StagesConfig;
+    use crate::served_height::ServedHeight;
     use crate::v2::test_utils::query_context_with_mock_and_registry as metric_context;
     use crate::v2::test_utils::{
         ascending_options, assert_list_metric_absent, list_counter, list_histogram,
-        query_context_with_registry,
+        query_context_with_registry, start_kv_rpc_with_request_concurrency,
+        unparseable_event_filter,
     };
     use move_core_types::ident_str;
     use sui_rpc::proto::sui::rpc::v2 as proto;
-    use sui_rpc_cursor::CursorToken;
+    use sui_rpc_api::ledger_history::cursor::CursorToken;
     use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
     use sui_types::{base_types::ObjectID, event::Event, gas_coin::GAS};
+
+    /// A filter that does not compile is `InvalidArgument` even when the request leaves nothing
+    /// to scan: a window starting past the tip, or an `after` cursor past it.
+    #[tokio::test]
+    async fn unparseable_filter_is_invalid_with_nothing_to_scan() {
+        // The ledger holds checkpoint 0, so the request's range resolves and only its filter
+        // can make it fail.
+        let (ctx, _registry, mock, server) = metric_context("list_events", 1).await;
+        let checkpoint = TestCheckpointBuilder::new(0)
+            .start_transaction(1)
+            .finish_transaction()
+            .build_checkpoint();
+        insert_checkpoint_rows(&mock, &checkpoint).await;
+        let after_past_tip = CursorToken::boundary(Position::Events {
+            tx_seq: 1_000_000,
+            event_index: 0,
+            public_position: LedgerPoint::checkpoint_start(1_000),
+        })
+        .encode();
+        for (start_checkpoint, after) in [(Some(1_000), None), (None, Some(after_past_tip))] {
+            let mut options = ascending_options();
+            options.after = after;
+            let mut request = ListEventsRequest::default();
+            request.read_mask = Some(FieldMask::from_paths(["event_type"]));
+            request.start_checkpoint = start_checkpoint;
+            request.options = Some(options);
+            request.filter = Some(unparseable_event_filter());
+            let status = match list_events(ctx.clone(), request).await {
+                Ok(_) => panic!("accepted with start_checkpoint {start_checkpoint:?}"),
+                Err(error) => tonic::Status::from(error),
+            };
+            assert_eq!(
+                status.code(),
+                tonic::Code::InvalidArgument,
+                "start_checkpoint {start_checkpoint:?}: {status:?}"
+            );
+        }
+        server.abort();
+    }
 
     fn resolution(request: &mut ListEventsRequest, path: &str) -> &'static str {
         request.read_mask = Some(FieldMask::from_paths([path]));
@@ -974,6 +1080,524 @@ mod tests {
         assert_event_metrics(2).await;
     }
 
+    /// A checkpoint of three transactions with three events each.
+    fn three_transactions_of_three_events() -> sui_types::full_checkpoint_content::Checkpoint {
+        let event = Event::new(
+            &ObjectID::ZERO,
+            ident_str!("chunks"),
+            TestCheckpointBuilder::derive_address(1),
+            GAS::type_(),
+            vec![],
+        );
+        let mut builder = TestCheckpointBuilder::new(0);
+        for sender in 1..=3 {
+            builder = builder
+                .start_transaction(sender)
+                .with_events(vec![event.clone(); 3])
+                .finish_transaction();
+        }
+        builder.build_checkpoint()
+    }
+
+    #[tokio::test]
+    async fn reads_each_transaction_once_when_its_events_span_bursts() {
+        // The test stages take bursts of at most 2 events (1 slot,
+        // `max-seeks-per-read` 2), so bursts end inside these 3-event
+        // transactions; each transaction's row is still read once.
+        let checkpoint = three_transactions_of_three_events();
+        let (ctx, _registry, mock, server) = metric_context("list_events", 1).await;
+        insert_checkpoint_rows(&mock, &checkpoint).await;
+        let mut request = ListEventsRequest::default();
+        request.read_mask = Some(FieldMask::from_paths(["event_type"]));
+        request.options = Some(ascending_options());
+
+        let responses: Vec<_> = list_events(ctx, request)
+            .await
+            .expect("construct event stream")
+            .try_collect()
+            .await
+            .expect("collect event stream");
+        server.abort();
+
+        assert_eq!(
+            responses.iter().filter(|r| r.event.is_some()).count(),
+            9,
+            "every event is returned"
+        );
+        let mut reads_per_transaction = HashMap::new();
+        for call in mock.read_rows_calls().await {
+            if call.table == sui_kvstore::tables::transactions::NAME {
+                for key in call.row_keys {
+                    *reads_per_transaction.entry(key).or_insert(0usize) += 1;
+                }
+            }
+        }
+        assert_eq!(reads_per_transaction.len(), 3, "{reads_per_transaction:?}");
+        assert!(
+            reads_per_transaction.values().all(|&reads| reads == 1),
+            "a transaction's row was read more than once: {reads_per_transaction:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_count_transactions_not_events() {
+        // Nine events of three transactions, all ready at once. With
+        // `max-seeks-per-read` 2 and 4 slots, the first burst (8 events) needs
+        // the 3 transactions, read as 1 + 2; the ninth event's transaction is
+        // already claimed, so its burst reads nothing.
+        let checkpoint = three_transactions_of_three_events();
+        let (ctx, _registry, mock, server) = metric_context("list_events", 1).await;
+        insert_checkpoint_rows(&mock, &checkpoint).await;
+        let events: Vec<EventRef> = checkpoint
+            .transactions
+            .iter()
+            .enumerate()
+            .flat_map(|(tx_seq, transaction)| {
+                let row = TxSeqDigestData {
+                    tx_sequence_number: tx_seq as u64,
+                    digest: transaction.transaction.digest(),
+                    event_count: 3,
+                    tx_offset: 0,
+                    checkpoint_number: 0,
+                };
+                (0..3).map(move |index| EventRef {
+                    position: IntraTxCoordinate {
+                        tx_seq: row.tx_sequence_number,
+                        index,
+                    },
+                    tx_seq_digest: Some(row),
+                })
+            })
+            .collect();
+        let stage = ResolvedStageConfig {
+            max_seeks_per_read: 2,
+            concurrency: 4,
+            min_seeks_per_split_read: None,
+            max_keys_per_read: None,
+        };
+
+        let upstream = futures::stream::iter(events.clone())
+            .map(|event| Ok(Watermarked::Item(event)))
+            .boxed();
+        let emitted: Vec<(EventRef, TransactionDigest)> =
+            event_transactions(upstream, ctx.client().clone(), stage)
+                .map_ok(|frame| match frame {
+                    Watermarked::Item((event, transaction)) => (event, transaction.digest),
+                    Watermarked::Watermark(_) => panic!("no watermark was sent"),
+                })
+                .try_collect()
+                .await
+                .expect("read event transactions");
+        server.abort();
+
+        let expected: Vec<(EventRef, TransactionDigest)> = events
+            .iter()
+            .map(|event| (*event, event.tx_seq_digest.unwrap().digest))
+            .collect();
+        assert_eq!(
+            emitted, expected,
+            "each event, in order, with its own transaction"
+        );
+        let mut read_sizes: Vec<usize> = mock
+            .read_rows_calls()
+            .await
+            .into_iter()
+            .filter(|call| call.table == sui_kvstore::tables::transactions::NAME)
+            .map(|call| call.row_keys.len())
+            .collect();
+        read_sizes.sort();
+        assert_eq!(read_sizes, [1, 2]);
+    }
+
+    /// With one BigTable permit per request, an unfiltered listing whose dense `tx_seq_digest`
+    /// scan feeds more transaction reads than the `transactions` stage runs at once still
+    /// completes, in order, and stops at its item limit: the scan's permit is released when the
+    /// scan stops at the row that fills the page, not when the stage that waits on later reads
+    /// gets around to taking the scan's last rows.
+    #[tokio::test]
+    async fn unfiltered_listing_completes_with_one_permit() {
+        const OPERATION: &str = "list_events";
+        const EVENTS_PER_TRANSACTION: u8 = 2;
+        // Ends inside the third of four transactions, past the events the `transactions`
+        // stage takes before it waits for its first read to be consumed. The last event is
+        // its transaction's second, so the read its first event started has ended before the
+        // last event is handed over and every transaction read counts as completed.
+        const LIMIT_ITEMS: u32 = 6;
+        let mock = MockBigtableServer::new();
+        let (addr, mock_server) = mock.start().await.expect("start mock BigTable");
+        let event = |sender: u8, index: u8| {
+            Event::new(
+                &ObjectID::ZERO,
+                ident_str!("one_permit"),
+                TestCheckpointBuilder::derive_address(sender),
+                GAS::type_(),
+                vec![sender, index],
+            )
+        };
+        let mut builder = TestCheckpointBuilder::new(0);
+        for sender in 1..=4 {
+            builder = builder
+                .start_transaction(sender)
+                .with_events(
+                    (0..EVENTS_PER_TRANSACTION)
+                        .map(|index| event(sender, index))
+                        .collect(),
+                )
+                .finish_transaction();
+        }
+        let checkpoint = builder.build_checkpoint();
+        insert_checkpoint_rows(&mock, &checkpoint).await;
+        // One transaction per read and one read at a time, so the scan's rows outnumber the
+        // reads the stage takes before it waits for the first to be consumed.
+        let stages = StagesConfig {
+            transactions: Some(StageConfig {
+                max_seeks_per_read: Some(1),
+                concurrency: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let kv_rpc =
+            start_kv_rpc_with_request_concurrency(addr, stages, AlphaFeatures::default(), 1).await;
+        let ctx = kv_rpc
+            .query_context(
+                OPERATION,
+                kv_rpc.limited_client(OPERATION),
+                ServedHeight {
+                    checkpoint: 0,
+                    epoch: 0,
+                },
+            )
+            .unwrap();
+        let mut request = ListEventsRequest::default();
+        request.start_checkpoint = Some(0);
+        request.end_checkpoint = Some(1);
+        request.read_mask = Some(FieldMask::from_paths([
+            "contents",
+            "transaction_digest",
+            "event_index",
+        ]));
+        let mut options = ascending_options();
+        options.limit = Some(LIMIT_ITEMS);
+        request.options = Some(options);
+
+        let responses: Vec<_> = tokio::time::timeout(Duration::from_secs(5), async {
+            list_events(ctx, request)
+                .await
+                .expect("construct ListEvents stream")
+                .try_collect()
+                .await
+                .expect("collect ListEvents stream")
+        })
+        .await
+        .expect("ListEvents hung with one permit");
+
+        let listed: Vec<(String, u32, Vec<u8>)> = responses
+            .iter()
+            .filter_map(|response| response.event.as_ref())
+            .map(|event| {
+                (
+                    event.transaction_digest.clone().expect("digest requested"),
+                    event.event_index.expect("event index requested"),
+                    event
+                        .contents
+                        .as_ref()
+                        .and_then(|contents| contents.value.clone())
+                        .expect("contents requested")
+                        .to_vec(),
+                )
+            })
+            .collect();
+        let expected: Vec<(String, u32, Vec<u8>)> = checkpoint
+            .transactions
+            .iter()
+            .enumerate()
+            .flat_map(|(position, transaction)| {
+                let sender = position as u8 + 1;
+                let digest = transaction.transaction.digest().to_string();
+                (0..EVENTS_PER_TRANSACTION)
+                    .map(move |index| (digest.clone(), index as u32, vec![sender, index]))
+            })
+            .take(LIMIT_ITEMS as usize)
+            .collect();
+        assert_eq!(listed, expected, "every event up to the limit, in order");
+        assert_eq!(
+            responses
+                .last()
+                .and_then(|response| response.end.as_ref())
+                .and_then(|end| end.reason),
+            Some(QueryEndReason::ItemLimit as i32),
+        );
+        let reads = |stage_label, outcome| {
+            kv_rpc
+                .metrics
+                .bigtable_limiter
+                .reads_finished
+                .with_label_values(&[OPERATION, stage_label, outcome])
+                .get()
+        };
+        // The scan stops at the third of its four rows, which fills the page, so it is dropped
+        // before its response ends. The limit's events span three transactions, each read once.
+        assert_eq!(
+            (
+                reads(stage::TX_SEQ_DIGEST, "completed"),
+                reads(stage::TX_SEQ_DIGEST, "cancelled"),
+                reads(stage::TRANSACTIONS, "completed"),
+            ),
+            (0, 1, 3),
+        );
+        mock_server.abort();
+    }
+
+    /// Events emitted by each transaction of [`sparse_event_checkpoint`]: most emit none, and
+    /// transaction 3's three events alone fill a page of [`SPARSE_PAGE_ITEMS`].
+    const SPARSE_EVENT_COUNTS: [u8; 14] = [1, 0, 0, 3, 0, 0, 0, 1, 0, 2, 0, 0, 1, 0];
+    const SPARSE_PAGE_ITEMS: u32 = 3;
+
+    /// A checkpoint whose `i`-th transaction emits `SPARSE_EVENT_COUNTS[i]` events, the event
+    /// at `index` with contents `[i, index]`.
+    fn sparse_event_checkpoint() -> sui_types::full_checkpoint_content::Checkpoint {
+        let mut builder = TestCheckpointBuilder::new(0);
+        for (tx, &event_count) in SPARSE_EVENT_COUNTS.iter().enumerate() {
+            let tx = tx as u8;
+            builder = builder.start_transaction(tx);
+            if event_count > 0 {
+                builder = builder.with_events(
+                    (0..event_count)
+                        .map(|index| {
+                            Event::new(
+                                &ObjectID::ZERO,
+                                ident_str!("sparse"),
+                                TestCheckpointBuilder::derive_address(tx),
+                                GAS::type_(),
+                                vec![tx, index],
+                            )
+                        })
+                        .collect(),
+                );
+            }
+            builder = builder.finish_transaction();
+        }
+        builder.build_checkpoint()
+    }
+
+    /// Every frame of an unfiltered listing of at most `limit` events in `ordering`, resumed
+    /// after `cursor` if set.
+    async fn list_unfiltered(
+        ctx: &QueryContext,
+        ordering: proto::Ordering,
+        limit: u32,
+        cursor: Option<prost::bytes::Bytes>,
+    ) -> Vec<ListEventsResponse> {
+        let mut options = proto::QueryOptions::default();
+        options.limit = Some(limit);
+        options.ordering = Some(ordering as i32);
+        if ordering == proto::Ordering::Ascending {
+            options.after = cursor;
+        } else {
+            options.before = cursor;
+        }
+        let mut request = ListEventsRequest::default();
+        request.read_mask = Some(FieldMask::from_paths([
+            "contents",
+            "transaction_digest",
+            "event_index",
+        ]));
+        request.options = Some(options);
+        list_events(ctx.clone(), request)
+            .await
+            .expect("construct ListEvents stream")
+            .try_collect()
+            .await
+            .expect("collect ListEvents stream")
+    }
+
+    /// The `[tx, index]` contents of [`sparse_event_checkpoint`]'s event in `frame`.
+    fn sparse_event_key(frame: &ListEventsResponse) -> Option<(u8, u8)> {
+        let event = frame.event.as_ref()?;
+        let contents = event
+            .contents
+            .as_ref()
+            .and_then(|contents| contents.value.as_ref())
+            .expect("contents requested");
+        Some((contents[0], contents[1]))
+    }
+
+    /// Pages of an unfiltered listing, each resumed from the previous page's cursor, are the
+    /// frames of an unlimited listing from the same cursor up to the page's limit, and together
+    /// list every event once, in order. The pages need more transactions than they hold events,
+    /// and some resume inside transaction 3, whose events fill a page though only some of them
+    /// are left to list.
+    #[tokio::test]
+    async fn unfiltered_pages_join_into_the_whole_listing() {
+        let (ctx, _registry, mock, server) = metric_context("list_events", 1).await;
+        insert_checkpoint_rows(&mock, &sparse_event_checkpoint()).await;
+        let cases = [
+            (
+                proto::Ordering::Ascending,
+                vec![
+                    vec![(0, 0), (3, 0), (3, 1)],
+                    vec![(3, 2), (7, 0), (9, 0)],
+                    vec![(9, 1), (12, 0)],
+                ],
+            ),
+            (
+                proto::Ordering::Descending,
+                vec![
+                    vec![(12, 0), (9, 1), (9, 0)],
+                    vec![(7, 0), (3, 2), (3, 1)],
+                    vec![(3, 0), (0, 0)],
+                ],
+            ),
+        ];
+        for (ordering, expected_pages) in cases {
+            let whole = list_unfiltered(&ctx, ordering, 100, None).await;
+            let mut pages = Vec::new();
+            let mut listed = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = list_unfiltered(&ctx, ordering, SPARSE_PAGE_ITEMS, cursor.clone()).await;
+                // The same listing without the page's limit, cut after the page's last item.
+                let mut expected = list_unfiltered(&ctx, ordering, 100, cursor).await;
+                let last_item = expected
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, frame)| frame.event.is_some())
+                    .nth(SPARSE_PAGE_ITEMS as usize - 1)
+                    .map(|(position, _)| position);
+                if let Some(last_item) = last_item {
+                    expected.truncate(last_item + 1);
+                    let mut end = QueryEnd::default();
+                    end.reason = Some(QueryEndReason::ItemLimit as i32);
+                    expected[last_item].end = Some(end);
+                }
+                assert_eq!(page, expected, "{ordering:?} page {}", pages.len());
+
+                pages.push(page.iter().filter_map(sparse_event_key).collect::<Vec<_>>());
+                listed.extend(page.iter().filter_map(|frame| frame.event.clone()));
+                if last_item.is_none() {
+                    break;
+                }
+                cursor = page
+                    .last()
+                    .and_then(|frame| frame.watermark.as_ref())
+                    .and_then(|watermark| watermark.cursor.clone());
+                assert!(cursor.is_some(), "{ordering:?}: a full page has a cursor");
+            }
+            assert_eq!(pages, expected_pages, "{ordering:?}");
+            let whole_events: Vec<_> = whole
+                .iter()
+                .filter_map(|frame| frame.event.clone())
+                .collect();
+            assert_eq!(listed, whole_events, "{ordering:?}");
+        }
+        server.abort();
+    }
+
+    /// `kv_rpc_bigtable_reads_finished_total` for `tx_seq_digest` reads that ended with
+    /// `outcome`.
+    fn tx_seq_digest_reads_finished(registry: &prometheus::Registry, outcome: &str) -> u64 {
+        registry
+            .gather()
+            .iter()
+            .filter(|family| family.name() == "kv_rpc_bigtable_reads_finished_total")
+            .flat_map(|family| family.get_metric())
+            .filter(|metric| {
+                let has = |name: &str, value: &str| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .any(|label| label.name() == name && label.value() == value)
+                };
+                has("stage", stage::TX_SEQ_DIGEST) && has("outcome", outcome)
+            })
+            .map(|metric| metric.get_counter().value() as u64)
+            .sum()
+    }
+
+    /// The unfiltered scan reads up to the row that brings the events it has read within its
+    /// bounds to the page's item limit, and no further: its stream ends after that row, every
+    /// in-bounds event of which it forwards, and the scan is dropped before its response ends.
+    /// Transaction 3's events alone would fill the page, but only those within the bounds
+    /// count, and zero-event rows count nothing. The scan still asks for its whole range.
+    #[tokio::test]
+    async fn unfiltered_scan_stops_at_the_row_that_fills_the_page() {
+        let (ctx, registry, mock, server) = metric_context("list_events", 1).await;
+        insert_checkpoint_rows(&mock, &sparse_event_checkpoint()).await;
+        let event = |tx_seq, index| IntraTxCoordinate { tx_seq, index };
+        let cases = [
+            (
+                proto::Ordering::Ascending,
+                IntraTxScanBounds {
+                    lo: Bound::Included(event(3, 1)),
+                    hi: Bound::Excluded(IntraTxCoordinate::start_of_tx(14)),
+                },
+                3..14,
+                vec![(3, 1), (3, 2), (7, 0)],
+            ),
+            (
+                proto::Ordering::Descending,
+                IntraTxScanBounds {
+                    lo: Bound::Included(IntraTxCoordinate::start_of_tx(0)),
+                    hi: Bound::Excluded(event(9, 1)),
+                },
+                0..10,
+                vec![(9, 0), (7, 0), (3, 2), (3, 1), (3, 0)],
+            ),
+        ];
+        for (ordering, bounds, scan_range, expected) in cases {
+            let mut request = proto::QueryOptions::default();
+            request.limit = Some(SPARSE_PAGE_ITEMS);
+            request.ordering = Some(ordering as i32);
+            let options = QueryOptions::events_from_proto(Some(&request), 10, 100).unwrap();
+            let finished_before = (
+                tx_seq_digest_reads_finished(&registry, "completed"),
+                tx_seq_digest_reads_finished(&registry, "cancelled"),
+            );
+            mock.clear_read_rows_calls().await;
+
+            let refs = tokio::time::timeout(
+                Duration::from_secs(5),
+                unfiltered_event_refs(ctx.client().clone(), bounds, options, 100)
+                    .map_ok(|frame| match frame {
+                        Watermarked::Item(event_ref) => {
+                            (event_ref.position.tx_seq, event_ref.position.index)
+                        }
+                        Watermarked::Watermark(_) => panic!("the scan sends no watermark"),
+                    })
+                    .try_collect::<Vec<_>>(),
+            )
+            .await
+            .expect("the scan ends");
+            let Ok(refs) = refs else {
+                panic!("{ordering:?}: the scan stopped with an error");
+            };
+            assert_eq!(refs, expected, "{ordering:?}");
+
+            let scans: Vec<_> = mock
+                .read_rows_calls()
+                .await
+                .into_iter()
+                .filter(|call| call.table == tx_seq_digest::NAME)
+                .collect();
+            assert_eq!(scans.len(), 1, "{ordering:?}: {scans:?}");
+            assert_eq!(
+                scans[0].rows_limit,
+                (scan_range.end - scan_range.start) as i64,
+                "{ordering:?}"
+            );
+            assert_eq!(
+                (
+                    tx_seq_digest_reads_finished(&registry, "completed"),
+                    tx_seq_digest_reads_finished(&registry, "cancelled"),
+                ),
+                (finished_before.0, finished_before.1 + 1),
+                "{ordering:?}: the scan is dropped before its response ends"
+            );
+        }
+        server.abort();
+    }
+
     #[tokio::test]
     async fn empty_ledger_metric_coverage_records_event_terminal_frame_metrics() {
         let (ctx, registry, server) = query_context_with_registry("list_events", 0).await;
@@ -1001,9 +1625,9 @@ mod tests {
             .as_ref()
             .expect("ledger exhaustion proves a terminal boundary");
         let expected_cursor = CursorToken::boundary(Position::Events {
-            checkpoint: 0,
             tx_seq: 0,
             event_index: 0,
+            public_position: LedgerPoint::GENESIS,
         })
         .encode();
         assert_eq!(watermark.cursor.as_ref(), Some(&expected_cursor));

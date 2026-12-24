@@ -3,16 +3,21 @@
 
 use crate::{
     execution_mode::ExecutionMode,
-    gas_charger::GasPayment,
+    metering::gas_charger::GasPayment,
     static_programmable_transactions::{
         env::Env,
-        linkage,
-        loading::ast::{self as L, PackagePayload},
+        linking::ast as A,
+        loading::{
+            ast::{self as L},
+            invariant_checks,
+        },
         metering::{self, translation_meter::TranslationMeter},
+        typing::invariant_checks::linkage_consistency,
     },
 };
 use move_core_types::{language_storage::StructTag, u256::U256};
 use mysten_common::ZipDebugEqIteratorExt;
+use std::rc::Rc;
 use sui_types::{
     base_types::TxContext,
     error::ExecutionErrorTrait,
@@ -20,7 +25,7 @@ use sui_types::{
     transaction::{self as P, CallArg, FundsWithdrawalArg, ObjectArg, SharedObjectMutability},
 };
 
-pub fn transaction<Mode: ExecutionMode>(
+pub(crate) fn transaction<Mode: ExecutionMode>(
     meter: &mut TranslationMeter<'_, '_>,
     env: &Env<Mode>,
     tx_context: &TxContext,
@@ -28,17 +33,16 @@ pub fn transaction<Mode: ExecutionMode>(
     // be the same length as the inputs
     withdrawal_compatibility_inputs: Option<Vec<bool>>,
     gas_payment: Option<GasPayment>,
-    pt: P::ProgrammableTransaction,
+    pt: A::Transaction,
 ) -> Result<L::Transaction, Mode::Error> {
-    metering::pre_translation::meter::<Mode::Error>(meter, &pt)?;
-    let P::ProgrammableTransaction { inputs, commands } = pt;
-    // withdrawal_compatibility_inputs specified ==> the protocol config flag is set
+    let A::Transaction {
+        inputs,
+        commands,
+        unified_linkage,
+    } = pt;
     assert_invariant!(
-        withdrawal_compatibility_inputs.is_none()
-            || env
-                .protocol_config
-                .convert_withdrawal_compatibility_ptb_arguments(),
-        "if withdrawal compatibility must be specified, then the flag is set in the protocol config"
+        Rc::ptr_eq(&unified_linkage.0, &env.unified_linkage.0),
+        "linked transaction and environment must share linkage"
     );
     let withdrawal_compatibility_inputs =
         withdrawal_compatibility_inputs.unwrap_or_else(|| vec![false; inputs.len()]);
@@ -53,6 +57,15 @@ pub fn transaction<Mode: ExecutionMode>(
             input::<Mode>(env, tx_context, is_withdrawal_compatibility_input, arg)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // Check every known input before typing can transform or discard unused inputs.
+    linkage_consistency::verify_type_linkage::<Mode>(
+        env,
+        inputs.iter().filter_map(|(_, ty)| match ty {
+            L::InputType::Fixed(ty) => Some(ty),
+            L::InputType::Bytes => None,
+        }),
+        &unified_linkage,
+    )?;
     let original_command_len = commands.len();
     let commands = commands
         .into_iter()
@@ -64,16 +77,11 @@ pub fn transaction<Mode: ExecutionMode>(
         inputs,
         original_command_len,
         commands,
-        // Set by `linkage::refine_linkage` below if unified linkage is enabled.
-        unified_linkage: None,
+        unified_linkage,
     };
     metering::loading::meter::<Mode::Error>(meter, &loaded_tx)?;
-    linkage::refine_linkage::<Mode>(
-        loaded_tx,
-        env.linkage_analysis,
-        env.linkable_store,
-        env.protocol_config,
-    )
+    invariant_checks::transaction::<Mode>(&loaded_tx)?;
+    Ok(loaded_tx)
 }
 
 fn input<Mode: ExecutionMode>(
@@ -199,28 +207,7 @@ fn input<Mode: ExecutionMode>(
                     env.balance_type(inner)?
                 }
             };
-            let source = match withdraw_from {
-                P::WithdrawFrom::Sender => L::WithdrawalSource::Direct {
-                    owner: tx_context.sender().into(),
-                },
-                P::WithdrawFrom::Sponsor => L::WithdrawalSource::Direct {
-                    owner: tx_context
-                        .sponsor()
-                        .ok_or_else(|| {
-                            make_invariant_violation!(
-                                "A sponsor withdrawal requires a sponsor and should have been \
-                                checked at signing"
-                            )
-                        })?
-                        .into(),
-                },
-                P::WithdrawFrom::SenderAllowance { funder, allowance } => {
-                    L::WithdrawalSource::Allowance {
-                        funder: funder.into(),
-                        id: allowance,
-                    }
-                }
-            };
+            let source = withdrawal_source::<Mode>(tx_context, withdraw_from)?;
             let ty = env.withdrawal_type_for_source(&source, funds_ty)?;
             (
                 L::InputArg::FundsWithdrawal(L::FundsWithdrawalArg {
@@ -232,6 +219,39 @@ fn input<Mode: ExecutionMode>(
                 L::InputType::Fixed(ty),
             )
         }
+    })
+}
+
+pub(crate) fn withdrawal_source<Mode: ExecutionMode>(
+    tx_context: &TxContext,
+    withdraw_from: P::WithdrawFrom,
+) -> Result<L::WithdrawalSource, Mode::Error> {
+    Ok(match withdraw_from {
+        P::WithdrawFrom::Sender => L::WithdrawalSource::Direct {
+            owner: tx_context.sender().into(),
+        },
+        P::WithdrawFrom::Sponsor => L::WithdrawalSource::Direct {
+            owner: tx_context
+                .sponsor()
+                .ok_or_else(|| {
+                    make_invariant_violation!(
+                        "A sponsor withdrawal requires a sponsor and should have been checked at \
+                        signing"
+                    )
+                })?
+                .into(),
+        },
+        P::WithdrawFrom::SenderAllowance { funder, allowance } => L::WithdrawalSource::Allowance {
+            funder: funder.into(),
+            id: allowance,
+        },
+        P::WithdrawFrom::FrozenAddress {
+            seized_from,
+            seize_auth,
+        } => L::WithdrawalSource::Seize {
+            frozen_address: seized_from.into(),
+            seize_auth,
+        },
     })
 }
 
@@ -259,62 +279,58 @@ fn refine_permissions<Mode: ExecutionMode>(
 
 fn command<Mode: ExecutionMode>(
     env: &Env<Mode>,
-    command: P::Command,
+    command: A::Command,
 ) -> Result<L::Command, Mode::Error> {
     Ok(match command {
-        P::Command::MoveCall(pmc) => {
-            let P::ProgrammableMoveCall {
+        A::Command::MoveCall(pmc) => {
+            let A::MoveCall {
                 package,
                 module,
                 function: name,
                 type_arguments: ptype_arguments,
                 arguments,
+                visibility,
             } = *pmc;
             let type_arguments = ptype_arguments
                 .into_iter()
                 .enumerate()
-                .map(|(idx, ty)| env.load_type_input(idx, ty))
+                .map(|(idx, ty)| env.load_type_tag(idx, &ty))
                 .collect::<Result<Vec<_>, _>>()?;
-            let function = env.load_function(package, module, name, type_arguments)?;
+            let function =
+                env.load_function(package, module.clone(), name.clone(), type_arguments)?;
+            assert_invariant!(
+                function.name == name
+                    && function.visibility == visibility
+                    && *function.version_mid.address() == package.into()
+                    && function.version_mid.name() == module.as_ident_str()
+                    && function.original_mid.name() == module.as_ident_str(),
+                "linked call to {package}::{module}::{name} (visibility {visibility:?}) was loaded as {}::{} (visibility {:?}, original module {})",
+                function.version_mid,
+                function.name,
+                function.visibility,
+                function.original_mid,
+            );
             L::Command::MoveCall(Box::new(L::MoveCall {
                 function,
                 arguments,
             }))
         }
-        P::Command::MakeMoveVec(ptype_argument, arguments) => {
+        A::Command::MakeMoveVec(ptype_argument, arguments) => {
             let type_argument = ptype_argument
-                .map(|ty| env.load_type_input(0, ty))
+                .map(|ty| env.load_type_tag(0, &ty))
                 .transpose()?;
             L::Command::MakeMoveVec(type_argument, arguments)
         }
-        P::Command::TransferObjects(objects, address) => {
+        A::Command::TransferObjects(objects, address) => {
             L::Command::TransferObjects(objects, address)
         }
-        P::Command::SplitCoins(coin, amounts) => L::Command::SplitCoins(coin, amounts),
-        P::Command::MergeCoins(target, coins) => L::Command::MergeCoins(target, coins),
-        P::Command::Publish(items, dep_ids) => {
-            let resolved_linkage = env
-                .linkage_analysis
-                .compute_publication_linkage::<Mode::Error>(&dep_ids, env.linkable_store)?;
-            let payload = if env.protocol_config.enable_unified_linkage() {
-                let deserialized_pkg = env.deserialize_package(&items, &dep_ids)?;
-                PackagePayload::Deserialized(deserialized_pkg)
-            } else {
-                PackagePayload::Serialized(items)
-            };
-            L::Command::Publish(payload, dep_ids, resolved_linkage)
+        A::Command::SplitCoins(coin, amounts) => L::Command::SplitCoins(coin, amounts),
+        A::Command::MergeCoins(target, coins) => L::Command::MergeCoins(target, coins),
+        A::Command::Publish(payload, dep_ids, linkage) => {
+            L::Command::Publish(payload, dep_ids, linkage)
         }
-        P::Command::Upgrade(items, dep_ids, object_id, argument) => {
-            let resolved_linkage = env
-                .linkage_analysis
-                .compute_publication_linkage::<Mode::Error>(&dep_ids, env.linkable_store)?;
-            let payload = if env.protocol_config.enable_unified_linkage() {
-                let deserialized_pkg = env.deserialize_package(&items, &dep_ids)?;
-                PackagePayload::Deserialized(deserialized_pkg)
-            } else {
-                PackagePayload::Serialized(items)
-            };
-            L::Command::Upgrade(payload, dep_ids, object_id, argument, resolved_linkage)
+        A::Command::Upgrade(payload, dep_ids, object_id, argument, linkage) => {
+            L::Command::Upgrade(payload, dep_ids, object_id, argument, linkage)
         }
     })
 }

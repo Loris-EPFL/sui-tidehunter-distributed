@@ -59,35 +59,37 @@ mod checked {
             runtime_limits_config: VMRuntimeLimitsConfig {
                 vector_len_max: protocol_config.max_move_vector_len(),
                 max_value_nest_depth: protocol_config.max_move_value_depth_as_option(),
-                hardened_otw_check: protocol_config.hardened_otw_check(),
+                hardened_otw_check: true,
                 package_arena_size: protocol_config.package_arena_size_in_bytes_as_option(),
             },
-            enable_invariant_violation_check_in_swap_loc: !protocol_config
-                .disable_invariant_violation_check_in_swap_loc(),
-            check_no_extraneous_bytes_during_deserialization: protocol_config
-                .no_extraneous_module_bytes(),
+            enable_invariant_violation_check_in_swap_loc: false,
+            check_no_extraneous_bytes_during_deserialization: true,
             // Don't augment errors with execution state on-chain
             error_execution_state: false,
             binary_config: protocol_config.binary_config(None),
-            rethrow_serialization_type_layout_errors: protocol_config
-                .rethrow_serialization_type_layout_errors(),
+            rethrow_serialization_type_layout_errors: true,
             max_type_to_layout_nodes: protocol_config.max_type_to_layout_nodes_as_option(),
-            variant_nodes: protocol_config.variant_nodes(),
-            deprecate_global_storage_ops_during_deserialization: protocol_config
-                .deprecate_global_storage_ops_during_deserialization(),
-            normalize_depth_formula: protocol_config.normalize_depth_formula(),
-            charge_ld_const_abstract_size: protocol_config.charge_ld_const_abstract_size(),
+            layout_node_cost: protocol_config.layout_node_cost_as_option(),
+            layout_node_cost_large_layout_threshold: protocol_config
+                .layout_node_cost_large_layout_threshold_as_option(),
+            variant_nodes: true,
+            deprecate_global_storage_ops_during_deserialization: false,
+            normalize_depth_formula: true,
+            charge_ld_const_abstract_size: true,
+            type_instantiation_charge_threshold: protocol_config
+                .type_instantiation_charge_threshold_as_option(),
         }
     }
 
     pub fn new_native_extensions<'r>(
         child_resolver: &'r dyn RuntimeObjectResolver,
-        object_funds_resolver: &'r dyn sui_types::storage::ObjectFundsResolver,
+        system_object_resolver: &'r dyn sui_types::storage::ImplicitSystemObjectResolver,
         input_objects: BTreeMap<ObjectID, object_runtime::InputObject>,
         is_metered: bool,
         protocol_config: &'r ProtocolConfig,
         metrics: Arc<ExecutionMetrics>,
         tx_context: Rc<RefCell<TxContext>>,
+        track_balances: bool,
     ) -> Result<NativeExtensions<'r>, ExecutionError> {
         let current_epoch_id: EpochId = tx_context.borrow().epoch();
         let extensions = NativeExtensions::default();
@@ -96,15 +98,19 @@ mod checked {
                 "Failed to mutably borrow native extensions to populate them right after creating them"
             )
         })?;
-        exts.add(ObjectRuntime::new(
-            child_resolver,
-            object_funds_resolver,
-            input_objects,
-            is_metered,
-            protocol_config,
-            metrics,
-            current_epoch_id,
-        ));
+        exts.add(
+            ObjectRuntime::new(
+                child_resolver,
+                system_object_resolver,
+                input_objects,
+                is_metered,
+                protocol_config,
+                metrics,
+                current_epoch_id,
+                track_balances,
+            )
+            .map_err(|e| make_invariant_violation!("Failed to create the object runtime: {e}"))?,
+        );
         exts.add(NativesCostTable::from_protocol_config(protocol_config));
         exts.add(ScratchRuntime::new(protocol_config));
         exts.add(TransactionContext::new(tx_context));

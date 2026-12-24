@@ -4,10 +4,10 @@
 
 use crate::{
     cache::arena::{ArenaBuilder, ArenaVec},
-    jit::execution::ast::Type,
+    jit::execution::ast::{ArenaType, Type},
     shared::{
         safe_ops::{SafeArithmetic as _, SafeIndex as _},
-        views::{ValueView, ValueVisitor},
+        views::{STRUCT_SIZE, SizeConfig, ValueView, ValueVisitor, primitive_vector_abstract_size},
     },
 };
 use move_binary_format::{
@@ -19,6 +19,7 @@ use move_binary_format::{
 use move_core_types::{
     VARIANT_TAG_MAX_VALUE,
     account_address::AccountAddress,
+    gas_algebra::AbstractMemorySize,
     runtime_value::{MoveEnumLayout, MoveStructLayout, MoveTypeLayout},
     u256,
     vm_status::sub_status::NFE_VECTOR_ERROR_BASE,
@@ -248,6 +249,24 @@ macro_rules! map_prim_vec {
             PrimVec::VecU256($items) => PrimVec::VecU256($rhs),
             PrimVec::VecBool($items) => PrimVec::VecBool($rhs),
             PrimVec::VecAddress($items) => PrimVec::VecAddress($rhs),
+        }
+    };
+}
+
+macro_rules! map_prim_vec_pair {
+    ($prim_vec_1:expr, $prim_vec_2:expr, $items_1:ident, $items_2:ident, $rhs:expr, $err:expr) => {
+        match ($prim_vec_1, $prim_vec_2) {
+            (PrimVec::VecU8($items_1), PrimVec::VecU8($items_2)) => Ok(PrimVec::VecU8($rhs)),
+            (PrimVec::VecU16($items_1), PrimVec::VecU16($items_2)) => Ok(PrimVec::VecU16($rhs)),
+            (PrimVec::VecU32($items_1), PrimVec::VecU32($items_2)) => Ok(PrimVec::VecU32($rhs)),
+            (PrimVec::VecU64($items_1), PrimVec::VecU64($items_2)) => Ok(PrimVec::VecU64($rhs)),
+            (PrimVec::VecU128($items_1), PrimVec::VecU128($items_2)) => Ok(PrimVec::VecU128($rhs)),
+            (PrimVec::VecU256($items_1), PrimVec::VecU256($items_2)) => Ok(PrimVec::VecU256($rhs)),
+            (PrimVec::VecBool($items_1), PrimVec::VecBool($items_2)) => Ok(PrimVec::VecBool($rhs)),
+            (PrimVec::VecAddress($items_1), PrimVec::VecAddress($items_2)) => {
+                Ok(PrimVec::VecAddress($rhs))
+            }
+            _ => Err($err),
         }
     };
 }
@@ -1038,9 +1057,17 @@ impl VectorRef {
     /// Borrows an element from the container, returning it as a reference wrapped in `ValueImpl::Reference`.
     /// The result is a `PartialVmResult<ValueImpl>` containing the element as a `Reference`.
     pub fn borrow_elem(&self, index: usize, type_param: &Type) -> PartialVMResult<Value> {
+        self.borrow_elem_specialized(index, VectorSpecialization::try_from(type_param)?)
+    }
+
+    pub(crate) fn borrow_elem_specialized(
+        &self,
+        index: usize,
+        specialization: VectorSpecialization,
+    ) -> PartialVMResult<Value> {
         // Borrow the container inside the MemBox.
         let value = &*self.0.try_borrow()?;
-        check_elem_layout(type_param, value)?;
+        check_elem_layout(specialization, value)?;
         match value {
             // For a Vec container, extract the element.
             Value::Vec(vec) => {
@@ -1879,41 +1906,70 @@ pub const POP_EMPTY_VEC: u64 = NFE_VECTOR_ERROR_BASE + 2;
 pub const VEC_UNPACK_PARITY_MISMATCH: u64 = NFE_VECTOR_ERROR_BASE + 3;
 pub const VEC_SIZE_LIMIT_REACHED: u64 = NFE_VECTOR_ERROR_BASE + 4;
 
-fn check_elem_layout(ty: &Type, v: &Value) -> PartialVMResult<()> {
-    macro_rules! allowed_types {
-        ($ty:expr; $v:expr; $allowed:pat) => {
-            match $ty {
-                Type::Reference(_) | Type::MutableReference(_) | Type::TyParam(_) => {
-                    Err(partial_vm_error!(
-                        UNKNOWN_INVARIANT_VIOLATION_ERROR,
-                        "invalid type param for vector: {:?}",
-                        ty
-                    ))
-                }
-                $allowed => Ok(()),
-                _ => Err(partial_vm_error!(
+fn range_out_of_bounds(i: usize, j: usize, len: usize) -> PartialVMError {
+    partial_vm_error!(
+        VECTOR_OPERATION_ERROR,
+        "range [{i}, {j}) out of bounds for vector of length {len}",
+    )
+    .with_sub_status(INDEX_OUT_OF_BOUNDS)
+}
+
+fn check_vector_range(i: usize, j: usize, len: usize) -> PartialVMResult<()> {
+    if i > j || j > len {
+        return Err(range_out_of_bounds(i, j, len));
+    }
+    Ok(())
+}
+
+fn checked_range<T>(v: &[T], i: usize, j: usize) -> PartialVMResult<&[T]> {
+    let len = v.len();
+    v.get(i..j).ok_or_else(|| range_out_of_bounds(i, j, len))
+}
+
+fn replace_range_impl<T>(v: &mut Vec<T>, i: usize, j: usize, mut other: Vec<T>) -> Vec<T> {
+    if i == 0 && j == v.len() {
+        return std::mem::replace(v, other);
+    }
+    if other.len() == j.saturating_sub(i) {
+        if let Some(range) = v.get_mut(i..j) {
+            range.swap_with_slice(&mut other);
+        }
+        return other;
+    }
+    v.splice(i..j, other).collect()
+}
+
+fn check_elem_layout(specialization: VectorSpecialization, v: &Value) -> PartialVMResult<()> {
+    use PrimVec as PV;
+    use VectorSpecialization as S;
+    // Mirrors the original type-based check: a container value expects a `Container` element, and
+    // each primitive-vector value expects its own primitive specialization. The specialization is
+    // a faithful summary of the element type's vector representation, so the accept/reject verdict
+    // is unchanged; the mismatch error names the expected specialization.
+    macro_rules! expect {
+        ($expected:expr) => {
+            if specialization == $expected {
+                Ok(())
+            } else {
+                Err(partial_vm_error!(
                     UNKNOWN_INVARIANT_VIOLATION_ERROR,
                     "vector elem layout mismatch, expected {:?}, got {:?}",
-                    $ty,
-                    $v
-                )),
+                    specialization,
+                    v
+                ))
             }
         };
     }
     match v {
-        Value::Vec(_) => {
-            allowed_types!(ty; v; Type::Vector(_) | Type::Datatype(_) | Type::Signer | Type::DatatypeInstantiation(_))
-        }
-        Value::PrimVec(prim_vec) => match prim_vec {
-            PrimVec::VecU8(_) => allowed_types!(ty; v; Type::U8),
-            PrimVec::VecU16(_) => allowed_types!(ty; v; Type::U16),
-            PrimVec::VecU32(_) => allowed_types!(ty; v; Type::U32),
-            PrimVec::VecU64(_) => allowed_types!(ty; v; Type::U64),
-            PrimVec::VecU128(_) => allowed_types!(ty; v; Type::U128),
-            PrimVec::VecU256(_) => allowed_types!(ty; v; Type::U256),
-            PrimVec::VecBool(_) => allowed_types!(ty; v; Type::Bool),
-            PrimVec::VecAddress(_) => allowed_types!(ty; v; Type::Address),
-        },
+        Value::Vec(_) => expect!(S::Container),
+        Value::PrimVec(PV::VecU8(_)) => expect!(S::U8),
+        Value::PrimVec(PV::VecU16(_)) => expect!(S::U16),
+        Value::PrimVec(PV::VecU32(_)) => expect!(S::U32),
+        Value::PrimVec(PV::VecU64(_)) => expect!(S::U64),
+        Value::PrimVec(PV::VecU128(_)) => expect!(S::U128),
+        Value::PrimVec(PV::VecU256(_)) => expect!(S::U256),
+        Value::PrimVec(PV::VecBool(_)) => expect!(S::Bool),
+        Value::PrimVec(PV::VecAddress(_)) => expect!(S::Address),
         Value::U8(_)
         | Value::U16(_)
         | Value::U32(_)
@@ -2001,18 +2057,42 @@ impl std::ops::Deref for VecU8Ref<'_> {
 }
 
 impl VectorRef {
+    pub fn elem_len(&self, type_param: &Type) -> PartialVMResult<usize> {
+        self.elem_len_specialized(VectorSpecialization::try_from(type_param)?)
+    }
+
     pub fn len(&self, type_param: &Type) -> PartialVMResult<Value> {
+        Ok(Value::U64(checked_as!(self.elem_len(type_param)?, u64)?))
+    }
+
+    pub(crate) fn len_specialized(
+        &self,
+        specialization: VectorSpecialization,
+    ) -> PartialVMResult<Value> {
+        Ok(Value::U64(checked_as!(
+            self.elem_len_specialized(specialization)?,
+            u64
+        )?))
+    }
+
+    fn elem_len_specialized(&self, specialization: VectorSpecialization) -> PartialVMResult<usize> {
         let value = &*self.0.try_borrow()?;
-        check_elem_layout(type_param, value)?;
-        value
-            .vector_ref()
-            .map(|vec| vec.len() as u64)
-            .map(Value::U64)
+        check_elem_layout(specialization, value)?;
+        Ok(value.vector_ref()?.len())
     }
 
     pub fn push_back(&self, e: Value, type_param: &Type, capacity: u64) -> PartialVMResult<()> {
+        self.push_back_specialized(e, VectorSpecialization::try_from(type_param)?, capacity)
+    }
+
+    pub(crate) fn push_back_specialized(
+        &self,
+        e: Value,
+        specialization: VectorSpecialization,
+        capacity: u64,
+    ) -> PartialVMResult<()> {
         let value = &mut *self.0.try_borrow_mut()?;
-        check_elem_layout(type_param, value)?;
+        check_elem_layout(specialization, value)?;
         let vec = value.vector_mut_ref()?;
         let size = vec.len();
 
@@ -2030,6 +2110,153 @@ impl VectorRef {
             vec r => r.push(MemBox::new(e));
         );
         Ok(())
+    }
+
+    /// Retains `v[start..end)`, moving the retained elements to the front and dropping all
+    /// elements outside the range.
+    pub fn keep_range(&self, start: usize, end: usize, type_param: &Type) -> PartialVMResult<()> {
+        let specialization = VectorSpecialization::try_from(type_param)?;
+        let value = &mut *self.0.try_borrow_mut()?;
+        check_elem_layout(specialization, value)?;
+        let vec = value.vector_mut_ref()?;
+        check_vector_range(start, end, vec.len())?;
+        match_vec_ref_container!(
+            (mut vec)
+            prim r => {
+                r.truncate(end);
+                drop(r.drain(..start));
+            };
+            vec r => {
+                r.truncate(end);
+                drop(r.drain(..start));
+            };
+        );
+        Ok(())
+    }
+
+    /// Reverses `v` in place.
+    pub fn reverse(&self, type_param: &Type) -> PartialVMResult<()> {
+        let specialization = VectorSpecialization::try_from(type_param)?;
+        let value = &mut *self.0.try_borrow_mut()?;
+        check_elem_layout(specialization, value)?;
+        let vec = value.vector_mut_ref()?;
+        match_vec_ref_container!(
+            (mut vec)
+            prim r => r.reverse();
+            vec r => r.reverse();
+        );
+        Ok(())
+    }
+
+    /// Copies `v[i..j)` into a new vector; `v` is untouched. Elements of boxed vectors are
+    /// deep-copied.
+    pub fn copy_range(&self, i: usize, j: usize, type_param: &Type) -> PartialVMResult<Value> {
+        let specialization = VectorSpecialization::try_from(type_param)?;
+        let value = &*self.0.try_borrow()?;
+        check_elem_layout(specialization, value)?;
+        Ok(match value.vector_ref()?.0 {
+            VectorMatch::PrimVec(prim_vec) => Value::PrimVec(map_prim_vec!(
+                prim_vec,
+                items,
+                checked_range(items, i, j)?.to_vec()
+            )),
+            VectorMatch::Vec(items) => Value::Vec(
+                checked_range(items, i, j)?
+                    .iter()
+                    .map(MemBox::copy_value)
+                    .collect(),
+            ),
+        })
+    }
+
+    #[allow(clippy::arithmetic_side_effects)]
+    pub fn copy_range_abstract_memory_size(
+        &self,
+        i: usize,
+        j: usize,
+        type_param: &Type,
+    ) -> PartialVMResult<AbstractMemorySize> {
+        let specialization = VectorSpecialization::try_from(type_param)?;
+        let value = &*self.0.try_borrow()?;
+        check_elem_layout(specialization, value)?;
+        let config = SizeConfig {
+            traverse_references: false,
+            include_vector_size: true,
+        };
+
+        Ok(match value.vector_ref()?.0 {
+            VectorMatch::PrimVec(prim_vec) => match_prim_vec!(
+                prim_vec,
+                items,
+                primitive_vector_abstract_size(checked_range(items, i, j)?, true)
+            ),
+            VectorMatch::Vec(items) => checked_range(items, i, j)?.iter().try_fold(
+                STRUCT_SIZE,
+                |size, item| -> PartialVMResult<_> {
+                    Ok(size + item.try_borrow()?.abstract_memory_size(&config)?)
+                },
+            )?,
+        })
+    }
+
+    /// Removes `v[i..j)`, inserts all elements of `other` at position `i`, and returns the
+    /// removed elements. The vector grows or shrinks by `other.len() - (j - i)`.
+    pub fn replace_range(
+        &self,
+        i: usize,
+        j: usize,
+        other: Vector,
+        type_param: &Type,
+        capacity: u64,
+    ) -> PartialVMResult<Value> {
+        let specialization = VectorSpecialization::try_from(type_param)?;
+        let value = &mut *self.0.try_borrow_mut()?;
+        check_elem_layout(specialization, value)?;
+        let Vector(other) = other;
+        check_elem_layout(specialization, &other)?;
+
+        let other_len = other.vector_ref()?.len();
+        let len = value.vector_mut_ref()?.len();
+        check_vector_range(i, j, len)?;
+        let new_len = len
+            .checked_sub(j.saturating_sub(i))
+            .and_then(|kept| kept.checked_add(other_len))
+            .ok_or_else(|| {
+                partial_vm_error!(
+                    UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                    "vector length overflow during splice"
+                )
+            })?;
+        if new_len > checked_as!(capacity, usize)? {
+            return Err(partial_vm_error!(
+                VECTOR_OPERATION_ERROR,
+                "vector size limit is {capacity}",
+            )
+            .with_sub_status(VEC_SIZE_LIMIT_REACHED));
+        }
+
+        let mismatch = || {
+            partial_vm_error!(
+                INTERNAL_TYPE_ERROR,
+                "vector::splice called on mismatched or non-vector containers"
+            )
+        };
+        match (value, other) {
+            (Value::PrimVec(vec), Value::PrimVec(other_vec)) => {
+                Ok(Value::PrimVec(map_prim_vec_pair!(
+                    vec,
+                    other_vec,
+                    items,
+                    other_items,
+                    replace_range_impl(items, i, j, other_items),
+                    mismatch()
+                )?))
+            }
+            (Value::Vec(vec), Value::Vec(other_vec)) => {
+                Ok(Value::Vec(replace_range_impl(vec, i, j, other_vec)))
+            }
+            _ => Err(mismatch()),
+        }
     }
 
     pub fn as_bytes_ref(&self) -> PartialVMResult<std::cell::Ref<'_, Vec<u8>>> {
@@ -2071,8 +2298,15 @@ impl VectorRef {
     }
 
     pub fn pop(&self, type_param: &Type) -> PartialVMResult<Value> {
+        self.pop_specialized(VectorSpecialization::try_from(type_param)?)
+    }
+
+    pub(crate) fn pop_specialized(
+        &self,
+        specialization: VectorSpecialization,
+    ) -> PartialVMResult<Value> {
         let value = &mut *self.0.try_borrow_mut()?;
-        check_elem_layout(type_param, value)?;
+        check_elem_layout(specialization, value)?;
 
         macro_rules! pop_vec_item {
             ($items:expr, $value:ident, $rhs:expr) => {
@@ -2103,8 +2337,17 @@ impl VectorRef {
     }
 
     pub fn swap(&self, idx1: usize, idx2: usize, type_param: &Type) -> PartialVMResult<()> {
+        self.swap_specialized(idx1, idx2, VectorSpecialization::try_from(type_param)?)
+    }
+
+    pub(crate) fn swap_specialized(
+        &self,
+        idx1: usize,
+        idx2: usize,
+        specialization: VectorSpecialization,
+    ) -> PartialVMResult<()> {
         let value = &mut *self.0.try_borrow_mut()?;
-        check_elem_layout(type_param, value)?;
+        check_elem_layout(specialization, value)?;
 
         macro_rules! swap {
             ($v: expr) => {{
@@ -2152,6 +2395,7 @@ macro_rules! take_and_map {
     };
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectorSpecialization {
     U8,
     U16,
@@ -2180,11 +2424,50 @@ impl TryFrom<&Type> for VectorSpecialization {
             Type::Vector(_) | Type::Signer | Type::Datatype(_) | Type::DatatypeInstantiation(_) => {
                 VectorSpecialization::Container
             }
-            Type::Reference(_) | Type::MutableReference(_) | Type::TyParam(_) => {
+            Type::Reference(_) | Type::MutableReference(_) => {
                 return Err(partial_vm_error!(
                     UNKNOWN_INVARIANT_VIOLATION_ERROR,
                     "invalid type param for vector: {:?}",
                     ty
+                ));
+            }
+        })
+    }
+}
+
+impl VectorSpecialization {
+    /// Determine a vector's specialization directly from its element type term, resolving a
+    /// type-parameter element through the frame's arguments — without realizing (or sizing) the
+    /// element type. Only the element's outermost constructor matters.
+    pub(crate) fn from_element(elem: &ArenaType, ty_args: &[Type]) -> PartialVMResult<Self> {
+        Ok(match elem {
+            ArenaType::U8 => VectorSpecialization::U8,
+            ArenaType::U16 => VectorSpecialization::U16,
+            ArenaType::U32 => VectorSpecialization::U32,
+            ArenaType::U64 => VectorSpecialization::U64,
+            ArenaType::U128 => VectorSpecialization::U128,
+            ArenaType::U256 => VectorSpecialization::U256,
+            ArenaType::Bool => VectorSpecialization::Bool,
+            ArenaType::Address => VectorSpecialization::Address,
+            ArenaType::Vector(_)
+            | ArenaType::Signer
+            | ArenaType::Datatype(_)
+            | ArenaType::DatatypeInstantiation(_) => VectorSpecialization::Container,
+            ArenaType::TyParam(idx) => {
+                let ty = ty_args.get(*idx as usize).ok_or_else(|| {
+                    partial_vm_error!(
+                        UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                        "type parameter {idx} out of bounds -- len {}",
+                        ty_args.len()
+                    )
+                })?;
+                VectorSpecialization::try_from(ty)?
+            }
+            ArenaType::Reference(_) | ArenaType::MutableReference(_) => {
+                return Err(partial_vm_error!(
+                    UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                    "invalid type param for vector: {:?}",
+                    elem
                 ));
             }
         })
@@ -2218,8 +2501,20 @@ impl Vector {
         Self::pack(specialization, vec![])
     }
 
+    pub fn into_value(self) -> Value {
+        self.0
+    }
+
     pub fn unpack(self, type_param: &Type, expected_num: u64) -> PartialVMResult<Vec<Value>> {
-        check_elem_layout(type_param, &self.0)?;
+        self.unpack_specialized(VectorSpecialization::try_from(type_param)?, expected_num)
+    }
+
+    pub(crate) fn unpack_specialized(
+        self,
+        specialization: VectorSpecialization,
+        expected_num: u64,
+    ) -> PartialVMResult<Vec<Value>> {
+        check_elem_layout(specialization, &self.0)?;
 
         use PrimVec as PV;
         use Value as V;
@@ -2257,7 +2552,7 @@ impl Vector {
 
     #[allow(dead_code)]
     pub fn to_vec_u8(self) -> PartialVMResult<Vec<u8>> {
-        check_elem_layout(&Type::U8, &self.0)?;
+        check_elem_layout(VectorSpecialization::U8, &self.0)?;
         if let Value::PrimVec(PrimVec::VecU8(xs)) = self.0 {
             Ok(xs.into_iter().collect())
         } else {

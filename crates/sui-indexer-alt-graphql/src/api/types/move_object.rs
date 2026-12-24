@@ -8,7 +8,6 @@ use async_graphql::Context;
 use async_graphql::Interface;
 use async_graphql::Object;
 use async_graphql::connection::Connection;
-use futures::future::try_join_all;
 use sui_types::dynamic_field::DynamicFieldType;
 use sui_types::object::MoveObject as NativeMoveObject;
 use tokio::sync::OnceCell;
@@ -26,6 +25,7 @@ use crate::api::types::balance;
 use crate::api::types::balance::Balance;
 use crate::api::types::coin_metadata::CoinMetadata;
 use crate::api::types::dynamic_field;
+use crate::api::types::dynamic_field::DerivedObjectKey;
 use crate::api::types::dynamic_field::DynamicField;
 use crate::api::types::dynamic_field::DynamicFieldName;
 use crate::api::types::move_type::MoveType;
@@ -87,13 +87,13 @@ pub(crate) struct MoveObject {
     field(
         name = "multi_get_dynamic_fields",
         arg(name = "keys", ty = "Vec<DynamicFieldName>"),
-        ty = "Result<Vec<Option<DynamicField>>, RpcError<object::Error>>",
+        ty = "Result<Vec<Option<Result<DynamicField, RpcError<dynamic_field::Error>>>>, RpcError>",
         desc = "Access dynamic fields on an object using their types and BCS-encoded names.\n\nReturns a list of dynamic fields that is guaranteed to be the same length as `keys`. If a dynamic field in `keys` could not be found in the store, its corresponding entry in the result will be `null`.",
     ),
     field(
         name = "multi_get_dynamic_object_fields",
         arg(name = "keys", ty = "Vec<DynamicFieldName>"),
-        ty = "Result<Vec<Option<DynamicField>>, RpcError<object::Error>>",
+        ty = "Result<Vec<Option<Result<DynamicField, RpcError<dynamic_field::Error>>>>, RpcError>",
         desc = "Access dynamic object fields on an object using their types and BCS-encoded names.\n\nReturns a list of dynamic object fields that is guaranteed to be the same length as `keys`. If a dynamic object field in `keys` could not be found in the store, its corresponding entry in the result will be `null`.",
     ),
     field(
@@ -244,6 +244,25 @@ impl MoveObject {
         self.super_.default_name_record(ctx).await.ok()?
     }
 
+    /// Access a derived object using its key.
+    ///
+    /// The object can be bounded by at most one of `version`, `rootVersion`, or `atCheckpoint`, with the same semantics as `Query.object`.
+    ///
+    /// Returns `null` if the derived object has not been claimed, has been deleted, or is not available in the store.
+    pub(crate) async fn derived_object(
+        &self,
+        ctx: &Context<'_>,
+        name: DynamicFieldName,
+        version: Option<UInt53>,
+        root_version: Option<UInt53>,
+        at_checkpoint: Option<UInt53>,
+    ) -> Option<Result<MoveObject, RpcError<dynamic_field::Error>>> {
+        self.super_
+            .derived_object(ctx, name, version, root_version, at_checkpoint)
+            .await
+            .ok()?
+    }
+
     /// Access a dynamic field on an object using its type and BCS-encoded name.
     ///
     /// Returns `null` if a dynamic field with that name could not be found attached to this object.
@@ -341,6 +360,17 @@ impl MoveObject {
         .transpose()
     }
 
+    /// Access derived objects using their keys and optional version bounds.
+    ///
+    /// Each key can specify at most one of `version`, `rootVersion`, or `atCheckpoint`, with the same semantics as `Query.object`. Returns a list that is guaranteed to be the same length as `keys`. If a derived object has not been claimed, has been deleted, or is not available in the store, its corresponding entry is `null`.
+    pub(crate) async fn multi_get_derived_objects(
+        &self,
+        ctx: &Context<'_>,
+        keys: Vec<DerivedObjectKey>,
+    ) -> Result<Vec<Option<Result<MoveObject, RpcError<dynamic_field::Error>>>>, RpcError> {
+        self.super_.multi_get_derived_objects(ctx, keys).await
+    }
+
     /// Access dynamic fields on an object using their types and BCS-encoded names.
     ///
     /// Returns a list of dynamic fields that is guaranteed to be the same length as `keys`. If a dynamic field in `keys` could not be found in the store, its corresponding entry in the result will be `null`.
@@ -348,18 +378,8 @@ impl MoveObject {
         &self,
         ctx: &Context<'_>,
         keys: Vec<DynamicFieldName>,
-    ) -> Result<Vec<Option<DynamicField>>, RpcError<dynamic_field::Error>> {
-        let scope = &self.super_.super_.scope;
-        try_join_all(keys.into_iter().map(|key| {
-            DynamicField::by_name(
-                ctx,
-                scope.clone(),
-                self.super_.super_.address.into(),
-                DynamicFieldType::DynamicField,
-                key,
-            )
-        }))
-        .await
+    ) -> Result<Vec<Option<Result<DynamicField, RpcError<dynamic_field::Error>>>>, RpcError> {
+        self.super_.multi_get_dynamic_fields(ctx, keys).await
     }
 
     /// Fetch balances keyed by coin types (e.g. `0x2::sui::SUI`) owned by this address.
@@ -380,18 +400,8 @@ impl MoveObject {
         &self,
         ctx: &Context<'_>,
         keys: Vec<DynamicFieldName>,
-    ) -> Result<Vec<Option<DynamicField>>, RpcError<dynamic_field::Error>> {
-        let scope = &self.super_.super_.scope;
-        try_join_all(keys.into_iter().map(|key| {
-            DynamicField::by_name(
-                ctx,
-                scope.clone(),
-                self.super_.super_.address.into(),
-                DynamicFieldType::DynamicObject,
-                key,
-            )
-        }))
-        .await
+    ) -> Result<Vec<Option<Result<DynamicField, RpcError<dynamic_field::Error>>>>, RpcError> {
+        self.super_.multi_get_dynamic_object_fields(ctx, keys).await
     }
 
     /// The Base64-encoded BCS serialize of this object, as a `MoveObject`.

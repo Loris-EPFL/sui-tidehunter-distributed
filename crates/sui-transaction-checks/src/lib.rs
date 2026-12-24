@@ -5,16 +5,22 @@ pub mod deny;
 
 pub use checked::*;
 
+#[cfg(test)]
+#[path = "unit_tests/check_objects_tests.rs"]
+mod check_objects_tests;
+
 #[sui_macros::with_checked_arithmetic]
 mod checked {
     use std::collections::{BTreeMap, HashSet};
     use std::sync::Arc;
     use sui_config::verifier_signing_config::VerifierSigningConfig;
     use sui_protocol_config::ProtocolConfig;
-    use sui_types::base_types::{ObjectID, ObjectRef};
+    use sui_types::base_types::{EpochId, ObjectID, ObjectRef};
     use sui_types::error::{SuiResult, UserInputError, UserInputResult};
     use sui_types::executable_transaction::VerifiedExecutableTransaction;
-    use sui_types::gas::SuiGasStatusAPI;
+    use sui_types::gas::{
+        check_gas_budget_and_balance, check_gas_price, minimum_gas_budget, pre_execution,
+    };
     use sui_types::metrics::BytecodeVerifierMetrics;
     use sui_types::object::ObjectPermission;
     use sui_types::transaction::{
@@ -25,14 +31,15 @@ mod checked {
     use sui_types::{
         SUI_ACCUMULATOR_ROOT_OBJECT_ID, SUI_ADDRESS_ALIAS_STATE_OBJECT_ID, SUI_BRIDGE_OBJECT_ID,
         SUI_CLOCK_OBJECT_ID, SUI_COIN_REGISTRY_OBJECT_ID, SUI_DENY_LIST_OBJECT_ID,
-        SUI_DISPLAY_REGISTRY_OBJECT_ID, SUI_RANDOMNESS_STATE_OBJECT_ID, SUI_SYSTEM_STATE_OBJECT_ID,
+        SUI_DISPLAY_REGISTRY_OBJECT_ID, SUI_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID,
+        SUI_FREEZE_LIST_OBJECT_ID, SUI_RANDOMNESS_STATE_OBJECT_ID, SUI_SYSTEM_STATE_OBJECT_ID,
     };
     use sui_types::{
         base_types::{SequenceNumber, SuiAddress},
+        coin_regulation::{seized_coin_address, sender_seize_auths},
         coin_reservation::ParsedDigest,
         error::SuiError,
         fp_bail, fp_ensure,
-        gas::SuiGasStatus,
         object::{Object, Owner},
     };
     use tracing::error;
@@ -48,52 +55,26 @@ mod checked {
         }
     }
 
-    // Entry point for all checks related to gas.
-    // Called on both signing and execution.
-    // On success the gas part of the transaction (gas data and gas coins)
-    // is verified and good to go
-    fn get_gas_status(
-        objects: &InputObjects,
-        gas: &[ObjectRef],
-        protocol_config: &ProtocolConfig,
-        reference_gas_price: u64,
-        transaction: &TransactionData,
-        gas_ownership_checks: bool,
-    ) -> SuiResult<SuiGasStatus> {
-        if transaction.kind().is_system_tx() {
-            Ok(SuiGasStatus::new_unmetered(protocol_config))
-        } else {
-            let is_gasless =
-                protocol_config.enable_gasless() && transaction.is_gasless_transaction();
-            check_gas(
-                objects,
-                protocol_config,
-                reference_gas_price,
-                gas,
-                transaction,
-                gas_ownership_checks,
-                is_gasless,
-            )
-        }
-    }
-
     #[instrument(level = "trace", skip_all)]
     pub fn check_transaction_input(
         protocol_config: &ProtocolConfig,
         reference_gas_price: u64,
+        epoch: EpochId,
         transaction: &TransactionData,
         input_objects: InputObjects,
         receiving_objects: &ReceivingObjects,
         metrics: &Arc<BytecodeVerifierMetrics>,
         verifier_signing_config: &VerifierSigningConfig,
-    ) -> SuiResult<(SuiGasStatus, CheckedInputObjects)> {
-        let gas_status = check_transaction_input_inner(
+    ) -> SuiResult<CheckedInputObjects> {
+        check_transaction_input_inner(
             protocol_config,
             reference_gas_price,
+            epoch,
             transaction,
             &input_objects,
             &[],
         )?;
+        check_pre_execution_charge(transaction, protocol_config)?;
         transaction.check_allowance_inputs(&input_objects)?;
         check_receiving_objects(&input_objects, receiving_objects)?;
         // Runs verifier, which could be expensive.
@@ -104,7 +85,7 @@ mod checked {
             verifier_signing_config,
         )?;
 
-        Ok((gas_status, input_objects.into_checked()))
+        Ok(input_objects.into_checked())
     }
 
     // Since the purpose of this function is to audit certified transactions,
@@ -117,21 +98,25 @@ mod checked {
         input_objects: InputObjects,
         protocol_config: &ProtocolConfig,
         reference_gas_price: u64,
-    ) -> SuiResult<(SuiGasStatus, CheckedInputObjects)> {
+        epoch: EpochId,
+    ) -> SuiResult<CheckedInputObjects> {
         let transaction = cert.data().transaction_data();
-        let gas_status = check_transaction_input_inner(
+        check_transaction_input_inner(
             protocol_config,
             reference_gas_price,
+            epoch,
             transaction,
             &input_objects,
             &[],
         )?;
+        // NB: the budget covering the pre-execution charge is only checked at signing. Execution
+        // settles the charge against whatever budget the certificate carries.
         // NB: We do not check receiving objects when executing. Only at signing time do we check.
         // NB: move verifier is only checked at signing time, not at execution.
         // NB: allowance withdrawal declarations are only validated at signing; at execution
         // the allowance's own Move checks enforce policy on consensus-sequenced state.
 
-        Ok((gas_status, input_objects.into_checked()))
+        Ok(input_objects.into_checked())
     }
 
     /// WARNING! This should only be used for the dev-inspect transaction. This transaction type
@@ -140,10 +125,10 @@ mod checked {
         config: &ProtocolConfig,
         transaction: &TransactionData,
         input_objects: InputObjects,
-        // TODO: check ReceivingObjects for dev inspect?
-        _receiving_objects: ReceivingObjects,
+        receiving_objects: ReceivingObjects,
         reference_gas_price: u64,
-    ) -> SuiResult<(SuiGasStatus, CheckedInputObjects)> {
+        epoch: EpochId,
+    ) -> SuiResult<CheckedInputObjects> {
         let kind = transaction.kind();
         kind.validity_check(config)?;
         if kind.is_system_tx() {
@@ -171,49 +156,73 @@ mod checked {
             }
         }
 
-        let gas_status = get_gas_status(
+        check_gas(
             &input_objects,
-            &transaction.gas_data().payment, //gas,
             config,
             reference_gas_price,
+            &transaction.gas_data().payment,
             transaction,
-            false, // gas_ownership_checks - false means mostly transaction level checks
         )?;
+        if config.enable_coin_regulation() {
+            transaction.check_seize_auth_inputs(&input_objects, epoch)?;
+        }
 
-        Ok((gas_status, input_objects.into_checked()))
+        let input_object_ids: HashSet<ObjectID> = input_objects
+            .object_kinds()
+            .map(|k| k.object_id())
+            .collect();
+        let mut seen_receiving: HashSet<ObjectID> = HashSet::new();
+        for receiving_object in receiving_objects.iter() {
+            let (receiving_id, version, _) = receiving_object.object_ref;
+            fp_ensure!(
+                version < SequenceNumber::MAX,
+                UserInputError::InvalidSequenceNumber.into()
+            );
+            fp_ensure!(
+                !input_object_ids.contains(&receiving_id) && seen_receiving.insert(receiving_id),
+                UserInputError::DuplicateObjectRefInput.into()
+            );
+        }
+
+        Ok(input_objects.into_checked())
     }
 
     // Common checks performed for transactions and certificates.
     fn check_transaction_input_inner(
         protocol_config: &ProtocolConfig,
         reference_gas_price: u64,
+        epoch: EpochId,
         transaction: &TransactionData,
         input_objects: &InputObjects,
         // Overrides the gas objects in the transaction.
         gas_override: &[ObjectRef],
-    ) -> SuiResult<SuiGasStatus> {
+    ) -> SuiResult {
         let gas = if gas_override.is_empty() {
             transaction.gas()
         } else {
             gas_override
         };
 
-        let gas_status = get_gas_status(
+        check_gas(
             input_objects,
-            gas,
             protocol_config,
             reference_gas_price,
+            gas,
             transaction,
-            true, // gas_ownership_checks
         )?;
-        check_objects(transaction, input_objects, protocol_config)?;
+        // Unlike allowances, nothing in Move authorizes a seize, so certificates are checked too.
+        // `check_objects` relies on it allowing one SeizeAuth per frozen address.
+        if protocol_config.enable_coin_regulation() {
+            transaction.check_seize_auth_inputs(input_objects, epoch)?;
+        }
+        check_objects(transaction, input_objects, protocol_config, epoch)?;
         check_replay_protection(transaction, input_objects)?;
 
         if protocol_config.enable_gasless() && transaction.is_gasless_transaction() {
             check_gasless_object_inputs(input_objects, protocol_config)?;
         }
 
-        Ok(gas_status)
+        Ok(())
     }
 
     /// All transactions must have replay protection, which can come from:
@@ -227,13 +236,7 @@ mod checked {
         transaction: &TransactionData,
         input_objects: &InputObjects,
     ) -> UserInputResult<()> {
-        let has_replay_protection = transaction.expiration().is_replay_protected()
-            || !transaction.gas_data().payment.is_empty()
-            || input_objects
-                .iter()
-                .any(|obj| obj.is_replay_protected_input());
-
-        if !has_replay_protection {
+        if !transaction.has_replay_protection(input_objects.iter()) {
             return Err(UserInputError::InvalidExpiration {
                 error: "Transactions must either have address-owned inputs, or a ValidDuring expiration with at most two epochs of validity"
                     .to_string(),
@@ -364,8 +367,35 @@ mod checked {
         Ok(())
     }
 
-    /// Check transaction gas data/info and gas coins consistency.
-    /// Return the gas status to be used for the lifecycle of the transaction.
+    /// Signing-time check that the gas budget covers the pre-execution charge on top of the
+    /// minimum budget. A budget that does not cover the charge runs out of gas before execution
+    /// and pays only the budget. `check_gas` has already checked that the gas balance covers the
+    /// budget.
+    fn check_pre_execution_charge(
+        transaction: &TransactionData,
+        protocol_config: &ProtocolConfig,
+    ) -> UserInputResult {
+        let charge = pre_execution::charge(transaction.kind(), protocol_config);
+        if charge == 0 {
+            return Ok(());
+        }
+        let gas_budget = transaction.gas_budget();
+        let min_budget =
+            minimum_gas_budget(protocol_config, transaction.gas_price()).saturating_add(charge);
+        fp_ensure!(
+            gas_budget >= min_budget,
+            UserInputError::GasBudgetTooLow {
+                gas_budget,
+                min_budget,
+            }
+        );
+        Ok(())
+    }
+
+    /// Check the gas data and the gas coins of a user transaction. Called on both signing and
+    /// execution; on success the gas part of the transaction is good to go. System transactions
+    /// are unmetered and gasless ones are metered at the reference price up to the computation
+    /// cap, so neither has anything to check here.
     #[instrument(level = "trace", skip_all)]
     fn check_gas(
         objects: &InputObjects,
@@ -373,21 +403,18 @@ mod checked {
         reference_gas_price: u64,
         gas: &[ObjectRef],
         transaction: &TransactionData,
-        gas_ownership_checks: bool,
-        is_gasless: bool,
-    ) -> SuiResult<SuiGasStatus> {
+    ) -> SuiResult {
+        if transaction.kind().is_system_tx() {
+            return Ok(());
+        }
+        if protocol_config.enable_gasless() && transaction.is_gasless_transaction() {
+            debug_assert_ne!(reference_gas_price, 0);
+            return Ok(());
+        }
         let gas_budget = transaction.gas_budget();
         let gas_price = transaction.gas_price();
         let gas_paid_from_address_balance = transaction.is_gas_paid_from_address_balance();
-
-        let gas_status = if is_gasless {
-            debug_assert_ne!(reference_gas_price, 0);
-            let rgp = reference_gas_price.max(1);
-            let compute_cap = protocol_config.gasless_max_computation_units() * rgp;
-            SuiGasStatus::new(compute_cap, rgp, reference_gas_price, protocol_config)?
-        } else {
-            SuiGasStatus::new(gas_budget, gas_price, reference_gas_price, protocol_config)?
-        };
+        check_gas_price(gas_price, reference_gas_price, protocol_config)?;
 
         // check balance and coins consistency
         // load all gas coins (skip coin reservations - they're not loaded as input objects)
@@ -418,26 +445,25 @@ mod checked {
             (gas_objects, available_address_balance_gas)
         };
 
-        if !is_gasless {
-            if gas_ownership_checks {
-                gas_status.check_gas_objects(&gas_objects)?;
-            }
-            gas_status.check_gas_balance(
-                &gas_objects,
-                gas_budget,
-                available_address_balance_gas,
-            )?;
-        }
-        Ok(gas_status)
+        check_gas_budget_and_balance(
+            &gas_objects,
+            gas_budget,
+            gas_price,
+            available_address_balance_gas,
+            protocol_config,
+        )?;
+        Ok(())
     }
 
     /// Check all the objects used in the transaction against the database, and ensure
-    /// that they are all the correct version and number.
+    /// that they are all the correct version and number. An owned coin that the sender seizes may
+    /// belong to another address.
     #[instrument(level = "trace", skip_all)]
-    fn check_objects(
+    pub(crate) fn check_objects(
         transaction: &TransactionData,
         objects: &InputObjects,
         protocol_config: &ProtocolConfig,
+        epoch: EpochId,
     ) -> UserInputResult<()> {
         // We require that mutable objects cannot show up more than once.
         let mut used_objects: HashSet<SuiAddress> = HashSet::new();
@@ -470,6 +496,12 @@ mod checked {
 
         let gas_coins: HashSet<ObjectID> =
             HashSet::from_iter(transaction.gas().iter().map(|obj_ref| obj_ref.0));
+        // The SeizeAuths that let the sender use coins of frozen addresses or frozen coin IDs.
+        let seize_auths = sender_seize_auths(
+            transaction.sender(),
+            epoch,
+            objects.iter().filter_map(|o| o.as_object()),
+        );
         for object in objects.iter() {
             let input_object_kind = object.input_object_kind;
 
@@ -478,6 +510,15 @@ mod checked {
                     // For Gas Object, we check the object is owned by gas owner
                     let owner_address = if gas_coins.contains(&object.id()) {
                         transaction.gas_owner()
+                    } else if protocol_config.enable_coin_regulation()
+                        && let Owner::AddressOwner(coin_owner)
+                        | Owner::ConsensusAddressOwner {
+                            owner: coin_owner, ..
+                        } = &object.owner
+                        && seized_coin_address(&seize_auths, transaction.sender(), object).is_some()
+                    {
+                        // The sender's SeizeAuth stands in for the coin owner's signature.
+                        *coin_owner
                     } else {
                         transaction.sender()
                     };
@@ -489,6 +530,7 @@ mod checked {
                         input_object_kind,
                         object,
                         system_transaction,
+                        protocol_config,
                     )?;
                 }
                 // We skip checking a removed consensus object because it no longer exists.
@@ -507,6 +549,7 @@ mod checked {
         object_kind: InputObjectKind,
         object: &Object,
         system_transaction: bool,
+        protocol_config: &ProtocolConfig,
     ) -> UserInputResult {
         // Defense-in-depth: Owner::Party is not yet supported.
         if matches!(object.owner, Owner::Party { .. }) {
@@ -603,6 +646,10 @@ mod checked {
 
                     match (object_id, mutability) {
                         // System objects that can be taken mutably
+                        (SUI_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID, _)
+                            if protocol_config.enable_forwarding_addresses() => (),
+                        (SUI_FREEZE_LIST_OBJECT_ID, _)
+                            if protocol_config.enable_coin_regulation() => (),
                         (SUI_SYSTEM_STATE_OBJECT_ID, _)
                         | (SUI_ADDRESS_ALIAS_STATE_OBJECT_ID, _)
                         | (SUI_COIN_REGISTRY_OBJECT_ID, _)

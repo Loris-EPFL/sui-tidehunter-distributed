@@ -15,7 +15,6 @@ use sui_rpc::proto::sui::rpc::v2::ListTransactionsResponse;
 use sui_rpc::proto::sui::rpc::v2::QueryEnd;
 use sui_rpc::proto::sui::rpc::v2::QueryEndReason;
 use sui_rpc::proto::sui::rpc::v2::Watermark;
-use sui_rpc_cursor::Position;
 use sui_sdk_types::Digest;
 use sui_types::storage::LedgerTxSeqDigest;
 use tokio::task::JoinHandle;
@@ -25,17 +24,20 @@ use tracing::info;
 use crate::RpcError;
 use crate::RpcService;
 use crate::grpc::v2::ledger_service::get_transaction::render_executed_transaction;
+use crate::grpc::v2::render::RenderContext;
+use crate::ledger_history::checkpoint_positions::CheckpointPositions;
+use crate::ledger_history::cursor::LedgerPoint;
+use crate::ledger_history::cursor::Position;
 use crate::ledger_history::filter::transaction_filter_to_query;
 use crate::ledger_history::query_options::QueryOptions;
-use crate::ledger_history::query_options::RangeExhaustion;
 use crate::ledger_history::query_options::ResolvedCheckpointRange;
 use crate::ledger_history::query_options::ResolvedScan;
 use crate::ledger_history::query_options::validate_checkpoint_bounds;
-use crate::ledger_history::watermark::ScanTerminal;
+use crate::ledger_history::row_placement::RowPlacement;
+use crate::ledger_history::watermark::RangeEnd;
 use crate::ledger_history::watermark::advance_covered_bound_before_checkpoint;
 use crate::ledger_history::watermark::boundary_watermark;
 use crate::ledger_history::watermark::item_watermark;
-use crate::ledger_history::watermark::scan_frontier_cursor_cp;
 use crate::metrics::ListRequestMetrics;
 use crate::metrics::ListStreamMetrics;
 use crate::read_mask_defaults;
@@ -51,12 +53,15 @@ use super::chunked_scan::cancelled;
 use super::chunked_scan::scan_limit_or_range;
 use super::chunked_scan::spawn_list_chunk;
 use super::ledger_read::checkpoint_hi_exclusive;
-use super::ledger_read::checkpoint_to_tx_range;
+use super::ledger_read::checkpoint_to_tx_boundary;
 use super::ledger_read::clamp_to_serving_floor;
 use super::ledger_read::get_tx_seq_digest_multi;
 use super::ledger_read::get_tx_seq_digest_rows;
+use super::ledger_read::place_frontier;
+use super::ledger_read::pruned_or;
+use super::ledger_read::reject_window_below_serving_floor;
 use super::ledger_read::remaining_range_after;
-use super::ledger_read::sequence_frontier_checkpoint;
+use super::ledger_read::serving_floor_error_or;
 use super::object_set::fetch_object_sets_for_chunk;
 use super::object_set::mask_requests_object_set;
 
@@ -82,10 +87,11 @@ pub(crate) async fn list_transactions(
     let started = Instant::now();
     let start_checkpoint = request.start_checkpoint;
     let end_checkpoint = request.end_checkpoint;
+    validate_checkpoint_bounds(start_checkpoint, end_checkpoint)?;
+    let positions = CheckpointPositions::from_transactions_request(&request)?;
     let filter = request.filter;
     let request_options = request.options;
     let filtered = filter.is_some();
-    validate_checkpoint_bounds(start_checkpoint, end_checkpoint)?;
     let read_mask = read_mask_defaults::validate_read_mask::<ExecutedTransaction>(
         request.read_mask,
         read_mask_defaults::TRANSACTION,
@@ -117,10 +123,10 @@ pub(crate) async fn list_transactions(
     let initial_state = TransactionScanState::Init {
         start_checkpoint,
         end_checkpoint,
+        positions,
         filter_query,
     };
 
-    let terminal_options = options.clone();
     let chunk_metrics = request_metrics.chunk_metrics();
     Ok(async_stream::try_stream! {
         let render_contents = should_render_transaction_contents(&read_mask);
@@ -176,14 +182,27 @@ pub(crate) async fn list_transactions(
         let produced = scan.produced();
         let bitmap_buckets_evaluated = filtered.then(|| scan.bitmap_buckets_evaluated());
         let chunk_terminal = scan.into_terminal().expect("query emits terminal state");
-        let terminal_reason = super::query_end::effective_terminal_reason(
+        let terminal_reason = match super::query_end::effective_terminal_reason(
             produced,
             limit_items,
             chunk_terminal.reason(),
-        );
+        ) {
+            Ok(terminal_reason) => terminal_reason,
+            Err(error) => {
+                // Below its item limit, the scan reached this server's serving floor: hand back
+                // the watermark at the floor, then fail, since everything below it is pruned.
+                let response =
+                    watermark_response(chunk_terminal.into_watermark(covered_checkpoint_bound));
+                request_metrics.observe_frame(&response, false);
+                let yield_started = request_metrics.yield_clock();
+                yield response;
+                request_metrics.observe_yield_wait(yield_started);
+                Err::<(), _>(error)?;
+                return;
+            }
+        };
         if terminal_reason != QueryEndReason::ItemLimit {
-            let terminal_watermark =
-                chunk_terminal.into_watermark(&terminal_options, covered_checkpoint_bound);
+            let terminal_watermark = chunk_terminal.into_watermark(covered_checkpoint_bound);
             let response = end_response(terminal_watermark, terminal_reason);
             request_metrics.observe_frame(&response, false);
             request_metrics.finish_success(terminal_reason, bitmap_buckets_evaluated);
@@ -239,23 +258,20 @@ enum TransactionScanState {
     Init {
         start_checkpoint: Option<u64>,
         end_checkpoint: Option<u64>,
+        positions: CheckpointPositions,
         filter_query: Option<BitmapQuery>,
     },
     Unfiltered {
         range: Range<u64>,
         entry_checkpoint: u64,
-        exhaustion: RangeExhaustion,
-        end_checkpoint: u64,
-        end_position: u64,
+        range_end: RangeEnd,
     },
     Filtered {
         query: BitmapQuery,
         range: Option<Range<u64>>,
         pending_bucket: Option<PendingBitmapBucket>,
         entry_checkpoint: u64,
-        exhaustion: RangeExhaustion,
-        end_checkpoint: u64,
-        end_position: u64,
+        range_end: RangeEnd,
     },
 }
 
@@ -284,6 +300,7 @@ fn next_transaction_chunk(
             TransactionScanState::Init {
                 start_checkpoint,
                 end_checkpoint,
+                positions,
                 filter_query,
             } => {
                 let checkpoint_range = ResolvedCheckpointRange::from_request(
@@ -292,24 +309,21 @@ fn next_transaction_chunk(
                     checkpoint_hi_exclusive(&service)?,
                     &options,
                 )?;
-                let tx_range =
-                    resolve_tx_range(&service, start_checkpoint, checkpoint_range, &options)?;
+                let (tx_range, range_end) = resolve_tx_range(
+                    &service,
+                    start_checkpoint,
+                    checkpoint_range,
+                    &positions,
+                    &options,
+                )?;
                 let entry_checkpoint = tx_range.entry_checkpoint;
                 let range = tx_range.range();
-                let terminal = ScanTerminal::from_range_exhaustion(
-                    tx_range.exhaustion,
-                    Position::Transactions {
-                        checkpoint: tx_range.end_checkpoint,
-                        tx_seq: tx_range.end_position,
-                    },
-                    range.is_empty(),
-                );
                 if range.is_empty() {
                     return Ok(TransactionChunkDone {
                         items: Vec::new(),
                         produced: 0,
                         next_state: None,
-                        terminal,
+                        terminal: range_end.terminal(),
                         remaining_scan_budget,
                     });
                 }
@@ -319,16 +333,12 @@ fn next_transaction_chunk(
                         range: Some(range),
                         entry_checkpoint,
                         pending_bucket: None,
-                        exhaustion: tx_range.exhaustion,
-                        end_checkpoint: tx_range.end_checkpoint,
-                        end_position: tx_range.end_position,
+                        range_end,
                     },
                     None => TransactionScanState::Unfiltered {
                         range,
                         entry_checkpoint,
-                        exhaustion: tx_range.exhaustion,
-                        end_checkpoint: tx_range.end_checkpoint,
-                        end_position: tx_range.end_position,
+                        range_end,
                     },
                 };
                 continue;
@@ -336,9 +346,7 @@ fn next_transaction_chunk(
             TransactionScanState::Unfiltered {
                 range,
                 entry_checkpoint,
-                exhaustion,
-                end_checkpoint,
-                end_position,
+                range_end,
             } => {
                 let rows =
                     get_tx_seq_digest_rows(&service, range.clone(), !ascending, chunk_item_limit)?;
@@ -348,28 +356,22 @@ fn next_transaction_chunk(
                     .map(|range| TransactionScanState::Unfiltered {
                         range,
                         entry_checkpoint,
-                        exhaustion,
-                        end_checkpoint,
-                        end_position,
+                        range_end,
                     });
-                let terminal = ScanTerminal::from_range_exhaustion(
-                    exhaustion,
-                    Position::Transactions {
-                        checkpoint: end_checkpoint,
-                        tx_seq: end_position,
-                    },
-                    false,
+                break (
+                    rows,
+                    next_state,
+                    range_end.terminal(),
+                    None,
+                    entry_checkpoint,
                 );
-                break (rows, next_state, terminal, None, entry_checkpoint);
             }
             TransactionScanState::Filtered {
                 query,
                 range,
                 entry_checkpoint,
                 pending_bucket,
-                exhaustion,
-                end_checkpoint,
-                end_position,
+                range_end,
             } => {
                 let hit_limit = chunk_item_limit.min(remaining_request_item_limit);
                 let chunk_scan_budget = remaining_scan_budget.min(chunk_scan_budget);
@@ -389,11 +391,10 @@ fn next_transaction_chunk(
                 if cancel.is_cancelled() {
                     return Err(cancelled());
                 }
-                let chunk_scan_limit_reached = hits.chunk_scan_limit_reached;
-                let coalesced_frontier = hits.coalesced_frontier;
+                let scan_limit_frontier = hits.scan_limit_frontier;
                 // A chunk scan-limit only ends the request when the request
                 // budget is also exhausted, or when there is no continuation.
-                let request_scan_limit_reached = chunk_scan_limit_reached
+                let request_scan_limit_reached = scan_limit_frontier.is_some()
                     && (remaining_scan_budget == 0
                         || (hits.next_range.is_none() && hits.pending_bucket.is_none()));
                 let rows = get_tx_seq_digest_multi(&service, &hits.items)?;
@@ -406,57 +407,29 @@ fn next_transaction_chunk(
                             entry_checkpoint,
                             range: hits.next_range,
                             pending_bucket: hits.pending_bucket,
-                            exhaustion,
-                            end_checkpoint,
-                            end_position,
+                            range_end,
                         },
                     )
                 };
-                let coalesced_frontier = if chunk_scan_limit_reached {
-                    Some(coalesced_frontier.ok_or_else(|| {
-                        RpcError::new(
-                            tonic::Code::Internal,
-                            "transaction scan limit missing authoritative frontier",
-                        )
-                    })?)
-                } else {
-                    None
-                };
-                let frontier_watermark = if request_scan_limit_reached
-                    || (chunk_scan_limit_reached && rows.is_empty())
-                {
-                    Some(scan_transaction_watermark(
-                        &service,
-                        &options,
-                        coalesced_frontier.expect("checked for scan-limit chunk"),
-                        entry_checkpoint,
-                        ascending,
-                    )?)
-                } else {
-                    None
+                let frontier_watermark = match scan_limit_frontier {
+                    Some(frontier) if request_scan_limit_reached || rows.is_empty() => Some(
+                        scan_transaction_watermark(&service, &options, frontier, entry_checkpoint)?,
+                    ),
+                    _ => None,
                 };
                 let scan_watermark = if !request_scan_limit_reached && rows.is_empty() {
                     frontier_watermark.clone().map(watermark_response)
                 } else {
                     None
                 };
-                let terminal_position = Position::Transactions {
-                    checkpoint: end_checkpoint,
-                    tx_seq: end_position,
-                };
-                let terminal = scan_limit_or_range(
-                    request_scan_limit_reached,
-                    exhaustion,
-                    terminal_position,
-                    || {
-                        frontier_watermark.ok_or_else(|| {
-                            RpcError::new(
-                                tonic::Code::Internal,
-                                "request scan limit missing transaction frontier watermark",
-                            )
-                        })
-                    },
-                )?;
+                let terminal = scan_limit_or_range(request_scan_limit_reached, range_end, || {
+                    frontier_watermark.ok_or_else(|| {
+                        RpcError::new(
+                            tonic::Code::Internal,
+                            "request scan limit missing transaction frontier watermark",
+                        )
+                    })
+                })?;
                 break (rows, next_state, terminal, scan_watermark, entry_checkpoint);
             }
         }
@@ -490,47 +463,48 @@ fn next_transaction_chunk(
 
 /// Scan watermark for a filtered chunk whose scan budget ran out mid-gap.
 /// A transaction's member id is its own `tx_sequence_number`, so the frontier
-/// decodes to itself. Checkpoint coverage is independent: at the ascending
-/// genesis frontier there is no completed checkpoint, but `(0, 0)` is still
-/// the authoritative safe resume cursor.
+/// decodes to itself. The one index row that places the frontier in ledger
+/// coordinates also gives its checkpoint for the coverage claim: at the
+/// ascending genesis frontier, placed at genesis without a read, there is no
+/// completed checkpoint, but genesis is still the authoritative safe resume
+/// point.
 fn scan_transaction_watermark(
     service: &RpcService,
     options: &QueryOptions,
     frontier: u64,
     entry_checkpoint: u64,
-    ascending: bool,
 ) -> Result<Watermark, RpcError> {
-    transaction_frontier_watermark(
+    let cursor_position = place_frontier(
+        service,
+        RowPlacement::transaction_boundary(frontier, options.scan_direction()),
+    )?;
+    Ok(transaction_frontier_watermark(
         options,
         frontier,
         entry_checkpoint,
-        sequence_frontier_checkpoint(service, frontier, ascending)?,
-    )
+        cursor_position,
+    ))
 }
 
 fn transaction_frontier_watermark(
     options: &QueryOptions,
     frontier: u64,
     entry_checkpoint: u64,
-    checkpoint: Option<u64>,
-) -> Result<Watermark, RpcError> {
-    let boundary = checkpoint.and_then(|cp| {
-        advance_covered_bound_before_checkpoint(None, cp, entry_checkpoint, options)
-    });
-    let cursor_cp = scan_frontier_cursor_cp(checkpoint, frontier, options.scan_direction())
-        .ok_or_else(|| {
-            RpcError::new(
-                tonic::Code::Internal,
-                format!("transaction scan frontier {frontier} has no checkpoint mapping"),
-            )
-        })?;
-    Ok(boundary_watermark(
+    cursor_position: LedgerPoint,
+) -> Watermark {
+    let boundary = advance_covered_bound_before_checkpoint(
+        None,
+        cursor_position.checkpoint,
+        entry_checkpoint,
+        options,
+    );
+    boundary_watermark(
         Position::Transactions {
-            checkpoint: cursor_cp,
             tx_seq: frontier,
+            public_position: cursor_position,
         },
         boundary,
-    ))
+    )
 }
 
 fn render_transaction_rows(
@@ -552,8 +526,19 @@ fn render_transaction_rows(
             .iter()
             .map(|row| (row.digest.into(), row.checkpoint_number))
             .collect::<Vec<(Digest, u64)>>();
-        let reads = service.reader.multi_get_transaction_reads(&items)?;
-        let object_sets = fetch_object_sets_for_chunk(&service.reader, &reads, read_mask)?;
+        // The pruners delete oldest checkpoints first, so a chunk that lost
+        // data to pruning has lost its lowest checkpoint.
+        let lowest_checkpoint = rows
+            .iter()
+            .map(|row| row.checkpoint_number)
+            .min()
+            .expect("rows is non-empty");
+        let reads = service
+            .reader
+            .multi_get_transaction_reads(&items)
+            .map_err(|error| pruned_or(service, lowest_checkpoint, error))?;
+        let object_sets = fetch_object_sets_for_chunk(&service.reader, &reads, read_mask)
+            .map_err(|error| pruned_or(service, lowest_checkpoint, error))?;
         reads.into_iter().zip_debug_eq(object_sets)
     } else {
         Vec::new().into_iter().zip_debug_eq(Vec::new())
@@ -576,21 +561,27 @@ fn render_transaction_rows(
         );
         let watermark = item_watermark(
             Position::Transactions {
-                checkpoint: row.checkpoint_number,
                 tx_seq: row.tx_sequence_number,
+                public_position: LedgerPoint::transaction(
+                    row.checkpoint_number,
+                    row.tx_offset as u64,
+                ),
             },
+            options.scan_direction(),
             checkpoint_boundary,
         );
         let response = if render_contents {
             let (transaction_read, object_set) = transaction_reads_and_objects
                 .next()
                 .expect("transaction reads and object sets match tx_seq rows");
+            let render_context = RenderContext::empty(&service.reader);
             let transaction = render_executed_transaction(
                 service,
                 transaction_read,
                 &object_set,
                 row.checkpoint_number,
                 read_mask,
+                &render_context,
             )?;
             transaction_item_response(watermark, transaction, row.tx_offset, read_mask)
         } else {
@@ -625,21 +616,34 @@ fn should_render_transaction_contents(read_mask: &FieldMaskTree) -> bool {
         })
 }
 
+/// Resolve the request's scan, narrowed to its `positions` and raised at its low end to the
+/// serving floor, along with where it ends (see [`ResolvedScan::range_end`]). A request with no
+/// lower bound of its own whose window lies wholly below the floor, or whose remaining scan lies
+/// wholly below the floor, is `OutOfRange`.
 fn resolve_tx_range(
     service: &RpcService,
     start_checkpoint: Option<u64>,
     cp_range: ResolvedCheckpointRange,
+    positions: &CheckpointPositions,
     options: &QueryOptions,
-) -> Result<ResolvedScan<u64>, RpcError> {
-    let tx_range = checkpoint_to_tx_range(service, cp_range.range.clone())?;
-    let mut resolved = ResolvedScan::<u64>::resolve(cp_range, tx_range, options);
+) -> Result<(ResolvedScan<u64>, RangeEnd), RpcError> {
+    reject_window_below_serving_floor(service, &cp_range.range, start_checkpoint, options)?;
+    let window = positions.transaction_window(&cp_range.range, |checkpoint| {
+        checkpoint_to_tx_boundary(service, checkpoint)
+    })?;
+    let mut resolved = ResolvedScan::<u64>::resolve(cp_range, window.clone(), options)
+        .map_err(|error| serving_floor_error_or(service, start_checkpoint, options, error))?;
     if !resolved.is_empty()
         && let Some(floor) =
             clamp_to_serving_floor(service, resolved.range().start, start_checkpoint, options)?
     {
-        resolved.apply_serving_floor(floor.tx_seq, floor.checkpoint, options);
+        resolved.apply_serving_floor(floor.tx_seq, floor.checkpoint, options)?;
     }
-    Ok(resolved)
+    let range_end = resolved.range_end(&window, options, |tx_seq, point| Position::Transactions {
+        tx_seq,
+        public_position: point,
+    });
+    Ok((resolved, range_end))
 }
 
 fn transaction_item_response(
@@ -681,7 +685,11 @@ mod tests {
     use super::*;
     use sui_rpc::proto::sui::rpc::v2::Ordering;
     use sui_rpc::proto::sui::rpc::v2::QueryOptions as ProtoQueryOptions;
-    use sui_rpc_cursor::CursorToken;
+
+    use crate::ledger_history::cursor::CursorKind;
+    use crate::ledger_history::cursor::CursorToken;
+    use crate::ledger_history::query_options::RangeExhaustion;
+    use crate::ledger_history::watermark::ScanTerminal;
 
     fn options(ascending: bool) -> QueryOptions {
         let mut proto = ProtoQueryOptions::default();
@@ -715,75 +723,31 @@ mod tests {
         }
     }
 
+    /// A scan-limit terminal carries a Boundary cursor at the frontier with its placed public
+    /// position, and claims the checkpoints the frontier has passed since the entry checkpoint.
     #[test]
-    fn scan_limit_terminal_frames_are_directional_transaction_cursors() {
-        for (ascending, frontier, checkpoint, expected_position, expected_proof) in [
-            (
-                true,
-                0,
-                None,
-                Position::Transactions {
-                    checkpoint: 0,
-                    tx_seq: 0,
-                },
-                None,
-            ),
-            (
-                true,
-                41,
-                Some(7),
-                Position::Transactions {
-                    checkpoint: 7,
-                    tx_seq: 41,
-                },
-                None,
-            ),
-            (
-                true,
-                42,
-                Some(9),
-                Position::Transactions {
-                    checkpoint: 9,
-                    tx_seq: 42,
-                },
-                None,
-            ),
-            (
-                false,
-                u64::MAX,
-                None,
-                Position::Transactions {
-                    checkpoint: u64::MAX,
-                    tx_seq: u64::MAX,
-                },
-                None,
-            ),
-            (
-                false,
-                19,
-                Some(7),
-                Position::Transactions {
-                    checkpoint: 8,
-                    tx_seq: 19,
-                },
-                None,
-            ),
-            (
-                false,
-                18,
-                Some(5),
-                Position::Transactions {
-                    checkpoint: 6,
-                    tx_seq: 18,
-                },
-                None,
-            ),
+    fn scan_limit_terminal_frames_carry_placed_transaction_cursors() {
+        for (ascending, frontier, checkpoint, entry_checkpoint, expected_proof) in [
+            (true, 0, None, 0, None),
+            (true, 41, Some(7), 7, None),
+            (true, 42, Some(9), 7, Some(8)),
+            (false, 19, Some(7), 7, None),
+            (false, 18, Some(5), 7, Some(6)),
         ] {
             let options = options(ascending);
-            let entry_checkpoint = checkpoint.unwrap_or(if ascending { 0 } else { u64::MAX });
-            let watermark =
-                transaction_frontier_watermark(&options, frontier, entry_checkpoint, checkpoint)
-                    .unwrap();
+            let cursor_position = checkpoint.map_or(LedgerPoint::GENESIS, |checkpoint| {
+                LedgerPoint::transaction(checkpoint, 3)
+            });
+            let expected_position = Position::Transactions {
+                tx_seq: frontier,
+                public_position: cursor_position,
+            };
+            let watermark = transaction_frontier_watermark(
+                &options,
+                frontier,
+                entry_checkpoint,
+                cursor_position,
+            );
             assert_eq!(
                 CursorToken::decode(
                     watermark
@@ -795,9 +759,13 @@ mod tests {
                 CursorToken::boundary(expected_position)
             );
             assert_eq!(watermark.checkpoint, expected_proof);
+            assert_eq!(
+                watermark.cursor_position,
+                Some(cursor_position.to_ledger_position(&expected_position))
+            );
             let terminal = ScanTerminal::ScanLimit { watermark };
             let response = end_response(
-                terminal.into_watermark(&options, Some(123)),
+                terminal.into_watermark(Some(123)),
                 QueryEndReason::ScanLimit,
             );
             assert!(response.transaction.is_none());
@@ -809,6 +777,44 @@ mod tests {
                 response.end.as_ref().map(|end| end.reason()),
                 Some(QueryEndReason::ScanLimit)
             );
+        }
+    }
+
+    /// A scan-limit terminal whose frontier sits right after the last item frame (ascending) or
+    /// at it (descending) names the same resume point as that item frame, behind a Boundary
+    /// cursor: sent back in either slot, it neither repeats nor skips the item. The frontier is
+    /// placed by the item's own index row, as `scan_transaction_watermark` reads it.
+    #[test]
+    fn scan_limit_terminal_after_an_item_resumes_where_the_item_frame_does() {
+        // Transaction 41 is the fourth of checkpoint 7.
+        let (checkpoint, tx_seq, tx_offset) = (7, 41, 3);
+        for ascending in [true, false] {
+            let options = options(ascending);
+            let direction = options.scan_direction();
+            let item = item_watermark(
+                Position::Transactions {
+                    tx_seq,
+                    public_position: LedgerPoint::transaction(checkpoint, tx_offset),
+                },
+                direction,
+                None,
+            );
+            let frontier = if ascending { tx_seq + 1 } else { tx_seq };
+            let placement = RowPlacement::transaction_boundary(frontier, direction).unwrap();
+            assert_eq!(placement.tx_seq, tx_seq, "placed by the item's row");
+            let terminal = ScanTerminal::ScanLimit {
+                watermark: transaction_frontier_watermark(
+                    &options,
+                    frontier,
+                    if ascending { 0 } else { u64::MAX },
+                    placement.point(checkpoint, tx_offset),
+                ),
+            }
+            .into_watermark(None);
+            let cursor = CursorToken::decode(terminal.cursor.as_ref().unwrap()).unwrap();
+            assert_eq!(cursor.kind, CursorKind::Boundary);
+            assert!(item.cursor_position.is_some());
+            assert_eq!(terminal.cursor_position, item.cursor_position);
         }
     }
 
@@ -833,10 +839,11 @@ mod tests {
                         terminal: ScanTerminal::from_range_exhaustion(
                             RangeExhaustion::CheckpointBound,
                             Position::Transactions {
-                                checkpoint: 8,
                                 tx_seq: 42,
+                                public_position: LedgerPoint::checkpoint_start(8),
                             },
-                            false,
+                            LedgerPoint::checkpoint_start(8),
+                            Some(7),
                         ),
                         remaining_scan_budget: args.scan_budget,
                     })
@@ -847,7 +854,6 @@ mod tests {
                 }
             })
         });
-        let terminal_options = options(true);
         let limit_items = 5;
         // Mirrors the endpoint response loop above; keep terminal ordering in sync.
         let mut responses: BoxStream<'_, Result<ListTransactionsResponse, RpcError>> =
@@ -875,14 +881,22 @@ mod tests {
 
                 let produced = scan.produced();
                 let chunk_terminal = scan.into_terminal().expect("query emits terminal state");
-                let terminal_reason = super::super::query_end::effective_terminal_reason(
+                let terminal_reason = match super::super::query_end::effective_terminal_reason(
                     produced,
                     limit_items,
                     chunk_terminal.reason(),
-                );
+                ) {
+                    Ok(terminal_reason) => terminal_reason,
+                    Err(error) => {
+                        yield watermark_response(
+                            chunk_terminal.into_watermark(covered_checkpoint_bound),
+                        );
+                        Err::<(), _>(error)?;
+                        return;
+                    }
+                };
                 if terminal_reason != QueryEndReason::ItemLimit {
-                    let terminal_watermark =
-                        chunk_terminal.into_watermark(&terminal_options, covered_checkpoint_bound);
+                    let terminal_watermark = chunk_terminal.into_watermark(covered_checkpoint_bound);
                     yield end_response(terminal_watermark, terminal_reason);
                 }
             }

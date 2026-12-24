@@ -6,19 +6,18 @@ use move_cli::base::{
     self,
     test::{self, UnitTestResult},
 };
-use move_package_alt_compilation::build_config::BuildConfig;
+use move_package_compilation::build_config::BuildConfig;
 use move_unit_test::{UnitTestingConfig, vm_test_setup::VMTestSetup};
 use move_vm_config::runtime::VMConfig;
 use move_vm_runtime::natives::extensions::NativeContextExtensions;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
-    ops::{Deref, DerefMut},
     path::Path,
     rc::Rc,
     sync::{Arc, LazyLock},
 };
-use sui_adapter::gas_meter::SuiGasMeter;
+use sui_adapter::metering::gas_meter::SuiGasMeter;
 use sui_move_build::decorate_warnings;
 use sui_move_natives::{
     NativesCostTable, object_runtime::ObjectRuntime, scratch::ScratchRuntime,
@@ -28,14 +27,10 @@ use sui_package_alt::{SuiFlavor, find_environment};
 use sui_protocol_config::ProtocolConfig;
 use sui_sdk::wallet_context::WalletContext;
 use sui_types::{
-    TypeTag,
     base_types::{SuiAddress, TxContext},
     digests::TransactionDigest,
-    gas::{SuiGasStatus, SuiGasStatusAPI},
-    gas_model::{tables::GasStatus, units_types::Gas},
-    in_memory_storage::InMemoryStorage,
+    gas_model::{gas_predicates::cost_table_for_version, tables::GasStatus, units_types::Gas},
     metrics::ExecutionMetrics,
-    storage::ObjectFundsResolver,
 };
 
 // Move unit tests will halt after executing this many steps. This is a protection to avoid divergence
@@ -144,7 +139,6 @@ pub async fn run_move_unit_tests(
 
 pub struct SuiVMTestSetup {
     gas_price: u64,
-    reference_gas_price: u64,
     protocol_config: ProtocolConfig,
     native_function_table: move_vm_runtime::natives::functions::NativeFunctionTable,
 }
@@ -162,7 +156,6 @@ impl SuiVMTestSetup {
             sui_move_natives::all_natives(/* silent */ false, &protocol_config);
         Self {
             gas_price: TEST_GAS_PRICE,
-            reference_gas_price: TEST_GAS_PRICE,
             protocol_config,
             native_function_table,
         }
@@ -177,42 +170,28 @@ impl SuiVMTestSetup {
 /// protocol config be threaded into the native context extensions.
 pub struct SuiExtensionsBuilder<'a> {
     store: InMemoryTestStore,
-    object_funds_resolver: UnlimitedObjectFundsResolver,
     protocol_config: &'a ProtocolConfig,
 }
 
-struct UnlimitedObjectFundsResolver;
-
-impl ObjectFundsResolver for UnlimitedObjectFundsResolver {
-    fn object_available_balance(
-        &self,
-        _owner: SuiAddress,
-        _type_: &TypeTag,
-    ) -> sui_types::error::SuiResult<u128> {
-        Ok(u128::MAX)
-    }
-}
-
 impl VMTestSetup for SuiVMTestSetup {
-    type Meter<'a> = SuiGasMeter<SuiGasStatusTestWrapper>;
+    type Meter<'a> = SuiGasMeter<Box<GasStatus>>;
     type ExtensionsBuilder<'a> = SuiExtensionsBuilder<'a>;
 
     fn new_meter<'a>(&'a self, execution_bound: Option<u64>) -> Self::Meter<'a> {
-        SuiGasMeter(SuiGasStatusTestWrapper(
-            SuiGasStatus::new(
-                execution_bound.unwrap_or(*MAX_UNIT_TEST_INSTRUCTIONS),
-                self.gas_price,
-                self.reference_gas_price,
-                &self.protocol_config,
-            )
-            .unwrap(),
-        ))
+        let config = &self.protocol_config;
+        let budget = execution_bound.unwrap_or(*MAX_UNIT_TEST_INSTRUCTIONS);
+        let computation_budget = budget.min(config.max_gas_computation_bucket() * self.gas_price);
+        SuiGasMeter(Box::new(GasStatus::new(
+            cost_table_for_version(config.gas_model_version()),
+            computation_budget,
+            self.gas_price,
+            config.gas_model_version(),
+        )))
     }
 
     fn used_gas<'a>(&'a self, execution_bound: u64, meter: Self::Meter<'a>) -> u64 {
-        let gas_status = &meter.0;
         Gas::new(execution_bound)
-            .checked_sub(gas_status.remaining_gas())
+            .checked_sub(meter.0.remaining_gas())
             .unwrap()
             .into()
     }
@@ -227,8 +206,7 @@ impl VMTestSetup for SuiVMTestSetup {
 
     fn new_extensions_builder(&self) -> SuiExtensionsBuilder<'_> {
         SuiExtensionsBuilder {
-            store: InMemoryTestStore(RefCell::new(InMemoryStorage::default())),
-            object_funds_resolver: UnlimitedObjectFundsResolver,
+            store: InMemoryTestStore::default(),
             protocol_config: &self.protocol_config,
         }
     }
@@ -243,15 +221,19 @@ impl VMTestSetup for SuiVMTestSetup {
         let metrics = Arc::new(ExecutionMetrics::new(&registry));
 
         let protocol_config = builder.protocol_config;
-        ext.add(ObjectRuntime::new(
-            &builder.store,
-            &builder.object_funds_resolver,
-            BTreeMap::new(),
-            false,
-            protocol_config,
-            metrics,
-            0, // epoch id
-        ));
+        ext.add(
+            ObjectRuntime::new(
+                &builder.store,
+                &builder.store,
+                BTreeMap::new(),
+                false,
+                protocol_config,
+                metrics,
+                0, // epoch id
+                false,
+            )
+            .expect("No inputs to validate"),
+        );
         ext.add(NativesCostTable::from_protocol_config(protocol_config));
         ext.add(ScratchRuntime::new(protocol_config));
         let tx_context = TxContext::new_from_components(
@@ -270,22 +252,5 @@ impl VMTestSetup for SuiVMTestSetup {
         ))));
         ext.add(&builder.store);
         ext
-    }
-}
-
-// Massaging to get traits to line up.
-pub struct SuiGasStatusTestWrapper(SuiGasStatus);
-
-impl Deref for SuiGasStatusTestWrapper {
-    type Target = GasStatus;
-
-    fn deref(&self) -> &Self::Target {
-        self.0.move_gas_status()
-    }
-}
-
-impl DerefMut for SuiGasStatusTestWrapper {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0.move_gas_status_mut()
     }
 }

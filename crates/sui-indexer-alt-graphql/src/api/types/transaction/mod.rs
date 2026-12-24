@@ -1,67 +1,52 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::ops::Bound;
-use std::ops::RangeBounds;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use anyhow::Context as _;
 use async_graphql::Context;
 use async_graphql::Object;
 use async_graphql::connection::Connection;
-use async_graphql::dataloader::DataLoader;
-use diesel::QueryableByName;
-use diesel::sql_types::BigInt;
+use async_graphql::connection::CursorType;
+use async_graphql::connection::Edge;
 use fastcrypto::encoding::Base58;
 use fastcrypto::encoding::Encoding;
-use futures::future::try_join_all;
-use sui_indexer_alt_reader::alpha_ledger_grpc_reader::AlphaLedgerGrpcReader;
-use sui_indexer_alt_reader::alpha_ledger_grpc_reader::StreamPage;
 use sui_indexer_alt_reader::kv_loader::KvLoader;
 use sui_indexer_alt_reader::kv_loader::TransactionContents as NativeTransactionContents;
 use sui_indexer_alt_reader::ledger_grpc_reader::CheckpointedTransaction;
-use sui_indexer_alt_reader::pg_reader::PgReader;
-use sui_indexer_alt_reader::tx_digests::TxDigestKey;
-use sui_pg_db::query::Query;
+use sui_indexer_alt_reader::ledger_grpc_reader::LedgerGrpcReader;
 use sui_rpc::proto::sui::rpc::v2;
-use sui_rpc_cursor::CursorKind;
-use sui_rpc_cursor::CursorToken;
-use sui_rpc_cursor::Position;
-use sui_sql_macro::query;
 use sui_types::base_types::SuiAddress as NativeSuiAddress;
 use sui_types::digests::TransactionDigest;
 use sui_types::transaction::TransactionDataAPI;
 use sui_types::transaction::TransactionExpiration;
 
 use crate::api::scalars::base64::Base64;
-use crate::api::scalars::cursor::ByteCursor;
 use crate::api::scalars::cursor::OpaqueCursor;
 use crate::api::scalars::digest::Digest;
-use crate::api::scalars::fq_name_filter::FqNameFilter;
 use crate::api::scalars::id::Id;
 use crate::api::scalars::json::Json;
-use crate::api::scalars::sui_address::SuiAddress;
 use crate::api::types::address::Address;
-use crate::api::types::available_range::AvailableRangeKey;
 use crate::api::types::checkpoint::filter::checkpoint_bounds;
 use crate::api::types::epoch::Epoch;
 use crate::api::types::gas_input::GasInput;
+use crate::api::types::ledger_cursor::LedgerToken;
+use crate::api::types::ledger_cursor::TransactionKey;
+use crate::api::types::ledger_cursor::scan::LedgerPage;
+use crate::api::types::ledger_cursor::scan::scan;
 use crate::api::types::lookups::CheckpointBounds;
-use crate::api::types::lookups::TxBoundsCursor;
 use crate::api::types::transaction::filter::TransactionFilter;
-use crate::api::types::transaction::filter::TransactionKindInput;
 use crate::api::types::transaction_effects::EffectsContents;
 use crate::api::types::transaction_effects::TransactionEffects;
 use crate::api::types::transaction_kind::TransactionKind;
 use crate::api::types::user_signature::UserSignature;
 use crate::error::RpcError;
-use crate::error::upcast;
 use crate::extensions::query_limits;
 use crate::pagination::Page;
 use crate::pagination::StreamConnection;
 use crate::scope::Scope;
 use crate::task::streaming::ProcessedTransaction;
-use crate::task::watermark::Watermarks;
 
 pub(crate) mod filter;
 
@@ -77,16 +62,9 @@ pub(crate) struct TransactionContents {
     pub(crate) contents: Option<Arc<NativeTransactionContents>>,
 }
 
-/// Validated transaction cursor coordinates.
-#[derive(Clone, Debug, Copy)]
-pub struct TransactionToken {
-    /// Tracks the originating `CursorToken`'s kind, so it can be reproduced on re-encode.
-    kind: CursorKind,
-    checkpoint: u64,
-    tx_seq: u64,
-}
+/// A decoded transaction cursor.
+pub type TransactionToken = LedgerToken<TransactionKey>;
 
-/// Compatibility dispatch over the on-wire cursor format.
 pub type CTransaction = OpaqueCursor<TransactionToken>;
 
 /// Description of a transaction, the unit of activity on Sui.
@@ -267,45 +245,63 @@ impl Transaction {
         })
     }
 
-    /// Paginate over pre-loaded transactions, applying in-memory filtering.
-    ///
-    /// Used when transaction data is already available (e.g. from streaming) and doesn't
-    /// require database queries. Cursors encode `tx_sequence_number` for consistency with
-    /// the query API, enabling clients to continue paginating via queries.
-    ///
-    // TODO(DVX-2068): Add cursor consistency test between subscriptions and query API.
+    /// Paginate over the transactions of a checkpoint held in memory (e.g. from streaming),
+    /// applying the filter in memory. `transactions` holds every transaction in checkpoint
+    /// `checkpoint`, in order, so a transaction's index in it is its index in the checkpoint. The
+    /// cursors minted here continue the same pagination through the query API.
     pub(crate) fn paginate_preloaded_transactions(
         scope: Scope,
-        source_cp_sequence_number: u64,
+        checkpoint: u64,
         transactions: &[ProcessedTransaction],
         page: &Page<CTransaction>,
         filter: TransactionFilter,
     ) -> Result<StreamConnection<Transaction>, RpcError> {
-        let after = page.after().map(|c| c.tx_sequence_number());
-        let before = page.before().map(|c| c.tx_sequence_number());
+        let after = page.after().map(|cursor| cursor.point());
+        let before = page.before().map(|cursor| cursor.point());
 
-        let mut filtered: Vec<_> = transactions
-            .iter()
-            .filter(|tx| filter.matches(&tx.contents))
-            .filter(|tx| after.is_none_or(|a| tx.tx_sequence_number >= a))
-            .filter(|tx| before.is_none_or(|b| tx.tx_sequence_number <= b))
-            .collect();
+        // Matches excluded by `after` precede the page, and matches excluded by `before` follow
+        // it.
+        let mut matches_before = false;
+        let mut matches_after = false;
+        let mut window = vec![];
+        for (index, tx) in transactions.iter().enumerate() {
+            if !filter.matches(&tx.contents) {
+                continue;
+            }
 
-        // `paginate_results` expects the window of results surrounding the requested page, so a
-        // `last` page keeps the tail of the filtered set, not the head.
-        if page.is_from_front() {
-            filtered.truncate(page.limit_with_overhead());
-        } else {
-            filtered.drain(..filtered.len().saturating_sub(page.limit_with_overhead()));
+            let key = TransactionKey {
+                checkpoint,
+                transaction_index: index as u64,
+            };
+
+            if after.is_some_and(|a| !a.includes_after(&key)) {
+                matches_before = true;
+            } else if before.is_some_and(|b| !b.includes_before(&key)) {
+                matches_after = true;
+            } else {
+                window.push((key, tx));
+            }
         }
 
-        page.paginate_results(
-            filtered,
-            |tx| TransactionToken::cursor(source_cp_sequence_number, tx.tx_sequence_number),
-            |tx| Transaction::with_contents(scope.clone(), tx.contents.clone()),
-        )
-        .map(Into::into)
-        .map_err(upcast)
+        let limit = page.limit();
+        let overflows = window.len() > limit;
+        let (has_previous_page, has_next_page) = if page.is_from_front() {
+            window.truncate(limit);
+            (matches_before, overflows || matches_after)
+        } else {
+            window.drain(..window.len().saturating_sub(limit));
+            (overflows || matches_before, matches_after)
+        };
+
+        let mut conn = Connection::new(has_previous_page, has_next_page);
+        for (key, tx) in window {
+            conn.edges.push(Edge::new(
+                TransactionToken::at(key).encode_cursor(),
+                Transaction::with_contents(scope.clone(), tx.contents.clone())?,
+            ));
+        }
+
+        Ok(conn.into())
     }
 
     /// Load the transaction from the store, and return it fully inflated (with contents already
@@ -327,7 +323,9 @@ impl Transaction {
         Ok(Some(Self::with_contents(scope, contents)?))
     }
 
-    /// Cursor based pagination through transactions with filters applied.
+    /// Cursor based pagination through transactions with filters applied, served by the ledger
+    /// gRPC List APIs. Pages may be partially filled, with valid cursors if there are more pages
+    /// to paginate through.
     ///
     /// Returns empty results when no checkpoint is set in scope (e.g. execution scope).
     pub(crate) async fn paginate(
@@ -336,68 +334,8 @@ impl Transaction {
         page: Page<CTransaction>,
         filter: TransactionFilter,
     ) -> Result<StreamConnection<Transaction>, RpcError> {
-        if let Some(reader) = ctx.data_opt::<AlphaLedgerGrpcReader>() {
-            query_limits::rich::debit(ctx)?;
-            return Self::paginate_grpc(reader, scope, page, filter).await;
-        }
+        query_limits::rich::debit(ctx)?;
 
-        let watermarks: &Arc<Watermarks> = ctx.data()?;
-        let available_range_key = AvailableRangeKey {
-            type_: "Query".to_string(),
-            field: Some("transactions".to_string()),
-            filters: Some(filter.active_filters()),
-        };
-        let reader_lo = available_range_key.reader_lo(watermarks)?;
-
-        let Some(query) = filter.tx_bounds(ctx, &scope, reader_lo, &page).await? else {
-            return Ok(StreamConnection::empty());
-        };
-
-        let TransactionFilter {
-            after_checkpoint: _,
-            at_checkpoint: _,
-            before_checkpoint: _,
-            function,
-            kind,
-            affected_address,
-            affected_object,
-            sent_address,
-        } = filter;
-
-        let tx_sequence_numbers = if let Some(function) = function {
-            tx_call(ctx, query, &page, function, sent_address).await?
-        } else if let Some(kind) = kind {
-            tx_kind(ctx, query, &page, kind, sent_address).await?
-        } else if let Some(affected_object) = affected_object {
-            tx_affected_object(ctx, query, &page, affected_object, sent_address).await?
-        } else if let Some(address) = affected_address {
-            tx_affected_address(ctx, query, &page, address, sent_address).await?
-        } else if let Some(address) = sent_address {
-            tx_affected_address(ctx, query, &page, address, sent_address).await?
-        } else {
-            tx_unfiltered(ctx, query, &page).await?
-        };
-
-        page.paginate_results(
-            tx_digests(ctx, &tx_sequence_numbers).await?,
-            |(s, _)| TransactionToken::cursor(0, *s),
-            |(_, d)| Ok(Self::with_digest(scope.clone(), d)),
-        )
-        .map(Into::into)
-    }
-
-    /// Serve transaction pagination by streaming gRPC. Returns pages that may
-    /// be partially filled, with valid cursors if there are more pages to paginate through.
-    ///
-    /// Exposed to the subscription backfill, which pages the bitmap index directly (digest-only,
-    /// with fields hydrated lazily through the index) rather than through the `ctx`-driven
-    /// [`Self::paginate`] wrapper.
-    async fn paginate_grpc(
-        reader: &AlphaLedgerGrpcReader,
-        scope: Scope,
-        page: Page<CTransaction>,
-        filter: TransactionFilter,
-    ) -> Result<StreamConnection<Transaction>, RpcError> {
         if page.limit() == 0 {
             return Ok(Connection::new(false, false).into());
         }
@@ -420,62 +358,50 @@ impl Transaction {
             return Ok(Connection::new(false, false).into());
         };
 
-        let result = Self::scan_grpc(reader, cp_bounds, &page, &filter).await?;
+        let reader: &LedgerGrpcReader = ctx.data()?;
+        let result = Self::scan_grpc(
+            reader,
+            cp_bounds,
+            &page,
+            page.limit_with_lookahead(),
+            &filter,
+        )
+        .await?;
 
         build_grpc_connection(scope, &page, result)
     }
 
-    /// Scan a page of transactions over the checkpoint range `cp_bounds` via the streaming gRPC
-    /// List API. Computing checkpoint bounds is the caller's responsibility; an unbounded end
-    /// scans forward to whatever is indexed. Items are returned in scan order (descending when
-    /// paginating from the back).
+    /// Scan up to `limit` transactions from `page`'s cursors over the checkpoint range `cp_bounds`
+    /// via the streaming gRPC List API. Computing checkpoint bounds is the caller's responsibility.
+    /// Items are returned in scan order (descending when paginating from the back).
     pub(crate) async fn scan_grpc(
-        reader: &AlphaLedgerGrpcReader,
-        cp_bounds: impl RangeBounds<u64>,
+        reader: &LedgerGrpcReader,
+        cp_bounds: RangeInclusive<u64>,
         page: &Page<CTransaction>,
+        limit: usize,
         filter: &TransactionFilter,
-    ) -> Result<StreamPage<v2::ExecutedTransaction>, RpcError> {
-        // Extract the cursor and pass through to grpc.
-        let after = page.after().map(|c| CursorToken::from(&**c).encode());
-        // Pg-minted cursors set checkpoint as 0. Substitute the checkpoint with u64::max on the
-        // `before` bound to avoid collapsing the checkpoint window.
-        let before = page.before().map(|c| {
-            let mut token = **c;
-            if token.checkpoint == 0 && token.tx_seq != 0 {
-                token.checkpoint = u64::MAX;
-            }
-            CursorToken::from(&token).encode()
-        });
+    ) -> Result<LedgerPage<v2::ExecutedTransaction, CTransaction>, RpcError> {
+        let filter = filter.to_grpc_filter();
+        scan(page, cp_bounds, limit, transaction_key, |scan| async move {
+            // Items are placed by their checkpoint and their index within it.
+            let mut read_mask = CheckpointedTransaction::read_mask();
+            read_mask.paths.push("transaction_index".to_owned());
 
-        let mut options = v2::QueryOptions::default();
-        options.limit = Some(page.limit() as u32);
-        options.after = after;
-        options.before = before;
-        options.ordering = Some(if page.is_from_front() {
-            v2::Ordering::Ascending as i32
-        } else {
-            v2::Ordering::Descending as i32
-        });
+            let mut request = v2::ListTransactionsRequest::default();
+            request.read_mask = Some(read_mask);
+            request.start_checkpoint = Some(scan.start.checkpoint);
+            request.start_transaction_index = scan.start.transaction_index;
+            request.end_checkpoint = Some(scan.end.checkpoint);
+            request.end_transaction_index = scan.end.transaction_index;
+            request.filter = filter;
+            request.options = Some(scan.options);
 
-        let mut request = v2::ListTransactionsRequest::default();
-        request.read_mask = Some(CheckpointedTransaction::read_mask());
-        request.start_checkpoint = match cp_bounds.start_bound() {
-            Bound::Included(&s) => Some(s),
-            Bound::Excluded(&s) => Some(s.saturating_add(1)),
-            Bound::Unbounded => None,
-        };
-        request.end_checkpoint = match cp_bounds.end_bound() {
-            Bound::Included(&e) => Some(e.saturating_add(1)),
-            Bound::Excluded(&e) => Some(e),
-            Bound::Unbounded => None,
-        };
-        request.filter = filter.to_grpc_filter();
-        request.options = Some(options);
-
-        Ok(reader
-            .list_transactions(request)
-            .await
-            .context("Failed to list transactions")?)
+            reader
+                .list_transactions(request)
+                .await
+                .context("Failed to list transactions")
+        })
+        .await
     }
 }
 
@@ -551,79 +477,16 @@ impl TransactionContents {
     }
 }
 
-impl TransactionToken {
-    /// Mint the edge cursor for the transaction at the given coordinates.
-    pub(crate) fn cursor(checkpoint: u64, tx_seq: u64) -> CTransaction {
-        OpaqueCursor::new(Self {
-            kind: CursorKind::Item,
-            checkpoint,
-            tx_seq,
-        })
-    }
-}
-
-impl TxBoundsCursor for CTransaction {
-    fn tx_sequence_number(&self) -> u64 {
-        self.tx_seq
-    }
-}
-
-impl ByteCursor for TransactionToken {
-    fn decode_cursor(bytes: &[u8]) -> anyhow::Result<Self> {
-        CursorToken::decode(bytes)?.try_into()
-    }
-
-    fn encode_cursor(&self) -> bytes::Bytes {
-        CursorToken::from(self).encode()
-    }
-}
-
-impl From<&TransactionToken> for CursorToken {
-    fn from(token: &TransactionToken) -> Self {
-        CursorToken {
-            kind: token.kind,
-            position: Position::Transactions {
-                checkpoint: token.checkpoint,
-                tx_seq: token.tx_seq,
-            },
-        }
-    }
-}
-
-impl From<&CTransaction> for CursorToken {
-    fn from(cursor: &CTransaction) -> Self {
-        CursorToken::from(&**cursor)
-    }
-}
-
-impl TryFrom<CursorToken> for TransactionToken {
-    type Error = anyhow::Error;
-
-    fn try_from(token: CursorToken) -> anyhow::Result<Self> {
-        let Position::Transactions { checkpoint, tx_seq } = token.position else {
-            anyhow::bail!("invalid cursor");
-        };
-        Ok(Self {
-            kind: token.kind,
-            checkpoint,
-            tx_seq,
-        })
-    }
-}
-
-impl TryFrom<CursorToken> for CTransaction {
-    type Error = anyhow::Error;
-
-    fn try_from(token: CursorToken) -> anyhow::Result<Self> {
-        Ok(OpaqueCursor::new(TransactionToken::try_from(token)?))
-    }
-}
-
-impl Eq for TransactionToken {}
-impl PartialEq for TransactionToken {
-    fn eq(&self, other: &Self) -> bool {
-        self.tx_seq == other.tx_seq
-    }
+/// Where a `ListTransactions` item sits: its checkpoint and its index within it.
+fn transaction_key(payload: &v2::ExecutedTransaction) -> anyhow::Result<TransactionKey> {
+    Ok(TransactionKey {
+        checkpoint: payload
+            .checkpoint
+            .context("ListTransactions item missing checkpoint")?,
+        transaction_index: payload
+            .transaction_index
+            .context("ListTransactions item missing transaction_index")?,
+    })
 }
 
 impl From<TransactionEffects> for Transaction {
@@ -651,284 +514,67 @@ pub(crate) fn transaction_from_stream_item(
     )
 }
 
-/// Build a `StreamConnection<Transaction>` from draining a bitmap-scan page.
+/// Build a `StreamConnection<Transaction>` from a page of a `ListTransactions` stream.
 ///
 /// Edges are returned in ascending order.
 pub(crate) fn build_grpc_connection(
     scope: Scope,
     page: &Page<CTransaction>,
-    result: StreamPage<v2::ExecutedTransaction>,
+    result: LedgerPage<v2::ExecutedTransaction, CTransaction>,
 ) -> Result<StreamConnection<Transaction>, RpcError> {
     page.paginate_stream_results(result, |payload| {
         transaction_from_stream_item(scope.clone(), payload)
     })
 }
 
-pub(crate) async fn tx_digests(
-    ctx: &Context<'_>,
-    tx_sequence_numbers: &[u64],
-) -> Result<Vec<(u64, TransactionDigest)>, RpcError> {
-    let pg_loader: &Arc<DataLoader<PgReader>> = ctx.data()?;
-
-    try_join_all(tx_sequence_numbers.iter().map(|&tx| async move {
-        let stored = pg_loader
-            .load_one(TxDigestKey(tx))
-            .await
-            .context("Failed to load transaction digest")?
-            .context("Failed to find transaction digest")?;
-
-        let digest = TransactionDigest::try_from(stored.tx_digest)
-            .context("Failed to deserialize transaction digest")?;
-
-        Ok((tx, digest))
-    }))
-    .await
-}
-
-async fn tx_affected_address(
-    ctx: &Context<'_>,
-    mut query: Query<'_>,
-    page: &Page<CTransaction>,
-    affected_address: SuiAddress,
-    sent_address: Option<SuiAddress>,
-) -> Result<Vec<u64>, RpcError> {
-    query += query!(
-        r#"
-        SELECT
-            tx_sequence_number
-        FROM
-            tx_affected_addresses
-        WHERE
-            affected = {Bytea}
-        "#,
-        affected_address.to_inner(),
-    );
-
-    if let Some(address) = sent_address {
-        query += query!(" AND sender = {Bytea}", address.to_inner());
-    }
-
-    tx_sequence_numbers(ctx, query, page).await
-}
-
-async fn tx_affected_object(
-    ctx: &Context<'_>,
-    mut query: Query<'_>,
-    page: &Page<CTransaction>,
-    affected_object: SuiAddress,
-    sent_address: Option<SuiAddress>,
-) -> Result<Vec<u64>, RpcError> {
-    query += query!(
-        r#"
-        SELECT
-            tx_sequence_number
-        FROM
-            tx_affected_objects
-        WHERE
-            affected = {Bytea}
-        "#,
-        affected_object.to_inner(),
-    );
-
-    if let Some(address) = sent_address {
-        query += query!(" AND sender = {Bytea}", address.to_inner());
-    }
-
-    tx_sequence_numbers(ctx, query, page).await
-}
-
-async fn tx_call(
-    ctx: &Context<'_>,
-    mut query: Query<'_>,
-    page: &Page<CTransaction>,
-    function: FqNameFilter,
-    sent_address: Option<SuiAddress>,
-) -> Result<Vec<u64>, RpcError> {
-    query += query!(
-        r#"
-        SELECT
-            tx_sequence_number
-        FROM
-            tx_calls
-        WHERE
-            package = {Bytea}
-        "#,
-        function.package().to_inner(),
-    );
-
-    if let Some(module) = function.module() {
-        query += query!(" AND module = {Text}", module.to_string());
-    }
-
-    if let Some(name) = function.name() {
-        query += query!(" AND function = {Text}", name.to_string());
-    }
-
-    if let Some(address) = sent_address {
-        query += query!(" AND sender = {Bytea}", address.to_inner());
-    }
-
-    tx_sequence_numbers(ctx, query, page).await
-}
-
-async fn tx_kind(
-    ctx: &Context<'_>,
-    mut query: Query<'_>,
-    page: &Page<CTransaction>,
-    kind: TransactionKindInput,
-    sent_address: Option<SuiAddress>,
-) -> Result<Vec<u64>, RpcError> {
-    match (kind, sent_address) {
-        // We can simplify the query to just the `tx_affected_addresses` table if ProgrammableTX
-        // and sender are specified.
-        (TransactionKindInput::ProgrammableTx, Some(address)) => {
-            tx_affected_address(ctx, query, page, address, Some(address)).await
-        }
-
-        (TransactionKindInput::SystemTx, Some(_)) => Ok(vec![]),
-
-        // Otherwise, we can ignore the sender always, and just query the `tx_kinds` table.
-        (_, None) => {
-            query += query!(
-                r#"
-                SELECT
-                    tx_sequence_number
-                FROM
-                    tx_kinds
-                WHERE
-                    tx_kind = {BigInt}
-                "#,
-                kind as i64,
-            );
-
-            tx_sequence_numbers(ctx, query, page).await
-        }
-    }
-}
-
-async fn tx_sequence_numbers(
-    ctx: &Context<'_>,
-    mut query: Query<'_>,
-    page: &Page<CTransaction>,
-) -> Result<Vec<u64>, RpcError> {
-    query_limits::rich::debit(ctx)?;
-    let pg_reader: &PgReader = ctx.data()?;
-
-    query += query!(
-        r#"
-            AND (SELECT tx_lo FROM tx_lo) <= tx_sequence_number
-            AND tx_sequence_number < (SELECT tx_hi FROM tx_hi)
-        ORDER BY
-            tx_sequence_number {} /* order_by_direction */
-        LIMIT
-            {BigInt} /* limit_with_overhead */
-        "#,
-        page.order_by_direction(),
-        page.limit_with_overhead() as i64,
-    );
-
-    #[derive(QueryableByName)]
-    struct TxSequenceNumber {
-        #[diesel(sql_type = BigInt)]
-        tx_sequence_number: i64,
-    }
-
-    let mut conn = pg_reader
-        .connect()
-        .await
-        .context("Failed to connect to database")?;
-
-    let wrapped_tx_sequence_numbers: Vec<TxSequenceNumber> = conn
-        .results(query)
-        .await
-        .context("Failed to execute query")?;
-
-    let tx_sequence_numbers = if page.is_from_front() {
-        wrapped_tx_sequence_numbers
-            .iter()
-            .map(|t| t.tx_sequence_number as u64)
-            .collect()
-    } else {
-        wrapped_tx_sequence_numbers
-            .iter()
-            .rev()
-            .map(|t| t.tx_sequence_number as u64)
-            .collect()
-    };
-
-    Ok(tx_sequence_numbers)
-}
-
-/// The tx_sequence_numbers with cursors applied inclusively.
-/// Results are limited to `page.limit() + 2` to allow has_previous_page and has_next_page calculations.
-async fn tx_unfiltered(
-    ctx: &Context<'_>,
-    mut query: Query<'_>,
-    page: &Page<CTransaction>,
-) -> Result<Vec<u64>, RpcError> {
-    query_limits::rich::debit(ctx)?;
-    let pg_reader: &PgReader = ctx.data()?;
-
-    query += query!(
-        r#"
-        SELECT
-            (SELECT tx_lo FROM tx_lo),
-            (SELECT tx_hi FROM tx_hi)
-        "#
-    );
-
-    #[derive(QueryableByName)]
-    struct TxBounds {
-        #[diesel(sql_type = BigInt)]
-        tx_hi: i64,
-
-        #[diesel(sql_type = BigInt)]
-        tx_lo: i64,
-    }
-
-    let mut conn = pg_reader
-        .connect()
-        .await
-        .context("Failed to connect to database")?;
-
-    let results: Vec<TxBounds> = conn
-        .results(query)
-        .await
-        .context("Failed to execute query")?;
-
-    let (mut tx_lo, mut tx_hi) = results
-        .first()
-        .context("No valid checkpoints found")
-        .map(|bounds| (bounds.tx_lo as u64, bounds.tx_hi as u64))?;
-
-    let limit = page.limit_with_overhead() as u64;
-    if page.is_from_front() {
-        tx_hi = tx_hi.min(tx_lo.saturating_add(limit));
-    } else {
-        tx_lo = tx_lo.max(tx_hi.saturating_sub(limit));
-    }
-
-    let tx_sequence_numbers = (tx_lo..tx_hi).collect();
-    Ok(tx_sequence_numbers)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::pagination::PageLimits;
-    use async_graphql::connection::CursorType;
-    use sui_indexer_alt_reader::alpha_ledger_grpc_reader::PageItem;
+    use bytes::Bytes;
+    use fastcrypto::encoding::Base64;
     use sui_indexer_alt_reader::kv_loader::ExecutedTransactionData;
-    use sui_rpc_cursor::CursorKind;
+    use sui_indexer_alt_reader::ledger_grpc_reader::PageBoundary;
+    use sui_indexer_alt_reader::ledger_grpc_reader::PageItem;
+    use sui_indexer_alt_reader::ledger_grpc_reader::StreamPage;
+    use sui_rpc::proto::sui::rpc::v2::QueryEndReason as End;
     use sui_types::base_types::random_object_ref;
     use sui_types::effects::TransactionEffects as NativeTransactionEffects;
     use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
     use sui_types::transaction::TransactionData;
 
-    /// Build a synthetic `PageItem` carrying a minimal-but-valid payload (empty programmable
-    /// transaction, default effects) so `build_grpc_connection` can hydrate it into contents,
-    /// with the provided resume cursor.
-    fn tx_item(cursor: CursorToken) -> PageItem<v2::ExecutedTransaction> {
+    use crate::api::types::ledger_cursor::LedgerKey;
+    use crate::api::types::ledger_cursor::Point;
+    use crate::api::types::ledger_cursor::scan::PositionFields;
+    use crate::api::types::ledger_cursor::scan::ScanPlan;
+    use crate::api::types::ledger_cursor::scan::ScanRequest;
+    use crate::pagination::PageLimits;
+
+    use super::*;
+
+    /// The checkpoint the preloaded transactions in these tests were streamed from.
+    const STREAMED_CP: u64 = 42;
+
+    fn key(checkpoint: u64, transaction_index: u64) -> TransactionKey {
+        TransactionKey {
+            checkpoint,
+            transaction_index,
+        }
+    }
+
+    fn fields(
+        checkpoint: u64,
+        transaction_index: Option<u64>,
+        event_index: Option<u32>,
+    ) -> PositionFields {
+        PositionFields {
+            checkpoint,
+            transaction_index,
+            event_index,
+        }
+    }
+
+    /// A `ListTransactions` item at `key` with a minimal-but-valid payload (empty programmable
+    /// transaction, default effects), carrying `cursor` as its ledger cursor.
+    fn tx_item(cursor: &'static [u8], key: TransactionKey) -> PageItem<v2::ExecutedTransaction> {
         let pt = ProgrammableTransactionBuilder::new().finish();
         let data = TransactionData::new_programmable(
             NativeSuiAddress::ZERO,
@@ -949,65 +595,120 @@ mod tests {
         let mut payload = v2::ExecutedTransaction::default();
         payload.transaction = Some(transaction);
         payload.effects = Some(effects);
+        payload.checkpoint = Some(key.checkpoint);
+        payload.transaction_index = Some(key.transaction_index);
         PageItem {
             payload,
-            cursor: cursor.encode(),
+            cursor: Bytes::from_static(cursor),
+            position: position(key.successor()),
         }
     }
 
-    /// The GraphQL cursor string that `build_grpc_connection` mints for raw server cursor bytes.
-    fn graphql_cursor(token: CursorToken) -> String {
-        let token: TransactionToken = token.try_into().expect("transactions cursor");
-        OpaqueCursor::new(token).encode_cursor()
+    /// The ledger position before `at`.
+    fn position(at: TransactionKey) -> v2::LedgerPosition {
+        v2::LedgerPosition::default()
+            .with_checkpoint(at.checkpoint)
+            .with_transaction_index(at.transaction_index)
     }
 
-    /// Build a `Page<CTransaction>` going forwards (`first: N`, no `after`/`before`).
-    fn forward_page(limit: u64) -> Page<CTransaction> {
+    /// A watermark frame without an item, carrying `cursor` and the position before `at`.
+    fn boundary(cursor: &'static [u8], at: TransactionKey) -> PageBoundary {
+        PageBoundary {
+            cursor: Bytes::from_static(cursor),
+            position: position(at),
+        }
+    }
+
+    fn stream(
+        items: Vec<PageItem<v2::ExecutedTransaction>>,
+        first_watermark: Option<PageBoundary>,
+        last_watermark: Option<PageBoundary>,
+        end: Option<End>,
+    ) -> StreamPage<v2::ExecutedTransaction> {
+        StreamPage::for_test(items, first_watermark, last_watermark, end)
+    }
+
+    fn page(
+        first: Option<u64>,
+        after: Option<CTransaction>,
+        last: Option<u64>,
+        before: Option<CTransaction>,
+    ) -> Page<CTransaction> {
         let limits = PageLimits {
-            default: limit as u32,
-            max: limit as u32,
+            default: 10,
+            max: 100,
         };
-        Page::from_params(&limits, Some(limit), None, None, None)
-            .expect("constructing forward Page<CTransaction>")
+        Page::from_params(&limits, first, after, last, before).expect("valid page")
     }
 
-    /// Build a `Page<CTransaction>` going backwards (`last: N`, no `after`/`before`).
-    fn backward_page(limit: u64) -> Page<CTransaction> {
-        let limits = PageLimits {
-            default: limit as u32,
-            max: limit as u32,
-        };
-        Page::from_params(&limits, None, None, Some(limit), None)
-            .expect("constructing backward Page<CTransaction>")
+    /// Mint GraphQL cursors for `stream`, the response to `page` over checkpoints 0 to 100.
+    fn ledger_page(
+        page: &Page<CTransaction>,
+        stream: StreamPage<v2::ExecutedTransaction>,
+    ) -> LedgerPage<v2::ExecutedTransaction, CTransaction> {
+        ScanPlan::new(page, 0..=100)
+            .page(stream, transaction_key)
+            .expect("page minted")
     }
 
-    /// Forward page opened from an `after` cursor (`first: N, after: <cursor>`).
-    fn forward_page_after(limit: u64, after: CTransaction) -> Page<CTransaction> {
-        let limits = PageLimits {
-            default: limit as u32,
-            max: limit as u32,
-        };
-        Page::from_params(&limits, Some(limit), Some(after), None, None)
-            .expect("constructing forward Page with after")
+    fn connection(
+        page: &Page<CTransaction>,
+        stream: StreamPage<v2::ExecutedTransaction>,
+    ) -> StreamConnection<Transaction> {
+        build_grpc_connection(Scope::for_tests(), page, ledger_page(page, stream))
+            .expect("connection built")
     }
 
-    /// Backward page opened from a `before` cursor (`last: N, before: <cursor>`).
-    fn backward_page_before(limit: u64, before: CTransaction) -> Page<CTransaction> {
-        let limits = PageLimits {
-            default: limit as u32,
-            max: limit as u32,
-        };
-        Page::from_params(&limits, None, None, Some(limit), Some(before))
-            .expect("constructing backward Page with before")
+    /// The request `page` sends over checkpoints 0 to 100.
+    fn scan_request(page: &Page<CTransaction>) -> ScanRequest {
+        ScanPlan::new(page, 0..=100)
+            .request(page.limit_with_lookahead())
+            .expect("non-empty range")
     }
 
-    /// The checkpoint the preloaded transactions in these tests were streamed from. Distinct
-    /// from any cursor checkpoint supplied by clients so tests can tell minted cursors apart.
-    const STREAMED_CP: u64 = 42;
+    fn decode(cursor: &str) -> TransactionToken {
+        (*CTransaction::decode_cursor(cursor).expect("valid cursor")).clone()
+    }
 
-    /// Build a `ProcessedTransaction` with just enough content for `TransactionFilter::matches`
-    /// (sender + effects) and digest extraction.
-    fn preloaded_tx(tx_sequence_number: u64, sender: NativeSuiAddress) -> ProcessedTransaction {
+    /// The ledger bytes a GraphQL cursor carries.
+    fn ledger_bytes(cursor: &CTransaction) -> Option<Bytes> {
+        cursor.ledger_bytes().cloned()
+    }
+
+    /// A ledger cursor carrying `bytes`, at the transaction at `at`.
+    fn ledger_item(bytes: &'static [u8], at: TransactionKey) -> CTransaction {
+        TransactionToken::from_ledger(Bytes::from_static(bytes), Point::At(at))
+    }
+
+    /// The place of each edge, read back from its cursor.
+    fn edge_keys(conn: &StreamConnection<Transaction>) -> Vec<(u64, u64)> {
+        conn.edges
+            .iter()
+            .map(|edge| match decode(&edge.cursor).point() {
+                Point::At(key) => (key.checkpoint, key.transaction_index),
+                point => panic!("expected an item cursor, got {point:?}"),
+            })
+            .collect()
+    }
+
+    fn start_cursor(conn: &StreamConnection<Transaction>) -> CTransaction {
+        CTransaction::decode_cursor(
+            conn.page_info
+                .start_cursor
+                .as_deref()
+                .expect("start cursor"),
+        )
+        .expect("valid cursor")
+    }
+
+    fn end_cursor(conn: &StreamConnection<Transaction>) -> CTransaction {
+        CTransaction::decode_cursor(conn.page_info.end_cursor.as_deref().expect("end cursor"))
+            .expect("valid cursor")
+    }
+
+    /// A `ProcessedTransaction` with just enough content for `TransactionFilter::matches` (sender
+    /// and effects) and digest extraction.
+    fn preloaded_tx(sender: NativeSuiAddress) -> ProcessedTransaction {
         let pt = ProgrammableTransactionBuilder::new().finish();
         let data = TransactionData::new_programmable(sender, vec![random_object_ref()], pt, 1, 1);
         let contents = NativeTransactionContents::ExecutedTransaction(ExecutedTransactionData {
@@ -1023,74 +724,39 @@ mod tests {
         });
 
         ProcessedTransaction {
-            tx_sequence_number,
             contents: Arc::new(contents),
         }
     }
 
-    fn preloaded_txs(seqs: std::ops::Range<u64>) -> Vec<ProcessedTransaction> {
-        seqs.map(|seq| preloaded_tx(seq, NativeSuiAddress::ZERO))
+    /// `count` transactions held in memory, all from the same sender.
+    fn preloaded_txs(count: usize) -> Vec<ProcessedTransaction> {
+        (0..count)
+            .map(|_| preloaded_tx(NativeSuiAddress::ZERO))
             .collect()
     }
 
-    fn page_params_for_testing(
-        first: Option<u64>,
-        after: Option<CTransaction>,
-        last: Option<u64>,
-        before: Option<CTransaction>,
-    ) -> Page<CTransaction> {
-        let limits = PageLimits {
-            default: 10,
-            max: 100,
-        };
-        Page::from_params(&limits, first, after, last, before).expect("valid page")
-    }
-
-    fn primary_cursor(checkpoint: u64, position: u64) -> CTransaction {
-        TransactionToken::cursor(checkpoint, position)
-    }
-
-    /// Decode an edge cursor back into its `CursorToken`.
-    fn edge_token(cursor: &str) -> CursorToken {
-        let decoded = CTransaction::decode_cursor(cursor).expect("decodable edge cursor");
-        CursorToken::from(&*decoded)
-    }
-
-    fn edge_positions(conn: &StreamConnection<Transaction>) -> Vec<u64> {
-        conn.edges
-            .iter()
-            .map(|e| match edge_token(&e.cursor).position {
-                Position::Transactions { tx_seq, .. } => tx_seq,
-                position => panic!("expected transactions position, got {position:?}"),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn paginate_preloaded_mints_cursors() {
-        let txs = preloaded_txs(10..15);
-        let conn = Transaction::paginate_preloaded_transactions(
+    fn preloaded(
+        page: &Page<CTransaction>,
+        transactions: &[ProcessedTransaction],
+    ) -> Result<StreamConnection<Transaction>, RpcError> {
+        Transaction::paginate_preloaded_transactions(
             Scope::for_tests(),
             STREAMED_CP,
-            &txs,
-            &page_params_for_testing(Some(3), None, None, None),
+            transactions,
+            page,
             TransactionFilter::default(),
         )
-        .expect("paginated");
+    }
 
-        assert_eq!(edge_positions(&conn), [10, 11, 12]);
+    /// Transactions held in memory get item cursors at their place in the checkpoint.
+    #[test]
+    fn paginate_preloaded_mints_cursors() {
+        let txs = preloaded_txs(5);
+        let conn = preloaded(&page(Some(3), None, None, None), &txs).unwrap();
+
+        assert_eq!(edge_keys(&conn), [(42, 0), (42, 1), (42, 2)]);
         assert!(!conn.page_info.has_previous_page);
         assert!(conn.page_info.has_next_page);
-
-        for edge in &conn.edges {
-            let token = edge_token(&edge.cursor);
-            assert_eq!(token.kind, CursorKind::Item);
-            let Position::Transactions { checkpoint, .. } = token.position else {
-                panic!("expected transactions position, got {:?}", token.position);
-            };
-            assert_eq!(checkpoint, STREAMED_CP);
-        }
-
         assert_eq!(
             conn.page_info.start_cursor.as_deref(),
             Some(conn.edges[0].cursor.as_str())
@@ -1101,415 +767,612 @@ mod tests {
         );
     }
 
-    /// Resuming from a grpc cursor keys off the position only: the cursor's checkpoint is
-    /// deliberately wrong here, mimicking a cursor minted elsewhere.
+    /// In memory, a cursor is placed by its key.
     #[test]
-    fn paginate_preloaded_resumes_after_primary_cursor() {
-        let txs = preloaded_txs(10..15);
-        let conn = Transaction::paginate_preloaded_transactions(
-            Scope::for_tests(),
-            STREAMED_CP,
-            &txs,
-            &page_params_for_testing(Some(2), Some(primary_cursor(0, 11)), None, None),
-            TransactionFilter::default(),
-        )
-        .expect("paginated");
-
-        assert_eq!(edge_positions(&conn), [12, 13]);
+    fn paginate_preloaded_resumes_after_cursor() {
+        let txs = preloaded_txs(5);
+        let after = TransactionToken::at(key(STREAMED_CP, 1));
+        let conn = preloaded(&page(Some(2), Some(after), None, None), &txs).unwrap();
+        assert_eq!(edge_keys(&conn), [(42, 2), (42, 3)]);
         assert!(conn.page_info.has_previous_page);
         assert!(conn.page_info.has_next_page);
     }
 
-    /// `last: n` must return the tail of the matching set.
+    /// A ledger page boundary splits transactions held in memory at the position it sits at.
+    #[test]
+    fn paginate_preloaded_after_a_ledger_boundary() {
+        let txs = preloaded_txs(5);
+        let after = TransactionToken::from_ledger(
+            Bytes::from_static(b"w"),
+            Point::Before(key(STREAMED_CP, 2)),
+        );
+        let conn = preloaded(&page(Some(2), Some(after), None, None), &txs).unwrap();
+        assert_eq!(edge_keys(&conn), [(42, 2), (42, 3)]);
+        assert!(conn.page_info.has_previous_page);
+    }
+
+    /// A cursor in an earlier checkpoint puts the whole checkpoint after it.
+    #[test]
+    fn paginate_preloaded_after_an_earlier_checkpoint() {
+        let txs = preloaded_txs(3);
+        let after = TransactionToken::at(key(STREAMED_CP - 1, 7));
+        let conn = preloaded(&page(Some(10), Some(after), None, None), &txs).unwrap();
+        assert_eq!(edge_keys(&conn), [(42, 0), (42, 1), (42, 2)]);
+        assert!(!conn.page_info.has_previous_page);
+        assert!(!conn.page_info.has_next_page);
+    }
+
+    /// `last: n` returns the tail of the matching set.
     #[test]
     fn paginate_preloaded_backward_page_returns_tail() {
-        let txs = preloaded_txs(10..15);
-        let conn = Transaction::paginate_preloaded_transactions(
-            Scope::for_tests(),
-            STREAMED_CP,
-            &txs,
-            &page_params_for_testing(None, None, Some(2), None),
-            TransactionFilter::default(),
-        )
-        .expect("paginated");
-
-        assert_eq!(edge_positions(&conn), [13, 14]);
+        let txs = preloaded_txs(5);
+        let conn = preloaded(&page(None, None, Some(2), None), &txs).unwrap();
+        assert_eq!(edge_keys(&conn), [(42, 3), (42, 4)]);
         assert!(conn.page_info.has_previous_page);
         assert!(!conn.page_info.has_next_page);
     }
 
-    /// `last: n, before: <cursor>` must return the transactions immediately preceding the cursor.
+    /// `last: n, before: <cursor>` returns the transactions immediately preceding the cursor.
     #[test]
     fn paginate_preloaded_backward_page_before_cursor() {
-        let txs = preloaded_txs(10..17);
-        let conn = Transaction::paginate_preloaded_transactions(
-            Scope::for_tests(),
-            STREAMED_CP,
-            &txs,
-            &page_params_for_testing(None, None, Some(2), Some(primary_cursor(STREAMED_CP, 15))),
-            TransactionFilter::default(),
-        )
-        .expect("paginated");
-
-        assert_eq!(edge_positions(&conn), [13, 14]);
+        let txs = preloaded_txs(7);
+        let before = TransactionToken::at(key(STREAMED_CP, 5));
+        let conn = preloaded(&page(None, None, Some(2), Some(before)), &txs).unwrap();
+        assert_eq!(edge_keys(&conn), [(42, 3), (42, 4)]);
         assert!(conn.page_info.has_previous_page);
         assert!(conn.page_info.has_next_page);
     }
 
-    /// A `last: n` page over fewer matches than `n`: the tail-windowing is a no-op (pins the
-    /// `saturating_sub` underflow guard) and the underfilled page returns everything.
+    /// A `last: n` page over fewer matches than `n` returns everything.
     #[test]
     fn paginate_preloaded_backward_page_smaller_than_window() {
-        // Two transactions (10 and 11), requesting the last three.
-        let txs = preloaded_txs(10..12);
-        let conn = Transaction::paginate_preloaded_transactions(
-            Scope::for_tests(),
-            STREAMED_CP,
-            &txs,
-            &page_params_for_testing(None, None, Some(3), None),
-            TransactionFilter::default(),
-        )
-        .expect("paginated");
-
-        assert_eq!(edge_positions(&conn), [10, 11]);
+        let txs = preloaded_txs(2);
+        let conn = preloaded(&page(None, None, Some(3), None), &txs).unwrap();
+        assert_eq!(edge_keys(&conn), [(42, 0), (42, 1)]);
         assert!(!conn.page_info.has_previous_page);
         assert!(!conn.page_info.has_next_page);
     }
 
-    /// Empty connection surfaces cursors if provided by the streamed page.
+    /// A ledger cursor without a place in ledger order is not a valid cursor.
     #[test]
-    fn build_grpc_connection_empty_page_surfaces_boundary_cursors() {
-        let scope = Scope::for_tests();
-        let page = forward_page(10);
-        let result = StreamPage::<v2::ExecutedTransaction>::for_test(
-            Vec::new(),
-            Some(
-                CursorToken::boundary(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 10,
-                })
-                .encode(),
-            ),
-            Some(
-                CursorToken::boundary(Position::Transactions {
-                    checkpoint: 2,
-                    tx_seq: 20,
-                })
-                .encode(),
-            ),
-            None,
+    fn ledger_cursor_without_a_place_is_invalid() {
+        // Marker, `Transaction`, `Ledger`, the length-prefixed ledger bytes, then `None`.
+        let unplaced = Base64::encode([0x00, 0x00, 0x01, 0x01, 0xaa, 0x00]);
+        let error = CTransaction::decode_cursor(&unplaced).expect_err("rejected");
+        assert!(
+            error.to_string().contains("ledger cursor has no position"),
+            "{error}"
         );
+    }
 
-        let conn = build_grpc_connection(scope, &page, result).expect("connection built");
+    /// An empty page surfaces the stream's watermarks as its cursors, at the positions the ledger
+    /// reports for them.
+    #[test]
+    fn empty_page_surfaces_boundary_cursors() {
+        let page = page(Some(10), None, None, None);
+        let conn = connection(
+            &page,
+            stream(
+                vec![],
+                Some(boundary(b"w1", key(1, 0))),
+                Some(boundary(b"w2", key(3, 0))),
+                None,
+            ),
+        );
         assert!(conn.edges.is_empty());
         assert!(!conn.page_info.has_previous_page);
         assert!(conn.page_info.has_next_page);
 
-        // Both start and end cursors should be set on the connection
-        let start = conn.page_info.start_cursor.expect("start cursor set");
-        let end = conn.page_info.end_cursor.expect("end cursor set");
-        assert_ne!(start, end, "start and end cursors should be different");
+        let start = start_cursor(&conn);
+        assert_eq!(ledger_bytes(&start).as_deref(), Some(&b"w1"[..]));
+        assert_eq!(start.point(), Point::Before(key(1, 0)));
+
+        let end = end_cursor(&conn);
+        assert_eq!(ledger_bytes(&end).as_deref(), Some(&b"w2"[..]));
+        assert_eq!(end.point(), Point::Before(key(3, 0)));
     }
 
-    /// Order of cursors on connection should be swapped from streamed page.
+    /// Paginating from the back, the stream's first watermark is the page's end and its last one
+    /// the page's start.
     #[test]
-    fn build_grpc_connection_empty_page_backward_correct_cursors() {
-        let scope = Scope::for_tests();
-        let page = backward_page(10);
-        // Descending stream: the first watermark the stream reports is the high end.
-        let result = StreamPage::<v2::ExecutedTransaction>::for_test(
-            Vec::new(),
-            Some(
-                CursorToken::boundary(Position::Transactions {
-                    checkpoint: 2,
-                    tx_seq: 20,
-                })
-                .encode(),
+    fn empty_backward_page_swaps_boundary_cursors() {
+        let page = page(None, None, Some(10), None);
+        let conn = connection(
+            &page,
+            stream(
+                vec![],
+                Some(boundary(b"high", key(9, 0))),
+                Some(boundary(b"low", key(4, 0))),
+                None,
             ),
-            Some(
-                CursorToken::boundary(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 10,
-                })
-                .encode(),
-            ),
-            None,
         );
-
-        let conn = build_grpc_connection(scope, &page, result).expect("connection built");
         assert!(conn.edges.is_empty());
         assert!(conn.page_info.has_previous_page);
         assert!(!conn.page_info.has_next_page);
-
-        let start = conn.page_info.start_cursor.expect("start cursor set");
-        let end = conn.page_info.end_cursor.expect("end cursor set");
         assert_eq!(
-            start,
-            graphql_cursor(CursorToken::boundary(Position::Transactions {
-                checkpoint: 1,
-                tx_seq: 10,
-            }))
+            ledger_bytes(&start_cursor(&conn)).as_deref(),
+            Some(&b"low"[..])
         );
         assert_eq!(
-            end,
-            graphql_cursor(CursorToken::boundary(Position::Transactions {
-                checkpoint: 2,
-                tx_seq: 20,
-            }))
+            ledger_bytes(&end_cursor(&conn)).as_deref(),
+            Some(&b"high"[..])
         );
     }
 
+    /// A page without watermarks anchors its cursors on its first and last edges.
     #[test]
-    fn build_grpc_connection_non_empty_page_uses_edge_cursors() {
-        let scope = Scope::for_tests();
-        let page = forward_page(10);
-        let result = StreamPage::<v2::ExecutedTransaction>::for_test(
-            vec![
-                tx_item(CursorToken::item(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 1,
-                })),
-                tx_item(CursorToken::item(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 2,
-                })),
-                tx_item(CursorToken::item(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 3,
-                })),
-            ],
-            None,
-            None,
-            Some(v2::QueryEndReason::CheckpointBound),
+    fn non_empty_page_uses_edge_cursors() {
+        let page = page(Some(10), None, None, None);
+        let items = vec![
+            tx_item(b"i0", key(1, 0)),
+            tx_item(b"i1", key(1, 1)),
+            tx_item(b"i2", key(1, 2)),
+        ];
+        let conn = connection(&page, stream(items, None, None, Some(End::CheckpointBound)));
+        assert_eq!(edge_keys(&conn), [(1, 0), (1, 1), (1, 2)]);
+        // `CheckpointBound` means the range was exhausted: no forward continuation.
+        assert!(!conn.page_info.has_next_page);
+        assert_eq!(
+            conn.page_info.start_cursor.as_deref(),
+            Some(conn.edges[0].cursor.as_str())
         );
+        assert_eq!(
+            conn.page_info.end_cursor.as_deref(),
+            Some(conn.edges[2].cursor.as_str())
+        );
+        assert_eq!(
+            ledger_bytes(&end_cursor(&conn)).as_deref(),
+            Some(&b"i2"[..])
+        );
+    }
 
-        let conn = build_grpc_connection(scope, &page, result).expect("connection built");
+    /// A server that capped the requested limit at its own maximum ends a full page at
+    /// `ItemLimit` without returning the lookahead item, so more data may still exist.
+    #[test]
+    fn capped_item_limit_signals_more() {
+        let page = page(Some(3), None, None, None);
+        let items = vec![
+            tx_item(b"i0", key(1, 0)),
+            tx_item(b"i1", key(1, 1)),
+            tx_item(b"i2", key(1, 2)),
+        ];
+        let conn = connection(&page, stream(items, None, None, Some(End::ItemLimit)));
         assert_eq!(conn.edges.len(), 3);
-        // `CheckpointBound` means the range was exhausted — no forward continuation.
+        assert!(conn.page_info.has_next_page);
+    }
+
+    /// The lookahead item proves that a further page exists. It is dropped, and the page ends on
+    /// the last kept item so that resuming from `endCursor` returns the dropped item next.
+    #[test]
+    fn forward_lookahead_item_dropped() {
+        let page = page(Some(2), None, None, None);
+        let items = vec![
+            tx_item(b"i0", key(1, 0)),
+            tx_item(b"i1", key(1, 1)),
+            tx_item(b"i2", key(1, 2)),
+        ];
+        let conn = connection(&page, stream(items, None, None, Some(End::ItemLimit)));
+        assert_eq!(edge_keys(&conn), [(1, 0), (1, 1)]);
+        assert!(!conn.page_info.has_previous_page);
+        assert!(conn.page_info.has_next_page);
+        assert_eq!(
+            ledger_bytes(&start_cursor(&conn)).as_deref(),
+            Some(&b"i0"[..])
+        );
+        assert_eq!(
+            ledger_bytes(&end_cursor(&conn)).as_deref(),
+            Some(&b"i1"[..])
+        );
+    }
+
+    /// Paginating from the back, the lookahead item is the lowest one (the last the descending
+    /// stream emitted), and the page starts on the lowest kept item.
+    #[test]
+    fn backward_lookahead_item_dropped() {
+        let page = page(None, None, Some(2), None);
+        let items = vec![
+            tx_item(b"i2", key(1, 2)),
+            tx_item(b"i1", key(1, 1)),
+            tx_item(b"i0", key(1, 0)),
+        ];
+        let conn = connection(&page, stream(items, None, None, Some(End::ItemLimit)));
+        assert_eq!(edge_keys(&conn), [(1, 1), (1, 2)]);
+        assert!(conn.page_info.has_previous_page);
+        assert!(!conn.page_info.has_next_page);
+        assert_eq!(
+            ledger_bytes(&start_cursor(&conn)).as_deref(),
+            Some(&b"i1"[..])
+        );
+        assert_eq!(
+            ledger_bytes(&end_cursor(&conn)).as_deref(),
+            Some(&b"i2"[..])
+        );
+    }
+
+    /// A descending scan bounded by `after` closes with a boundary past it. The page starts on its
+    /// lowest item, so paging backwards from `startCursor` returns the `after` item.
+    #[test]
+    fn backward_cursor_bound_starts_on_last_item() {
+        let page = page(None, Some(ledger_item(b"i0", key(1, 0))), Some(2), None);
+        let items = vec![tx_item(b"i2", key(1, 2)), tx_item(b"i1", key(1, 1))];
+        let conn = connection(
+            &page,
+            stream(
+                items,
+                None,
+                Some(boundary(b"b", key(1, 1))),
+                Some(End::CursorBound),
+            ),
+        );
+        assert_eq!(edge_keys(&conn), [(1, 1), (1, 2)]);
+        assert_eq!(
+            conn.page_info.start_cursor.as_deref(),
+            Some(conn.edges[0].cursor.as_str())
+        );
+    }
+
+    /// Watermarks around the items become the page's cursors.
+    #[test]
+    fn non_empty_page_and_watermarks() {
+        let page = page(Some(3), None, None, None);
+        let items = vec![tx_item(b"i0", key(1, 0)), tx_item(b"i1", key(1, 1))];
+        let conn = connection(
+            &page,
+            stream(
+                items,
+                Some(boundary(b"w0", key(1, 0))),
+                Some(boundary(b"w2", key(1, 2))),
+                None,
+            ),
+        );
+        assert_eq!(conn.edges.len(), 2);
+        assert!(conn.page_info.has_next_page);
+        assert_eq!(
+            ledger_bytes(&start_cursor(&conn)).as_deref(),
+            Some(&b"w0"[..])
+        );
+        assert_eq!(
+            ledger_bytes(&end_cursor(&conn)).as_deref(),
+            Some(&b"w2"[..])
+        );
+    }
+
+    /// A page whose last frame has no item, partway through a checkpoint (a scan limit), ends
+    /// exactly at the position the ledger reports for that frame, in either direction.
+    #[test]
+    fn page_ending_on_a_boundary_mid_checkpoint_ends_at_its_position() {
+        let forward = page(Some(10), None, None, None);
+        let items = vec![tx_item(b"i0", key(3, 4))];
+        let result = ledger_page(
+            &forward,
+            stream(
+                items,
+                None,
+                Some(boundary(b"w", key(3, 9))),
+                Some(End::ScanLimit),
+            ),
+        );
+        let end = result.last_cursor.expect("resume cursor");
+        assert_eq!(ledger_bytes(&end).as_deref(), Some(&b"w"[..]));
+        assert_eq!(end.point(), Point::Before(key(3, 9)));
+
+        // The next page starts at that position, with the frame's bytes in `after`.
+        let next = scan_request(&page(Some(10), Some(end), None, None));
+        assert_eq!(next.options.after.as_deref(), Some(&b"w"[..]));
+        assert_eq!(next.start, fields(3, Some(9), None));
+
+        let backward = page(None, None, Some(10), None);
+        let items = vec![tx_item(b"i0", key(7, 5))];
+        let result = ledger_page(
+            &backward,
+            stream(
+                items,
+                None,
+                Some(boundary(b"w", key(7, 2))),
+                Some(End::ScanLimit),
+            ),
+        );
+        let end = result.last_cursor.expect("resume cursor");
+        assert_eq!(end.point(), Point::Before(key(7, 2)));
+
+        // The previous page ends at that position, with the frame's bytes in `before`.
+        let previous = scan_request(&page(None, None, Some(10), Some(end)));
+        assert_eq!(previous.options.before.as_deref(), Some(&b"w"[..]));
+        assert_eq!(previous.end, fields(8, Some(2), None));
+    }
+
+    /// A descending page is reversed into ascending edges.
+    #[test]
+    fn descending_page_reverses_to_ascending_edges() {
+        let page = page(None, None, Some(10), None);
+        let items = vec![
+            tx_item(b"i2", key(1, 2)),
+            tx_item(b"i1", key(1, 1)),
+            tx_item(b"i0", key(1, 0)),
+        ];
+        let conn = connection(&page, stream(items, None, None, Some(End::CheckpointBound)));
+        assert_eq!(edge_keys(&conn), [(1, 0), (1, 1), (1, 2)]);
+        assert_eq!(
+            ledger_bytes(&start_cursor(&conn)).as_deref(),
+            Some(&b"i0"[..])
+        );
+        assert_eq!(
+            ledger_bytes(&end_cursor(&conn)).as_deref(),
+            Some(&b"i2"[..])
+        );
+    }
+
+    /// A forward page opened from an `after` cursor reports `hasPreviousPage`, and a backward page
+    /// opened from a `before` cursor reports `hasNextPage`, even when the stream reports no more.
+    #[test]
+    fn request_cursor_signals_the_page_behind_it() {
+        let forward = page(Some(10), Some(TransactionToken::at(key(1, 0))), None, None);
+        let items = vec![tx_item(b"i1", key(1, 1))];
+        let conn = connection(
+            &forward,
+            stream(items, None, None, Some(End::CheckpointBound)),
+        );
+        assert!(conn.page_info.has_previous_page);
         assert!(!conn.page_info.has_next_page);
 
-        let start = conn.page_info.start_cursor.expect("start set");
-        let end = conn.page_info.end_cursor.expect("end set");
-        assert_eq!(
-            start, conn.edges[0].cursor,
-            "non-empty page should anchor start_cursor on first edge, not stream watermark"
+        let backward = page(None, None, Some(10), Some(TransactionToken::at(key(1, 3))));
+        let items = vec![tx_item(b"i2", key(1, 2)), tx_item(b"i1", key(1, 1))];
+        let conn = connection(
+            &backward,
+            stream(items, None, None, Some(End::CheckpointBound)),
         );
-        assert_eq!(
-            end, conn.edges[2].cursor,
-            "non-empty page should anchor end_cursor on last edge, not stream watermark"
-        );
+        assert!(conn.page_info.has_next_page);
+        assert!(!conn.page_info.has_previous_page);
     }
 
+    /// A cursor with no ledger bytes (minted from data GraphQL holds) starts the scan at its place:
+    /// at its checkpoint, from the position after it. The page's resume cursor is its last item, so
+    /// the next page sends that item's ledger bytes and starts after it.
     #[test]
-    fn build_grpc_connection_full_page_at_item_limit_signals_more() {
-        let scope = Scope::for_tests();
-        let page = forward_page(3);
-        let result = StreamPage::<v2::ExecutedTransaction>::for_test(
-            vec![
-                tx_item(CursorToken::item(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 1,
-                })),
-                tx_item(CursorToken::item(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 2,
-                })),
-                tx_item(CursorToken::item(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 3,
-                })),
-            ],
-            None,
-            None,
-            Some(v2::QueryEndReason::ItemLimit),
-        );
+    fn point_cursor_starts_the_scan_after_itself() {
+        let first = page(Some(10), Some(TransactionToken::at(key(5, 1))), None, None);
+        let request = scan_request(&first);
+        assert_eq!(request.options.after, None);
+        assert_eq!(request.start, fields(5, Some(2), None));
+        assert_eq!(request.end, fields(101, None, None));
 
-        let conn = build_grpc_connection(scope, &page, result).expect("connection built");
-        assert_eq!(conn.edges.len(), 3);
-        assert!(
-            conn.page_info.has_next_page,
-            "full page + ItemLimit must report hasNextPage: true (has_more() is true)"
-        );
+        let items = vec![tx_item(b"i2", key(5, 2))];
+        let result = ledger_page(&first, stream(items, None, None, Some(End::ItemLimit)));
+        let resume = result.last_cursor.expect("resume cursor");
+        assert_eq!(ledger_bytes(&resume).as_deref(), Some(&b"i2"[..]));
+        assert_eq!(resume.point(), Point::At(key(5, 2)));
+
+        let second = scan_request(&page(Some(10), Some(resume), None, None));
+        assert_eq!(second.options.after.as_deref(), Some(&b"i2"[..]));
+        assert_eq!(second.start, fields(5, Some(3), None));
     }
 
-    /// If watermark cursors and non-empty, expect watermark cursors on the connection.
+    /// Paging forward with a `before` cursor, the scan ends at the cursor: within its checkpoint,
+    /// at the position of the cursor itself. Reaching it ends the page on its last item, with more
+    /// to come.
     #[test]
-    fn build_grpc_connection_non_empty_page_and_wm() {
-        let scope = Scope::for_tests();
-        let page = forward_page(3);
-        let result = StreamPage::<v2::ExecutedTransaction>::for_test(
-            vec![
-                tx_item(CursorToken::item(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 1,
-                })),
-                tx_item(CursorToken::item(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 2,
-                })),
-                tx_item(CursorToken::item(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 3,
-                })),
-            ],
-            Some(
-                CursorToken::boundary(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 0,
-                })
-                .encode(),
+    fn point_cursor_before_ends_the_page() {
+        let bounded = page(Some(10), None, None, Some(TransactionToken::at(key(5, 1))));
+        let request = scan_request(&bounded);
+        assert_eq!(request.end, fields(6, Some(1), None));
+
+        let items = vec![tx_item(b"i0", key(5, 0))];
+        let conn = connection(
+            &bounded,
+            stream(items, None, None, Some(End::CheckpointBound)),
+        );
+        assert_eq!(edge_keys(&conn), [(5, 0)]);
+        assert!(conn.page_info.has_next_page);
+        assert_eq!(
+            conn.page_info.end_cursor.as_deref(),
+            Some(conn.edges[0].cursor.as_str())
+        );
+
+        // A cursor at a checkpoint's start bounds the scan before that checkpoint.
+        let at_start = page(
+            Some(10),
+            None,
+            None,
+            Some(TransactionToken::checkpoint_start(5)),
+        );
+        assert_eq!(scan_request(&at_start).end, fields(5, None, None));
+    }
+
+    /// A ledger server that stops at the far cursor's position, inside the last checkpoint of the
+    /// page's range, has reached the far cursor, not the end of the data: the page ends on its last
+    /// item, with more to come.
+    #[test]
+    fn stopping_at_the_far_position_reaches_the_far_cursor() {
+        let bounded = page(Some(10), None, None, Some(TransactionToken::at(key(5, 1))));
+        let plan = ScanPlan::new(&bounded, 0..=5);
+        let request = plan.request(bounded.limit_with_lookahead()).unwrap();
+        assert_eq!(request.end, fields(6, Some(1), None));
+
+        let items = vec![tx_item(b"i0", key(5, 0))];
+        let stream = stream(items, None, None, Some(End::CheckpointBound));
+        let result = plan.page(stream, transaction_key).unwrap();
+        let conn = build_grpc_connection(Scope::for_tests(), &bounded, result).unwrap();
+        assert_eq!(edge_keys(&conn), [(5, 0)]);
+        assert!(conn.page_info.has_next_page);
+    }
+
+    /// A cursor's position is sent when it lies within the page's checkpoint range. When a
+    /// checkpoint filter already bounds the range past the cursor, the request starts or ends at
+    /// the range's edge instead.
+    #[test]
+    fn positions_are_clamped_to_the_checkpoint_range() {
+        let request = |page: &Page<CTransaction>, cp_bounds| {
+            ScanPlan::new(page, cp_bounds)
+                .request(page.limit_with_lookahead())
+                .unwrap()
+        };
+
+        let after = page(Some(10), Some(TransactionToken::at(key(5, 1))), None, None);
+        assert_eq!(request(&after, 5..=100).start, fields(5, Some(2), None));
+        assert_eq!(request(&after, 7..=100).start, fields(7, None, None));
+
+        let before = page(None, None, Some(10), Some(TransactionToken::at(key(5, 1))));
+        assert_eq!(request(&before, 0..=5).end, fields(6, Some(1), None));
+        assert_eq!(request(&before, 0..=3).end, fields(4, None, None));
+    }
+
+    /// Cursors whose places cross leave nothing between them, whether or not they carry ledger
+    /// bytes. The page ends empty without a request, as an exhausted window: no further page
+    /// either way.
+    #[tokio::test]
+    async fn crossed_cursors_end_the_page() {
+        let no_request = |_| async { Err(anyhow::anyhow!("an empty range needs no request")) };
+        let crossed_points = page(
+            Some(10),
+            Some(TransactionToken::at(key(2, 0))),
+            None,
+            Some(TransactionToken::at(key(1, 1))),
+        );
+        let crossed_ledger = page(
+            Some(10),
+            Some(ledger_item(b"i3", key(2, 0))),
+            None,
+            Some(ledger_item(b"i1", key(1, 1))),
+        );
+
+        for crossed in [crossed_points, crossed_ledger] {
+            let result = scan(
+                &crossed,
+                0..=100,
+                crossed.limit_with_lookahead(),
+                transaction_key,
+                no_request,
+            )
+            .await
+            .unwrap();
+            let conn = build_grpc_connection(Scope::for_tests(), &crossed, result).unwrap();
+            assert!(conn.edges.is_empty());
+            assert!(!conn.page_info.has_previous_page);
+            assert!(!conn.page_info.has_next_page);
+        }
+    }
+
+    /// A cursor whose place is past the page's range (as a subscription's cursor can be ahead of
+    /// the checkpoint a query views) ends the page empty without a request: no further page, and a
+    /// resume cursor at the cursor's own place, to poll from.
+    #[tokio::test]
+    async fn cursor_past_the_range_resumes_at_itself() {
+        let no_request = |_| async { Err(anyhow::anyhow!("an empty range needs no request")) };
+        let ahead = key(150, 2);
+        let behind = key(10, 1);
+        let cases = [
+            (
+                page(Some(10), Some(TransactionToken::at(ahead)), None, None),
+                Point::At(ahead).gap_after(),
             ),
-            Some(
-                CursorToken::boundary(Position::Transactions {
-                    checkpoint: 2,
-                    tx_seq: 4,
-                })
-                .encode(),
+            (
+                page(None, None, Some(10), Some(TransactionToken::at(behind))),
+                Point::At(behind).gap_before(),
             ),
-            None,
-        );
-
-        let conn = build_grpc_connection(scope, &page, result).expect("connection built");
-        assert_eq!(conn.edges.len(), 3);
-        assert!(conn.page_info.has_next_page,);
-        let start = conn.page_info.start_cursor.expect("start cursor set");
-        let end = conn.page_info.end_cursor.expect("end cursor set");
-        assert_eq!(
-            start,
-            graphql_cursor(CursorToken::boundary(Position::Transactions {
-                checkpoint: 1,
-                tx_seq: 0,
-            }))
-        );
-        assert_eq!(
-            end,
-            graphql_cursor(CursorToken::boundary(Position::Transactions {
-                checkpoint: 2,
-                tx_seq: 4,
-            }))
-        );
+        ];
+        for (page, place) in cases {
+            let limit = page.limit_with_lookahead();
+            let result = scan(&page, 50..=100, limit, transaction_key, no_request)
+                .await
+                .unwrap();
+            let conn = build_grpc_connection(Scope::for_tests(), &page, result).unwrap();
+            assert!(conn.edges.is_empty());
+            let (more, resume) = if page.is_from_front() {
+                (conn.page_info.has_next_page, end_cursor(&conn))
+            } else {
+                (conn.page_info.has_previous_page, start_cursor(&conn))
+            };
+            assert!(!more);
+            assert_eq!(ledger_bytes(&resume), None);
+            assert_eq!(resume.point(), place);
+        }
     }
 
+    /// Between two cursors, an empty page that stopped at the far cursor has read the whole window:
+    /// it reports no further page and no cursors, in either direction. The far cursor is reached
+    /// at its ledger bytes (`CursorBound`) or at its position (`CheckpointBound`).
     #[test]
-    fn build_grpc_connection_descending_page_reverses_to_ascending_edges() {
-        let scope = Scope::for_tests();
-        let page = backward_page(10);
-        // Descending stream order: positions 3, 2, 1 (highest position first).
-        let result = StreamPage::<v2::ExecutedTransaction>::for_test(
-            vec![
-                tx_item(CursorToken::item(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 3,
-                })),
-                tx_item(CursorToken::item(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 2,
-                })),
-                tx_item(CursorToken::item(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 1,
-                })),
-            ],
-            None,
-            None,
-            Some(v2::QueryEndReason::CheckpointBound),
-        );
+    fn empty_page_between_cursors_ends() {
+        let mut cases = vec![];
+        for (first, last) in [(Some(2), None), (None, Some(2))] {
+            for end in [End::CursorBound, End::CheckpointBound] {
+                let window = page(
+                    first,
+                    Some(ledger_item(b"i2", key(1, 2))),
+                    last,
+                    Some(ledger_item(b"i5", key(1, 5))),
+                );
+                let stream = stream(
+                    vec![],
+                    Some(boundary(b"w", key(1, 3))),
+                    Some(boundary(b"w", key(1, 3))),
+                    Some(end),
+                );
+                cases.push((window, stream));
+            }
+        }
 
-        let conn = build_grpc_connection(scope, &page, result).expect("connection built");
-        assert_eq!(conn.edges.len(), 3);
-        // After reversal, the *first* edge corresponds to the *lowest* position from the
-        // stream — i.e. the last item the stream emitted (position 1).
-        let start = conn.page_info.start_cursor.expect("start set");
-        let end = conn.page_info.end_cursor.expect("end set");
-        assert_eq!(
-            start, conn.edges[0].cursor,
-            "descending page's start_cursor anchors on the first ascending edge after reversal"
+        // Between two places the ledger never saw, the page ends at the far position.
+        let point_window = page(
+            Some(10),
+            Some(TransactionToken::at(key(1, 2))),
+            None,
+            Some(TransactionToken::at(key(1, 5))),
         );
-        assert_eq!(
-            start,
-            graphql_cursor(CursorToken::item(Position::Transactions {
-                checkpoint: 1,
-                tx_seq: 1,
-            }))
-        );
-        assert_eq!(
-            end, conn.edges[2].cursor,
-            "descending page's end_cursor anchors on the last ascending edge after reversal"
-        );
-        assert_eq!(
-            end,
-            graphql_cursor(CursorToken::item(Position::Transactions {
-                checkpoint: 1,
-                tx_seq: 3,
-            }))
-        );
+        cases.push((
+            point_window,
+            stream(vec![], None, None, Some(End::CheckpointBound)),
+        ));
+
+        for (page, stream) in cases {
+            let conn = connection(&page, stream);
+            assert!(conn.edges.is_empty());
+            assert!(!conn.page_info.has_previous_page);
+            assert!(!conn.page_info.has_next_page);
+            assert_eq!(conn.page_info.start_cursor, None);
+            assert_eq!(conn.page_info.end_cursor, None);
+        }
     }
 
-    /// A forward page opened from an `after` cursor reports `hasPreviousPage: true`
-    /// (`page.after().is_some()`). `CheckpointBound` makes `has_more()` false, so the only source
-    /// of a `true` flag is the input cursor — not the stream.
+    /// An empty page that stopped short of the far cursor, or that only one cursor bounds, still
+    /// reports a further page and resumes from the server's boundary.
     #[test]
-    fn build_grpc_connection_forward_after_signals_previous_page() {
-        let scope = Scope::for_tests();
-        let page = forward_page_after(10, primary_cursor(1, 0));
-        let result = StreamPage::<v2::ExecutedTransaction>::for_test(
-            vec![
-                tx_item(CursorToken::item(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 1,
-                })),
-                tx_item(CursorToken::item(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 2,
-                })),
-            ],
-            None,
-            None,
-            Some(v2::QueryEndReason::CheckpointBound),
-        );
-
-        let conn = build_grpc_connection(scope, &page, result).expect("connection built");
-        assert!(
-            conn.page_info.has_previous_page,
-            "after cursor set → hasPreviousPage"
-        );
-        assert!(
-            !conn.page_info.has_next_page,
-            "CheckpointBound → no hasNextPage"
-        );
-    }
-
-    /// A backward page opened from a `before` cursor reports `hasNextPage: true`
-    /// (`page.before().is_some()`). `CheckpointBound` makes `has_more()` false, so the only source
-    /// of a `true` flag is the input cursor — not the stream.
-    #[test]
-    fn build_grpc_connection_backward_before_signals_next_page() {
-        let scope = Scope::for_tests();
-        let page = backward_page_before(10, primary_cursor(1, 3));
-        let result = StreamPage::<v2::ExecutedTransaction>::for_test(
-            vec![
-                tx_item(CursorToken::item(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 2,
-                })),
-                tx_item(CursorToken::item(Position::Transactions {
-                    checkpoint: 1,
-                    tx_seq: 1,
-                })),
-            ],
-            None,
-            None,
-            Some(v2::QueryEndReason::CheckpointBound),
-        );
-
-        let conn = build_grpc_connection(scope, &page, result).expect("connection built");
-        assert!(
-            conn.page_info.has_next_page,
-            "before cursor set → hasNextPage"
-        );
-        assert!(
-            !conn.page_info.has_previous_page,
-            "CheckpointBound → no hasPreviousPage"
-        );
+    fn empty_page_not_between_cursors_signals_more() {
+        let cases = [
+            (
+                page(
+                    Some(2),
+                    Some(ledger_item(b"i0", key(1, 0))),
+                    None,
+                    Some(ledger_item(b"i9", key(1, 9))),
+                ),
+                End::ScanLimit,
+            ),
+            (
+                page(None, Some(ledger_item(b"i2", key(1, 2))), Some(2), None),
+                End::CursorBound,
+            ),
+        ];
+        for (page, reason) in cases {
+            let conn = connection(
+                &page,
+                stream(
+                    vec![],
+                    Some(boundary(b"w", key(1, 5))),
+                    Some(boundary(b"w", key(1, 5))),
+                    Some(reason),
+                ),
+            );
+            let more = if page.is_from_front() {
+                conn.page_info.has_next_page
+            } else {
+                conn.page_info.has_previous_page
+            };
+            assert!(more, "{reason:?}");
+            assert_eq!(
+                ledger_bytes(&end_cursor(&conn)),
+                Some(Bytes::from_static(b"w"))
+            );
+        }
     }
 }

@@ -56,8 +56,8 @@
 //!   forced catch-up pass and periodic compaction provide those sweeps.
 //!
 //! The live-set-bounded indexes (`object_by_owner`, `object_by_type`,
-//! `balance`, `package_versions`) and the tiny `epochs` CF are never
-//! pruned.
+//! `balance`, `package_versions` and its checkpoint-ordered projection
+//! `packages_by_checkpoint`) and the tiny `epochs` CF are never pruned.
 //!
 //! # Floor, retention, and safety
 //!
@@ -258,9 +258,9 @@ impl RetractionCursors {
 /// fallback-safe delete shape.
 /// Coalescing keeps only the greatest checkpoint per object: its rows below that
 /// checkpoint are the union of every narrower retraction's rows, so one widest
-/// retraction subsumes them all. On an equal checkpoint, the `removed` flags are
-/// ORed: if any same-checkpoint retraction removed the object, the row at that
-/// checkpoint must be dropped.
+/// retraction subsumes them all. On an equal checkpoint, `removed` tracks whether
+/// the object is removed at the end of that checkpoint, so effects must be
+/// recorded in transaction order: a removal sets it and a later write clears it.
 #[derive(Default)]
 struct Retractions(HashMap<ObjectID, (u64, bool)>);
 
@@ -277,6 +277,15 @@ impl Retractions {
                 }
             })
             .or_insert((cp, removed));
+    }
+
+    /// Records that `id` was written in `cp`, undoing an earlier removal in `cp`.
+    fn record_written(&mut self, id: ObjectID, cp: u64) {
+        if let Some((recorded_cp, recorded_removed)) = self.0.get_mut(&id)
+            && *recorded_cp == cp
+        {
+            *recorded_removed = false;
+        }
     }
 
     fn stage(
@@ -510,6 +519,9 @@ fn prune_chunk(
                 retractions.record(id, seq, true);
                 objects_deleted += 1;
             }
+            for (oref, _, _) in effects.all_changed_objects() {
+                retractions.record_written(oref.0, seq);
+            }
             batch.delete(
                 &schema.tx_seq_by_digest,
                 &tx_seq_by_digest::Key(*effects.transaction_digest()),
@@ -595,12 +607,11 @@ fn prune_chunk(
 /// structure, and the cost is one entry per deleted row and a bounded prefix
 /// scan on the delete path.
 ///
-/// Once the floor advances past `cp`, the entry at `cp` (or a newer one) is the
-/// floor a checkpoint-pinned read resolves to, so the older entries can never
-/// be the answer again. Because the chunk only prunes checkpoints below the new
-/// floor, `cp` is itself below the floor, so the kept entry is never the answer
-/// to an in-range read either; it survives only until its own superseding
-/// transaction is pruned in a later chunk.
+/// Once the floor advances past `cp`, the entry at `cp` (or a newer one) is what
+/// a checkpoint-pinned read at or above `cp` resolves to, so the older entries
+/// can never be the answer again. The kept entry answers reads from `cp`, whose
+/// end state pruning through `cp` leaves intact, until the object next changes,
+/// and survives until that change is pruned in a later chunk.
 ///
 /// The entry *at* `cp` is kept for a supersession (it is the object's final
 /// live version in `cp`). When `removed` is set, the object was deleted or
@@ -659,14 +670,15 @@ fn retract_object_version_by_checkpoint(
 ///   checkpoint it was pruned from, and repeated retractions for one object
 ///   are coalesced to the greatest checkpoint, so a superseded object keeps
 ///   only its supersession-checkpoint row — the anchor a point-in-time read at
-///   the floor resolves to — and a removed object drops its rows (a later
-///   wrap/unwrap re-creation at or above the floor survives).
+///   the floor resolves to — and a removed object drops its rows (a
+///   re-creation later in the same checkpoint, or at or above the floor,
+///   survives). `effects` must be in transaction order within a checkpoint.
 /// - `transaction_bitmap` / `event_bitmap` — evicted by advancing the
 ///   database-local `tx_seq` floor so their compaction filters drop
 ///   fully-pruned buckets during periodic compaction.
 ///
-/// The live cohort, `package_versions`, and the tiny `epochs` CF are
-/// never pruned.
+/// The live cohort, `package_versions`, `packages_by_checkpoint`, and
+/// the tiny `epochs` CF are never pruned.
 ///
 /// `pruned_checkpoint_watermark` is the highest checkpoint the
 /// perpetual store has pruned (inclusive); `pruned_tx_seq_exclusive` is
@@ -724,13 +736,17 @@ pub fn prune_history_cohort(
     // pruned from, and repeated retractions for one object are coalesced to the
     // greatest checkpoint, so the retraction keeps each object's anchor at its
     // true latest supersession checkpoint and drops the older ones; a removed
-    // object drops its tombstone too.
+    // object drops its tombstone too, unless a later transaction in the same
+    // checkpoint writes it again.
     for (checkpoint, effects) in effects {
         for (id, _version) in effects.modified_at_versions() {
             retractions.record(id, *checkpoint, false);
         }
         for (id, _version) in effects.all_tombstones() {
             retractions.record(id, *checkpoint, true);
+        }
+        for (oref, _, _) in effects.all_changed_objects() {
+            retractions.record_written(oref.0, *checkpoint);
         }
     }
     retractions.stage(&mut batch, schema, retraction_cursors)?;
@@ -995,6 +1011,67 @@ mod tests {
         batch.commit().unwrap();
     }
 
+    /// Stage the `Change` rows the `object_version_by_checkpoint` pipeline
+    /// produces for `checkpoint`.
+    async fn seed_object_version_by_checkpoint(
+        db: &Db,
+        schema: &RpcStoreSchema,
+        checkpoint: &Arc<sui_types::full_checkpoint_content::Checkpoint>,
+    ) {
+        use crate::indexer::object_version_by_checkpoint::ObjectVersionByCheckpoint;
+        use crate::indexer::object_version_by_checkpoint::Row;
+
+        let mut batch = db.batch();
+        for row in ObjectVersionByCheckpoint::default()
+            .process(checkpoint)
+            .await
+            .unwrap()
+        {
+            let Row::Change {
+                id,
+                checkpoint,
+                version,
+            } = row
+            else {
+                continue;
+            };
+            let (k, v) = object_version_by_checkpoint::store(id, checkpoint, version);
+            batch
+                .put(&schema.object_version_by_checkpoint, &k, &v)
+                .unwrap();
+        }
+        batch.commit().unwrap();
+    }
+
+    /// cp0 creates obj0 and obj1. In cp1, separate transactions delete then
+    /// re-create obj0, and wrap then unwrap obj1, so both are live at its end.
+    fn removed_and_recreated_checkpoints() -> (
+        Arc<sui_types::full_checkpoint_content::Checkpoint>,
+        Arc<sui_types::full_checkpoint_content::Checkpoint>,
+    ) {
+        let mut builder = TestCheckpointBuilder::new(0)
+            .start_transaction(0)
+            .create_owned_object(0)
+            .create_owned_object(1)
+            .finish_transaction();
+        let cp0 = Arc::new(builder.build_checkpoint());
+        builder = builder
+            .start_transaction(0)
+            .delete_object(0)
+            .finish_transaction()
+            .start_transaction(0)
+            .create_owned_object(0)
+            .finish_transaction()
+            .start_transaction(0)
+            .wrap_object(1)
+            .finish_transaction()
+            .start_transaction(0)
+            .unwrap_object(1)
+            .finish_transaction();
+        let cp1 = Arc::new(builder.build_checkpoint());
+        (cp0, cp1)
+    }
+
     fn seed_checkpoint_versions(
         db: &Db,
         schema: &RpcStoreSchema,
@@ -1061,6 +1138,54 @@ mod tests {
             schema.get_object_version_at_checkpoint(obj, 2).unwrap(),
             None,
             "same-checkpoint removals must drop the checkpoint row",
+        );
+    }
+
+    #[test]
+    fn retractions_write_after_removal_keeps_checkpoint_row() {
+        let (_dir, db, schema) = fresh_db();
+        let obj = TestCheckpointBuilder::derive_object_id(0);
+        seed_checkpoint_versions(&db, &schema, obj, &[(0, 1), (2, 3)]);
+
+        let mut retractions = Retractions::default();
+        retractions.record(obj, 2, false);
+        retractions.record(obj, 2, true);
+        retractions.record_written(obj, 2);
+        let mut batch = db.batch();
+        retractions
+            .stage(&mut batch, &schema, &RetractionCursors::default())
+            .unwrap();
+        batch.commit().unwrap();
+
+        assert_eq!(
+            schema.get_object_version_at_checkpoint(obj, 0).unwrap(),
+            None,
+        );
+        assert_eq!(
+            schema.get_object_version_at_checkpoint(obj, 2).unwrap(),
+            Some(sui_types::base_types::SequenceNumber::from_u64(3)),
+            "a write after a same-checkpoint removal must keep the checkpoint row",
+        );
+    }
+
+    #[test]
+    fn retractions_write_at_other_checkpoint_does_not_clear_removal() {
+        let (_dir, db, schema) = fresh_db();
+        let obj = TestCheckpointBuilder::derive_object_id(0);
+        seed_checkpoint_versions(&db, &schema, obj, &[(0, 1), (2, 3)]);
+
+        let mut retractions = Retractions::default();
+        retractions.record(obj, 2, true);
+        retractions.record_written(obj, 1);
+        let mut batch = db.batch();
+        retractions
+            .stage(&mut batch, &schema, &RetractionCursors::default())
+            .unwrap();
+        batch.commit().unwrap();
+
+        assert_eq!(
+            schema.get_object_version_at_checkpoint(obj, 2).unwrap(),
+            None,
         );
     }
 
@@ -1664,8 +1789,6 @@ mod tests {
     /// retracts it while preserving the cp1-pinned floor entry.
     #[tokio::test]
     async fn prune_chunk_retracts_object_version_by_checkpoint() {
-        use crate::indexer::object_version_by_checkpoint::ObjectVersionByCheckpoint;
-
         let (_dir, db, schema) = fresh_db();
 
         let mut builder = TestCheckpointBuilder::new(0)
@@ -1688,30 +1811,11 @@ mod tests {
         // `checkpoint_summary`, from which the pruner derives each
         // transaction's checkpoint) plus the checkpoint-pinned index
         // under test.
+        // Seed only the change rows; the floor candidates are exercised in
+        // the pipeline's own tests.
         for cp in [&cp0, &cp1] {
             seed(&db, &schema, cp).await;
-            let mut batch = db.batch();
-            for row in ObjectVersionByCheckpoint::default()
-                .process(cp)
-                .await
-                .unwrap()
-            {
-                // Seed only the change rows; the floor candidates are
-                // exercised in the pipeline's own tests.
-                let crate::indexer::object_version_by_checkpoint::Row::Change {
-                    id,
-                    checkpoint,
-                    version,
-                } = row
-                else {
-                    continue;
-                };
-                let (k, v) = object_version_by_checkpoint::store(id, checkpoint, version);
-                batch
-                    .put(&schema.object_version_by_checkpoint, &k, &v)
-                    .unwrap();
-            }
-            batch.commit().unwrap();
+            seed_object_version_by_checkpoint(&db, &schema, cp).await;
         }
 
         // Precondition: obj0 resolves at both checkpoints.
@@ -1756,6 +1860,99 @@ mod tests {
             schema.get_object_version_at_checkpoint(obj0, 1).unwrap(),
             Some(v_b),
             "cp1-pinned floor entry must be preserved",
+        );
+    }
+
+    /// An object removed and then re-created by separate transactions of one
+    /// checkpoint is live at its end, so pruning that checkpoint keeps the row
+    /// a read at the floor resolves to.
+    #[tokio::test]
+    async fn prune_chunk_keeps_object_removed_and_recreated_in_one_checkpoint() {
+        let (_dir, db, schema) = fresh_db();
+        let (cp0, cp1) = removed_and_recreated_checkpoints();
+        let obj0 = TestCheckpointBuilder::derive_object_id(0);
+        let obj1 = TestCheckpointBuilder::derive_object_id(1);
+        let v0 = cp1.transactions[1].effects.lamport_version();
+        let v1 = cp1.transactions[3].effects.lamport_version();
+
+        for cp in [&cp0, &cp1] {
+            seed(&db, &schema, cp).await;
+            seed_object_version_by_checkpoint(&db, &schema, cp).await;
+        }
+        assert_eq!(
+            schema.get_object_version_at_checkpoint(obj0, 1).unwrap(),
+            Some(v0),
+        );
+        assert_eq!(
+            schema.get_object_version_at_checkpoint(obj1, 1).unwrap(),
+            Some(v1),
+        );
+
+        let metrics = PrunerMetrics::new(None, &Registry::new());
+        prune_chunk(
+            &db,
+            &schema,
+            &mut RetractionCursors::default(),
+            Watermarks::default(),
+            2,
+            &metrics,
+        )
+        .unwrap();
+
+        assert_eq!(
+            schema.get_object_version_at_checkpoint(obj0, 1).unwrap(),
+            Some(v0),
+            "a deleted then re-created object must keep its live row",
+        );
+        assert_eq!(
+            schema.get_object_version_at_checkpoint(obj1, 1).unwrap(),
+            Some(v1),
+            "a wrapped then unwrapped object must keep its live row",
+        );
+        assert!(schema.get_object_by_key(obj0, v0).unwrap().is_some());
+        assert!(schema.get_object_by_key(obj1, v1).unwrap().is_some());
+    }
+
+    /// `prune_history_cohort` keeps the live row of an object removed and then
+    /// re-created by separate transactions of one pruned checkpoint.
+    #[tokio::test]
+    async fn prune_history_cohort_keeps_object_removed_and_recreated_in_one_checkpoint() {
+        let (_dir, db, schema) = fresh_db();
+        let (cp0, cp1) = removed_and_recreated_checkpoints();
+        let obj0 = TestCheckpointBuilder::derive_object_id(0);
+        let obj1 = TestCheckpointBuilder::derive_object_id(1);
+        let v0 = cp1.transactions[1].effects.lamport_version();
+        let v1 = cp1.transactions[3].effects.lamport_version();
+
+        for cp in [&cp0, &cp1] {
+            seed_object_version_by_checkpoint(&db, &schema, cp).await;
+        }
+
+        let effects: Vec<(u64, TransactionEffects)> = cp0
+            .transactions
+            .iter()
+            .map(|tx| (0u64, tx.effects.clone()))
+            .chain(cp1.transactions.iter().map(|tx| (1u64, tx.effects.clone())))
+            .collect();
+        prune_history_cohort(
+            &db,
+            &schema,
+            &mut RetractionCursors::default(),
+            1,
+            0,
+            &effects,
+        )
+        .unwrap();
+
+        assert_eq!(
+            schema.get_object_version_at_checkpoint(obj0, 2).unwrap(),
+            Some(v0),
+            "a deleted then re-created object must keep its live row",
+        );
+        assert_eq!(
+            schema.get_object_version_at_checkpoint(obj1, 2).unwrap(),
+            Some(v1),
+            "a wrapped then unwrapped object must keep its live row",
         );
     }
 
@@ -1829,25 +2026,35 @@ mod tests {
             &effects,
         )
         .unwrap();
-        // obj0 was superseded in cp1: its cp0 row is retracted, the cp1
-        // anchor survives to resolve reads at or above the floor.
+        // obj0 was superseded in cp1: its cp0 row is retracted.
         assert_eq!(
             schema.get_object_version_at_checkpoint(obj0, 0).unwrap(),
             None,
             "a superseded object's pre-anchor row must be retracted",
         );
-        assert_eq!(
-            schema.get_object_version_at_checkpoint(obj0, 2).unwrap(),
-            Some(ver(2)),
-            "the anchor a read at the floor resolves to must survive",
-        );
+        // Its cp1 anchor survives, so the state at the end of the last pruned
+        // checkpoint, and above it, still resolves.
+        for checkpoint in [1, 2] {
+            assert_eq!(
+                schema
+                    .get_object_version_at_checkpoint(obj0, checkpoint)
+                    .unwrap(),
+                Some(ver(2)),
+                "obj0's anchor must resolve reads at checkpoint {checkpoint}",
+            );
+        }
 
-        // obj1 was removed in cp1: all its sub-floor rows are dropped.
-        assert_eq!(
-            schema.get_object_version_at_checkpoint(obj1, 2).unwrap(),
-            None,
-            "a removed object's rows must be dropped entirely",
-        );
+        // obj1 was removed in cp1: all its rows are dropped, so it reads as
+        // absent at and after its removal.
+        for checkpoint in [1, 2] {
+            assert_eq!(
+                schema
+                    .get_object_version_at_checkpoint(obj1, checkpoint)
+                    .unwrap(),
+                None,
+                "a removed object's rows must be dropped entirely",
+            );
+        }
 
         // The floor advanced to the new lowest-available checkpoint.
         assert_eq!(

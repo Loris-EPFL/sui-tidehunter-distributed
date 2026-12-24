@@ -7,13 +7,14 @@ use rand::distributions::Distribution;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
 use sui_macros::{register_fail_point_async, sim_test};
+use sui_protocol_config::ProtocolVersion;
 use sui_swarm_config::genesis_config::{AccountConfig, DEFAULT_GAS_AMOUNT};
 use sui_test_transaction_builder::{
     TestTransactionBuilder, publish_basics_package, publish_basics_package_and_make_counter,
 };
-use sui_types::base_types::FullObjectRef;
+use sui_types::base_types::{FullObjectRef, ObjectID};
 use sui_types::crypto::{AccountKeyPair, get_key_pair};
-use sui_types::effects::TransactionEffectsAPI;
+use sui_types::effects::{InputConsensusObject, TransactionEffects, TransactionEffectsAPI};
 use sui_types::event::Event;
 use sui_types::execution_status::{
     CommandArgumentError, ExecutionErrorKind, ExecutionFailure, ExecutionStatus,
@@ -81,6 +82,7 @@ async fn shared_object_deletion() {
 async fn shared_object_deletion_multiple_times() {
     let num_deletions = 300;
     let mut test_cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
         .with_accounts(vec![AccountConfig {
             address: None,
             gas_amounts: vec![DEFAULT_GAS_AMOUNT; num_deletions],
@@ -138,6 +140,7 @@ async fn shared_object_deletion_multiple_times() {
 async fn shared_object_deletion_multiple_times_cert_racing() {
     let num_deletions = 10;
     let mut test_cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
         .with_accounts(vec![AccountConfig {
             address: None,
             gas_amounts: vec![DEFAULT_GAS_AMOUNT; num_deletions],
@@ -209,7 +212,10 @@ async fn shared_object_deletion_multi_certs() {
         sleep(Duration::from_millis(delay)).await;
     });
 
-    let mut test_cluster = TestClusterBuilder::new().build().await;
+    let mut test_cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
+        .build()
+        .await;
 
     let (package, counter) = publish_basics_package_and_make_counter(&test_cluster.wallet).await;
     let package_id = package.0;
@@ -283,11 +289,250 @@ async fn shared_object_deletion_multi_certs() {
         .await;
 }
 
+fn counter_consensus_access(
+    effects: &TransactionEffects,
+    counter_id: ObjectID,
+) -> InputConsensusObject {
+    effects
+        .accessed_consensus_objects()
+        .into_iter()
+        .find(|object| object.id_and_version().0 == counter_id)
+        .unwrap_or_else(|| {
+            panic!(
+                "transaction {:?} did not access shared counter {counter_id}",
+                effects.transaction_digest()
+            )
+        })
+}
+
+async fn assert_checkpoint_order_with_effects_dependencies(
+    protocol_version: ProtocolVersion,
+    expect_effects_dependencies_disabled: bool,
+) {
+    let test_cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
+        .with_protocol_version(protocol_version)
+        .with_accounts(vec![AccountConfig {
+            address: None,
+            gas_amounts: vec![DEFAULT_GAS_AMOUNT; 8],
+        }])
+        .build()
+        .await;
+
+    let dependencies_disabled = test_cluster
+        .all_validator_handles()
+        .into_iter()
+        .next()
+        .expect("cluster has a validator")
+        .with(|node| {
+            node.state()
+                .epoch_store_for_testing()
+                .protocol_config()
+                .disable_effects_tx_dependencies()
+        });
+    assert_eq!(
+        dependencies_disabled, expect_effects_dependencies_disabled,
+        "protocol version {protocol_version:?} did not configure disable_effects_tx_dependencies as expected"
+    );
+
+    let (package, counter) = publish_basics_package_and_make_counter(&test_cluster.wallet).await;
+
+    // Each commit's prologue also waits out this delay, and prologues execute serially because
+    // each advances the Clock. While the delay is registered, prologues execute slower than
+    // commits arrive and checkpoint lag grows. Registering it after setup keeps that lag out of
+    // the bounded checkpoint waits above; the settlement wait below has no timeout.
+    register_fail_point_async("transaction_execution_delay", move || async move {
+        let delay = {
+            let dist = rand::distributions::Uniform::new(0, 1000);
+            let mut rng = rand::thread_rng();
+            dist.sample(&mut rng)
+        };
+        sleep(Duration::from_millis(delay)).await;
+    });
+
+    let package_id = package.0;
+    let counter_id = counter.0;
+    let counter_initial_shared_version = counter.1;
+    let counter_read_arg = ObjectArg::SharedObject {
+        id: counter_id,
+        initial_shared_version: counter_initial_shared_version,
+        mutability: SharedObjectMutability::Immutable,
+    };
+
+    let accounts_and_gas = test_cluster
+        .wallet
+        .get_all_accounts_and_gas_objects()
+        .await
+        .unwrap();
+    let sender = accounts_and_gas[0].0;
+    let gas = &accounts_and_gas[0].1;
+    let rgp = test_cluster.get_reference_gas_price().await;
+
+    // The soft bundle submits this shared schedule in one consensus request. The failpoint
+    // delays execution, so the independent transfer can finish in a different order.
+    let read_a = TestTransactionBuilder::new(sender, gas[0], rgp)
+        .move_call(
+            package_id,
+            "counter",
+            "assert_value",
+            vec![
+                CallArg::Object(counter_read_arg),
+                CallArg::Pure(0u64.to_le_bytes().to_vec()),
+            ],
+        )
+        .build();
+    let read_b = TestTransactionBuilder::new(sender, gas[1], rgp)
+        .move_call(
+            package_id,
+            "counter",
+            "assert_value",
+            vec![
+                CallArg::Object(counter_read_arg),
+                CallArg::Pure(0u64.to_le_bytes().to_vec()),
+            ],
+        )
+        .build();
+    let increment = TestTransactionBuilder::new(sender, gas[2], rgp)
+        .call_counter_increment(package_id, counter_id, counter_initial_shared_version)
+        .build();
+    let delete = TestTransactionBuilder::new(sender, gas[3], rgp)
+        .call_counter_delete(package_id, counter_id, counter_initial_shared_version)
+        .build();
+    let independent_transfer = TestTransactionBuilder::new(sender, gas[4], rgp)
+        .transfer_sui(Some(1), sender)
+        .build();
+
+    let signed_txs = vec![
+        test_cluster.sign_transaction(&read_a).await,
+        test_cluster.sign_transaction(&read_b).await,
+        test_cluster.sign_transaction(&increment).await,
+        test_cluster.sign_transaction(&delete).await,
+        test_cluster.sign_transaction(&independent_transfer).await,
+    ];
+    let expected_digests = signed_txs.iter().map(|tx| *tx.digest()).collect::<Vec<_>>();
+    let effects = test_cluster
+        .execute_signed_txns_in_soft_bundle(&signed_txs)
+        .await
+        .expect("soft bundle should execute");
+    let [
+        (read_a_digest, read_a_effects),
+        (read_b_digest, read_b_effects),
+        (increment_digest, increment_effects),
+        (delete_digest, delete_effects),
+        _,
+    ] = effects.as_slice()
+    else {
+        panic!("soft bundle returned an unexpected number of effects");
+    };
+
+    for effects in [
+        read_a_effects,
+        read_b_effects,
+        increment_effects,
+        delete_effects,
+    ] {
+        assert!(
+            effects.status().is_ok(),
+            "scheduled shared transaction failed: {effects:?}"
+        );
+    }
+    assert_eq!(
+        delete_effects
+            .deleted()
+            .iter()
+            .map(|object| object.0)
+            .collect::<Vec<_>>(),
+        vec![counter_id],
+        "the ordered write must delete the shared counter"
+    );
+
+    let read_a_access = counter_consensus_access(read_a_effects, counter_id);
+    let read_b_access = counter_consensus_access(read_b_effects, counter_id);
+    let increment_access = counter_consensus_access(increment_effects, counter_id);
+    let delete_access = counter_consensus_access(delete_effects, counter_id);
+    assert!(matches!(read_a_access, InputConsensusObject::ReadOnly(_)));
+    assert!(matches!(read_b_access, InputConsensusObject::ReadOnly(_)));
+    assert!(matches!(increment_access, InputConsensusObject::Mutate(_)));
+    assert!(matches!(delete_access, InputConsensusObject::Mutate(_)));
+
+    let read_a_version = read_a_access.id_and_version().1;
+    let read_b_version = read_b_access.id_and_version().1;
+    let increment_version = increment_access.id_and_version().1;
+    let delete_version = delete_access.id_and_version().1;
+    assert_eq!(read_a_version, read_b_version);
+    assert_eq!(
+        increment_version, read_a_version,
+        "read-only accesses must not advance the shared object's assigned version"
+    );
+    assert_eq!(
+        delete_version,
+        increment_effects.lamport_version(),
+        "deletion must read the version written by the preceding increment"
+    );
+
+    // This waits for both checkpoint execution and settlement on the RPC fullnode and every
+    // validator; it also makes a checkpoint-digest disagreement observable below.
+    test_cluster
+        .wait_for_tx_settlement_all_nodes(&expected_digests)
+        .await;
+
+    let checkpoint_positions = test_cluster.fullnode_handle.sui_node.with(|node| {
+        let state = node.state();
+        [
+            *read_a_digest,
+            *read_b_digest,
+            *increment_digest,
+            *delete_digest,
+        ]
+        .map(|digest| {
+            let sequence = state
+                .epoch_store_for_testing()
+                .get_transaction_checkpoint(&digest)
+                .unwrap()
+                .expect("settled transaction missing from checkpoint");
+            let checkpoint = state
+                .checkpoint_store
+                .get_checkpoint_by_sequence_number(sequence)
+                .unwrap()
+                .expect("settled checkpoint missing from fullnode");
+            let contents = state
+                .checkpoint_store
+                .get_checkpoint_contents(&checkpoint.content_digest)
+                .unwrap()
+                .expect("checkpoint contents missing from fullnode");
+            let index = contents
+                .inner()
+                .digests_iter()
+                .position(|entry| entry.transaction == digest)
+                .expect("transaction missing from its checkpoint contents");
+            (sequence, index)
+        })
+    });
+    assert!(
+        checkpoint_positions[0] < checkpoint_positions[2]
+            && checkpoint_positions[1] < checkpoint_positions[2]
+            && checkpoint_positions[2] < checkpoint_positions[3],
+        "checkpoint order must retain both shared reads before their overwrite and deletion: {checkpoint_positions:?}"
+    );
+}
+
+/// Regression coverage for checkpoint ordering when effects dependencies are absent. The
+/// transaction_execution_delay failpoint allows independent execution to finish out of consensus
+/// order; checkpoint construction and settlement must nevertheless retain the shared schedule.
+#[sim_test]
+async fn shared_checkpoint_order_without_effects_dependencies() {
+    assert_checkpoint_order_with_effects_dependencies(ProtocolVersion::MAX, true).await;
+}
+
 /// End-to-end shared transaction test for a Sui validator. It does not test the client or wallet,
 /// but tests the end-to-end flow from Sui to consensus.
 #[sim_test]
 async fn call_shared_object_contract() {
-    let test_cluster = TestClusterBuilder::new().build().await;
+    // Preserve coverage of the historical transaction-dependency representation.
+    let test_cluster = TestClusterBuilder::new()
+        .with_protocol_version(sui_protocol_config::ProtocolVersion::new(136))
+        .build()
+        .await;
     let (package, counter) = publish_basics_package_and_make_counter(&test_cluster.wallet).await;
     let package_id = package.0;
     let counter_id = counter.0;
@@ -433,10 +678,13 @@ async fn call_shared_object_contract() {
     );
 }
 
-#[ignore("Disabled due to flakiness - re-enable when failure is fixed")]
 #[sim_test]
 async fn access_clock_object_test() {
-    let test_cluster = TestClusterBuilder::new().build().await;
+    let test_cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
+        .with_production_config()
+        .build()
+        .await;
     let package_id = publish_basics_package(&test_cluster.wallet).await.0;
 
     let transaction = test_cluster
@@ -445,14 +693,11 @@ async fn access_clock_object_test() {
             &test_cluster
                 .test_transaction_builder()
                 .await
-                .move_call(package_id, "clock", "get_time", vec![CallArg::CLOCK_IMM])
+                .move_call(package_id, "clock", "access", vec![CallArg::CLOCK_IMM])
                 .build(),
         )
         .await;
     let digest = *transaction.digest();
-    let start = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap();
     let (effects, events) = test_cluster
         .execute_transaction_return_raw_effects(transaction)
         .await
@@ -462,7 +707,6 @@ async fn access_clock_object_test() {
     let finish = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap();
-    assert!(matches!(effects.status(), ExecutionStatus::Success));
 
     assert_eq!(1, events.data.len());
     let event = events.data.first().unwrap();
@@ -475,39 +719,40 @@ async fn access_clock_object_test() {
     }
     let event = bcs::from_bytes::<TimeEvent>(contents).unwrap();
 
-    // Some sanity checks on the timestamp that we got
-    assert!(event.timestamp_ms >= start.as_millis() as u64);
+    // The consensus commit timestamp can precede the submission time, so only an upper bound holds.
     assert!(event.timestamp_ms <= finish.as_millis() as u64);
 
     let mut attempt = 0;
-    #[allow(clippy::never_loop)] // seem to be a bug in clippy with let else statement
-    loop {
-        let checkpoint = test_cluster
+    let (previous, checkpoint) = loop {
+        let checkpoints = test_cluster
             .fullnode_handle
             .sui_node
             .with_async(|node| async {
-                node.state()
-                    .get_transaction_checkpoint_for_tests(
-                        &digest,
-                        &node.state().epoch_store_for_testing(),
-                    )
+                let state = node.state();
+                let checkpoint = state
+                    .get_transaction_checkpoint_for_tests(&digest, &state.epoch_store_for_testing())
+                    .unwrap()?;
+                let previous = state
+                    .get_checkpoint_by_sequence_number(checkpoint.sequence_number - 1)
                     .unwrap()
+                    .unwrap();
+                Some((previous, checkpoint))
             })
             .await;
-        let Some(checkpoint) = checkpoint else {
-            attempt += 1;
-            if attempt > 30 {
-                panic!("Could not get transaction checkpoint");
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
-        };
+        if let Some(checkpoints) = checkpoints {
+            break checkpoints;
+        }
+        attempt += 1;
+        if attempt > 30 {
+            panic!("Could not get transaction checkpoint");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
 
-        // Timestamp that we have read in a smart contract
-        // should match timestamp of the checkpoint where transaction is included
-        assert_eq!(checkpoint.timestamp_ms, event.timestamp_ms);
-        break;
-    }
+    // A checkpoint can hold several consensus commits and takes the timestamp of the last one, so
+    // the Clock read in Move lies between the previous checkpoint's timestamp and this one's.
+    assert!(previous.timestamp_ms <= event.timestamp_ms);
+    assert!(event.timestamp_ms <= checkpoint.timestamp_ms);
 }
 
 /// Send a simple shared object transaction to Sui and ensures the client gets back a response.

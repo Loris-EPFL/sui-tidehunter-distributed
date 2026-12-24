@@ -2,18 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod error;
+mod object_filter;
 mod object_store_trait;
 mod read_store;
 mod shared_in_memory_store;
 mod write_store;
 
-use crate::SUI_ACCUMULATOR_ROOT_OBJECT_ID;
+use crate::IMPLICITLY_READ_SYSTEM_OBJECTS;
 use crate::base_types::{
     ConsensusObjectSequenceKey, ConsensusObjectVersion, FullObjectID, FullObjectRef, SuiAddress,
     SystemObjectVersions, TransactionDigest, VersionNumber,
 };
 use crate::committee::EpochId;
-use crate::effects::InputConsensusObject;
 use crate::effects::{TransactionEffects, TransactionEffectsAPI};
 use crate::error::{ExecutionError, SuiError, SuiErrorKind};
 use crate::execution::{DynamicallyLoadedObjectMetadata, ExecutionResults};
@@ -22,7 +22,7 @@ use crate::message_envelope::Message;
 use crate::move_package::MovePackage;
 use crate::storage::error::Error as StorageError;
 use crate::transaction::TransactionData;
-use crate::transaction::{SenderSignedData, TransactionDataAPI};
+use crate::transaction::{InputObjects, SenderSignedData, TransactionDataAPI};
 use crate::{
     base_types::{ObjectID, ObjectRef, SequenceNumber},
     error::SuiResult,
@@ -32,20 +32,38 @@ use itertools::Itertools;
 use move_binary_format::CompiledModule;
 use move_core_types::language_storage::{ModuleId, TypeTag};
 use move_core_types::resolver::SerializedPackage;
+pub use object_filter::DnfFilter;
+pub use object_filter::DynamicFieldFilter;
+pub use object_filter::DynamicFieldPredicate;
+pub use object_filter::FilterLiteral;
+pub use object_filter::NameTypePattern;
+pub use object_filter::OwnedObjectFilter;
+pub use object_filter::StructTypePattern;
 pub use object_store_trait::ObjectStore;
 pub use read_store::BalanceInfo;
 pub use read_store::BalanceIterator;
+pub use read_store::CheckpointIndexes;
 pub use read_store::CoinInfo;
+pub use read_store::DynamicFieldEntry;
 pub use read_store::DynamicFieldIndexInfo;
 pub use read_store::DynamicFieldIteratorItem;
 pub use read_store::DynamicFieldKey;
 pub use read_store::EpochInfo;
+pub use read_store::IndexedPackageVersion;
 pub use read_store::LedgerBitmapBucket;
 pub use read_store::LedgerBitmapBucketIter;
 pub use read_store::LedgerBitmapBucketIterator;
 pub use read_store::LedgerTxSeqDigest;
 pub use read_store::LedgerTxSeqDigestIterator;
+pub use read_store::ObjectByTypeInfo;
+pub use read_store::ObjectByTypeKey;
+pub use read_store::ObjectVersionsIterator;
 pub use read_store::OwnedObjectInfo;
+pub use read_store::OwnedObjectKey;
+pub use read_store::OwnedObjectOwner;
+pub use read_store::PackagePublishKey;
+pub use read_store::PackageVersionsIterator;
+pub use read_store::PackagesByCheckpointIterator;
 pub use read_store::ReadStore;
 pub use read_store::RpcIndexes;
 pub use read_store::RpcStateReader;
@@ -251,9 +269,12 @@ pub trait RuntimeObjectResolver: BackingPackageStore {
     }
 }
 
-/// Resolves the balance available for object-funds withdrawals during execution.
-pub trait ObjectFundsResolver {
+/// Answers queries against the implicitly read system objects, each read as of the version
+/// consensus assigned to this transaction. Never sees writes made earlier in the same transaction.
+pub trait ImplicitSystemObjectResolver {
     fn object_available_balance(&self, owner: SuiAddress, type_: &TypeTag) -> SuiResult<u128>;
+
+    fn clock(&self) -> SuiResult<Object>;
 }
 
 pub struct DenyListResult {
@@ -354,41 +375,6 @@ impl<S: ?Sized + BackingPackageStore> BackingPackageStore for &S {
 impl<S: ?Sized + BackingPackageStore> BackingPackageStore for &mut S {
     fn get_package_object(&self, package_id: &ObjectID) -> SuiResult<Option<PackageObject>> {
         BackingPackageStore::get_package_object(*self, package_id)
-    }
-}
-
-/// A BackingPackageStore that overlays objects on top of a backing store.
-/// This allows resolving packages from a set of objects (e.g., output objects from a transaction)
-/// before falling back to the backing store.
-pub struct OverlayBackingPackageStore<'a, S> {
-    overlay: &'a ObjectSet,
-    backing: S,
-}
-
-impl<'a, S> OverlayBackingPackageStore<'a, S> {
-    pub fn new(overlay: &'a ObjectSet, backing: S) -> Self {
-        Self { overlay, backing }
-    }
-}
-
-impl<S: BackingPackageStore> BackingPackageStore for OverlayBackingPackageStore<'_, S> {
-    fn get_package_object(&self, package_id: &ObjectID) -> SuiResult<Option<PackageObject>> {
-        // First check the overlay for the object
-        for obj in self.overlay.iter() {
-            if &obj.id() == package_id {
-                // Found in overlay - check if it's a package
-                fp_ensure!(
-                    obj.is_package(),
-                    SuiErrorKind::BadObjectType {
-                        error: format!("Package expected, Move object found: {package_id}"),
-                    }
-                    .into()
-                );
-                return Ok(Some(PackageObject::new(obj.clone())));
-            }
-        }
-        // Not in overlay, fall back to the backing store
-        self.backing.get_package_object(package_id)
     }
 }
 
@@ -714,7 +700,7 @@ impl From<&FullObjectRef> for FullObjectKey {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObjectOrTombstone {
     Object(Object),
     Tombstone(ObjectRef),
@@ -841,50 +827,64 @@ pub fn get_transaction_output_objects(
 impl SystemObjectVersions {
     /// Obtains pinned system object versions from effects, queries the store for the initial shared versions.
     pub fn from_effects(effects: &TransactionEffects, store: &dyn ObjectStore) -> Self {
-        let accumulator_version = effects
-            .accessed_consensus_objects()
-            .into_iter()
-            .find_map(|ico| match ico {
-                InputConsensusObject::Mutate((id, version, _))
-                | InputConsensusObject::ReadOnly((id, version, _))
-                    if id == SUI_ACCUMULATOR_ROOT_OBJECT_ID =>
-                {
-                    Some(version)
-                }
-                _ => None,
-            })
-            .map(|version| {
-                let initial_shared_version = store
-                    .get_object(&SUI_ACCUMULATOR_ROOT_OBJECT_ID)
-                    .and_then(|object| object.owner().start_version())
-                    // unwrap safe because if effects contain the accumulator root object, it must
-                    // exist in the store and is a shared object.
-                    .unwrap();
-                ConsensusObjectVersion {
-                    initial_shared_version,
-                    version,
-                }
-            });
-        Self::new(accumulator_version)
+        Self::from_map(
+            effects
+                .accessed_consensus_objects()
+                .into_iter()
+                .filter_map(|ico| {
+                    let (id, version) = ico.id_and_version();
+                    if !id.is_implicitly_read_system_object() || version.is_cancelled() {
+                        return None;
+                    }
+                    let initial_shared_version = store
+                        .get_object(&id)
+                        .and_then(|object| object.owner().start_version())
+                        // unwrap safe because if effects contain an implicitly read system object,
+                        // it must exist in the store and is a shared object.
+                        .unwrap();
+                    Some((
+                        id,
+                        ConsensusObjectVersion {
+                            initial_shared_version,
+                            version,
+                        },
+                    ))
+                })
+                .collect(),
+        )
     }
 
-    /// Before execution, get the latest versions of the implicitly read system objects from the store,
-    /// and use these versions as the exact version to read during execution.
+    /// Before execution, get the versions of the implicitly read system objects from the declared
+    /// inputs, or else the latest from the store, and use these versions as the exact version to
+    /// read during execution.
     /// This is used only in environments where there is no consensus to assign versions, e.g. simulacrum and dry-run.
-    pub fn from_latest_in_store(store: &dyn ObjectStore) -> Self {
-        let accumulator_version = store
-            .get_object(&SUI_ACCUMULATOR_ROOT_OBJECT_ID)
-            .map(|object| {
-                let initial_shared_version = object
-                    .owner()
-                    .start_version()
-                    .expect("accumulator root must be a consensus object");
-                ConsensusObjectVersion {
-                    initial_shared_version,
-                    version: object.version(),
-                }
-            });
-        Self::new(accumulator_version)
+    pub fn from_inputs_or_latest_in_store(
+        input_objects: &InputObjects,
+        store: &dyn ObjectStore,
+    ) -> Self {
+        Self::from_map(
+            IMPLICITLY_READ_SYSTEM_OBJECTS
+                .iter()
+                .filter_map(|id| {
+                    let object = input_objects
+                        .iter_objects()
+                        .find(|object| object.id() == *id)
+                        .cloned()
+                        .or_else(|| store.get_object(id))?;
+                    let initial_shared_version = object
+                        .owner()
+                        .start_version()
+                        .expect("implicitly read system objects must be consensus objects");
+                    Some((
+                        *id,
+                        ConsensusObjectVersion {
+                            initial_shared_version,
+                            version: object.version(),
+                        },
+                    ))
+                })
+                .collect(),
+        )
     }
 }
 

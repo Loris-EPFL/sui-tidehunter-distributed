@@ -10,7 +10,7 @@ use std::{
 };
 
 use consensus_config::Committee as ConsensusCommittee;
-use consensus_core::{CommitConsumerMonitor, CommitIndex, CommitRef};
+use consensus_core::{CommitIndex, CommitRef, ConsumerMonitor};
 use consensus_types::block::BlockRef;
 use consensus_types::block::TransactionIndex;
 use fastcrypto_zkp::bn254::zk_login::{JWK, JwkId};
@@ -28,8 +28,10 @@ use serde::{Deserialize, Serialize};
 use sui_config::node::CongestionLogConfig;
 #[cfg(msim)]
 use sui_macros::fail_point_if;
-use sui_macros::{fail_point, fail_point_arg};
-use sui_protocol_config::{Chain, PerObjectCongestionControlMode, ProtocolConfig};
+use sui_macros::{fail_point, fail_point_arg, fail_point_async};
+use sui_protocol_config::{
+    Chain, PerObjectCongestionControlMode, ProtocolConfig, assert_reachable_gated,
+};
 use sui_types::{
     authenticator_state::ActiveJwk,
     base_types::{
@@ -53,7 +55,7 @@ use sui_types::{
     sui_system_state::epoch_start_sui_system_state::EpochStartSystemStateTrait,
     transaction::{
         InputObjectKind, PlainTransactionWithClaims, SenderSignedData, TransactionDataAPI,
-        TransactionKey, VerifiedTransaction, WithAliases,
+        TransactionKey, VerifiedTransaction, WithAliases, paid_proposer_count,
     },
 };
 use tokio::task::JoinSet;
@@ -82,7 +84,7 @@ use crate::{
     consensus_throughput_calculator::ConsensusThroughputCalculator,
     consensus_types::consensus_output_api::{ConsensusCommitAPI, ParsedTransaction},
     epoch::{
-        randomness::{DkgStatus, RandomnessManager},
+        randomness::{AdvanceDkgError, DkgStatus, RandomnessManager},
         reconfiguration::ReconfigState,
     },
     execution_cache::ObjectCacheRead,
@@ -474,6 +476,21 @@ struct QueuedCheckpointRoots {
     rejected_transactions_digest: Digest,
 }
 
+struct CommitCheckpoints {
+    checkpoints: Vec<PendingCheckpoint>,
+    // True when the queue holds no roots after the commit.
+    drained: bool,
+    // True when the commit flushed because the queue had not emptied for undrained_flush_ms.
+    forced_drain: bool,
+}
+
+#[derive(Clone, Copy)]
+struct QueuedCommit {
+    timestamp: CheckpointTimestamp,
+    consensus_commit_ref: CommitRef,
+    rejected_transactions_digest: Digest,
+}
+
 struct Chunk<
     T: crate::authority::shared_object_version_manager::AsTx = VerifiedExecutableTransaction,
 > {
@@ -513,9 +530,10 @@ impl From<Chunk<VerifiedExecutableTransactionWithAliases>> for Chunk {
 }
 
 // Accumulates checkpoint roots from consensus and flushes them into PendingCheckpoints.
-// Roots are buffered in `pending_roots` until a flush is triggered (by max_tx overflow or
-// time interval). A flush always drains all buffered roots into a single PendingCheckpoint,
-// so the queue only ever holds roots for one pending checkpoint at a time.
+// Roots are buffered in `pending_roots` until a flush is triggered by max_tx overflow, the
+// time interval, the final commit of an epoch, or a long undrained run in push_commit. A flush
+// always drains all buffered roots into a single PendingCheckpoint, so the queue only ever
+// holds roots for one pending checkpoint at a time.
 //
 // Owns an ExecutionSchedulerSender so push_chunk can send schedulables and settlement info
 // for execution in one shot.
@@ -527,7 +545,13 @@ pub(crate) struct CheckpointQueue {
     current_checkpoint_seq: CheckpointSequenceNumber,
     max_tx: usize,
     min_checkpoint_interval_ms: u64,
+    // The consensus output quarantine persists only up to commits that end with an empty
+    // queue, so push_commit flushes a queue that stays non-empty this long. It is None in
+    // protocol versions without checkpoint_queue_max_undrained_ms.
+    undrained_flush_ms: Option<u64>,
     execution_scheduler_sender: ExecutionSchedulerSender,
+    // Timestamp of the first commit in the current run of commits that ended non-empty.
+    undrained_since: Option<CheckpointTimestamp>,
 }
 
 impl CheckpointQueue {
@@ -537,6 +561,7 @@ impl CheckpointQueue {
         next_checkpoint_seq: CheckpointSequenceNumber,
         max_tx: usize,
         min_checkpoint_interval_ms: u64,
+        undrained_flush_ms: Option<u64>,
         execution_scheduler_sender: ExecutionSchedulerSender,
     ) -> Self {
         Self {
@@ -547,7 +572,9 @@ impl CheckpointQueue {
             current_checkpoint_seq: next_checkpoint_seq,
             max_tx,
             min_checkpoint_interval_ms,
+            undrained_flush_ms,
             execution_scheduler_sender,
+            undrained_since: None,
         }
     }
 
@@ -560,16 +587,14 @@ impl CheckpointQueue {
         min_checkpoint_interval_ms: u64,
     ) -> Self {
         let (sender, _receiver) = monitored_mpsc::unbounded_channel("test_checkpoint_queue_sender");
-        Self {
+        Self::new_for_testing_with_sender(
             last_built_timestamp,
-            pending_roots: VecDeque::new(),
-            height: checkpoint_height,
-            pending_tx_count: 0,
-            current_checkpoint_seq: next_checkpoint_seq,
+            checkpoint_height,
+            next_checkpoint_seq,
             max_tx,
             min_checkpoint_interval_ms,
-            execution_scheduler_sender: ExecutionSchedulerSender::new_for_testing(sender),
-        }
+            sender,
+        )
     }
 
     #[cfg(test)]
@@ -581,24 +606,88 @@ impl CheckpointQueue {
         min_checkpoint_interval_ms: u64,
         sender: monitored_mpsc::UnboundedSender<SchedulerMessage>,
     ) -> Self {
-        Self {
+        Self::new(
             last_built_timestamp,
-            pending_roots: VecDeque::new(),
-            height: checkpoint_height,
-            pending_tx_count: 0,
-            current_checkpoint_seq: next_checkpoint_seq,
+            checkpoint_height,
+            next_checkpoint_seq,
             max_tx,
             min_checkpoint_interval_ms,
-            execution_scheduler_sender: ExecutionSchedulerSender::new_for_testing(sender),
-        }
+            Some(1_000.max(min_checkpoint_interval_ms)),
+            ExecutionSchedulerSender::new_for_testing(sender),
+        )
     }
 
     pub(crate) fn last_built_timestamp(&self) -> CheckpointTimestamp {
         self.last_built_timestamp
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.pending_roots.is_empty()
+    /// Queues one commit's chunks and returns the checkpoints this completes.
+    /// Randomness chunks are queued after the end-of-commit flush, so that a checkpoint flushed
+    /// at the end of a commit does not wait for that commit's randomness state update. They go
+    /// into a later checkpoint, so when every commit carries randomness the time-based flush
+    /// alone never empties the queue. Once the queue has stayed non-empty for
+    /// undrained_flush_ms of commit time, the commit flushes its regular roots and then its
+    /// randomness roots, as the final commit of an epoch does.
+    /// The result depends only on consensus output: a run always starts after a drained
+    /// commit, and restart replay also starts after a drained commit, so replay rebuilds the
+    /// same run and forces the flush at the same commit.
+    fn push_commit(
+        &mut self,
+        chunks: impl IntoIterator<Item = Chunk>,
+        randomness_chunks: impl IntoIterator<Item = Chunk>,
+        assigned_versions: &HashMap<TransactionKey, AssignedVersions>,
+        commit: QueuedCommit,
+        final_round: bool,
+    ) -> CommitCheckpoints {
+        let mut checkpoints = Vec::new();
+        for chunk in chunks {
+            checkpoints.extend(self.push_chunk(
+                chunk,
+                assigned_versions,
+                commit.timestamp,
+                commit.consensus_commit_ref,
+                commit.rejected_transactions_digest,
+            ));
+        }
+        let forced_drain = self.undrained_run_expired(commit.timestamp);
+        if forced_drain {
+            assert_reachable_gated!("checkpoint queue forced flush", |pc| pc
+                .checkpoint_queue_force_drain_ms()
+                .is_some());
+        }
+        let force = final_round || forced_drain;
+        checkpoints.extend(self.flush(commit.timestamp, force));
+        for chunk in randomness_chunks {
+            checkpoints.extend(self.push_chunk(
+                chunk,
+                assigned_versions,
+                commit.timestamp,
+                commit.consensus_commit_ref,
+                commit.rejected_transactions_digest,
+            ));
+        }
+        if force {
+            checkpoints.extend(self.flush(commit.timestamp, true));
+        }
+
+        let drained = self.pending_roots.is_empty();
+        if drained {
+            self.undrained_since = None;
+        } else {
+            self.undrained_since.get_or_insert(commit.timestamp);
+        }
+        CommitCheckpoints {
+            checkpoints,
+            drained,
+            forced_drain,
+        }
+    }
+
+    fn undrained_run_expired(&self, commit_timestamp: CheckpointTimestamp) -> bool {
+        match (self.undrained_flush_ms, self.undrained_since) {
+            (Some(limit_ms), Some(since)) => commit_timestamp.saturating_sub(since) >= limit_ms,
+            _ => false,
+        }
     }
 
     fn next_height(&mut self) -> u64 {
@@ -619,18 +708,6 @@ impl CheckpointQueue {
 
         let roots = chunk.to_checkpoint_roots();
 
-        let schedulables: Vec<_> = chunk
-            .schedulables
-            .into_iter()
-            .map(|s| {
-                let versions = assigned_versions
-                    .get(&s.key())
-                    .cloned()
-                    .unwrap_or_else(AssignedVersions::empty);
-                (s, versions)
-            })
-            .collect();
-
         let mut flushed_checkpoints = Vec::new();
 
         if self.pending_tx_count > 0
@@ -640,6 +717,23 @@ impl CheckpointQueue {
             flushed_checkpoints.push(checkpoint);
         }
 
+        let checkpoint_seq = self.current_checkpoint_seq;
+        let schedulables: Vec<_> = chunk
+            .schedulables
+            .into_iter()
+            .map(|s| {
+                let versions = assigned_versions
+                    .get(&s.key())
+                    .cloned()
+                    .unwrap_or_else(AssignedVersions::empty);
+                let env = ExecutionEnv::new()
+                    .with_assigned_versions(versions)
+                    .with_consensus_commit_timestamp(timestamp)
+                    .with_checkpoint_seq(checkpoint_seq);
+                (s, env)
+            })
+            .collect();
+
         let settlement_info = chunk.settlement.as_ref().map(|s| {
             let settlement_key = s.key();
             let tx_keys: Vec<_> = schedulables.iter().map(|(s, _)| s.key()).collect();
@@ -647,7 +741,7 @@ impl CheckpointQueue {
                 settlement_key,
                 tx_keys,
                 checkpoint_height: chunk.height,
-                checkpoint_seq: self.current_checkpoint_seq,
+                checkpoint_seq,
                 assigned_versions: assigned_versions
                     .get(&settlement_key)
                     .cloned()
@@ -715,6 +809,10 @@ impl CheckpointQueue {
     }
 }
 
+/// Runtime shutdown cancelled blocking work while a consensus commit was being processed.
+#[derive(Debug)]
+pub(crate) struct RuntimeShutdown;
+
 pub struct ConsensusHandler<C> {
     /// A store created for each epoch. ConsensusHandler is recreated each epoch, with the
     /// corresponding store. This store is also used to get the current epoch ID.
@@ -731,8 +829,11 @@ pub struct ConsensusHandler<C> {
     // TODO: ConsensusHandler doesn't really share metrics with AuthorityState. We could define
     // a new metrics type here if we want to.
     metrics: Arc<AuthorityMetrics>,
-    /// Lru cache to quickly discard transactions processed by consensus
-    processed_cache: LruCache<SequencedConsensusTransactionKey, ()>,
+    /// LRU cache of processed messages. Deduplication only checks whether a key is
+    /// present. The value counts how many copies of the message this validator has
+    /// seen, which feeds the local staggering signal. A count is lost on eviction or
+    /// restart. The next copy then starts a fresh count, so it is not charged as excess.
+    processed_cache: LruCache<SequencedConsensusTransactionKey, u64>,
     /// Using the throughput calculator to record the current consensus throughput
     throughput_calculator: Arc<ConsensusThroughputCalculator>,
 
@@ -821,6 +922,9 @@ impl<C> ConsensusHandler<C> {
         let commit_rate_estimate_window_size = epoch_store
             .protocol_config()
             .get_consensus_commit_rate_estimation_window_size();
+        let undrained_flush_ms = epoch_store
+            .protocol_config()
+            .checkpoint_queue_force_drain_ms();
         let last_built_timestamp = last_consensus_stats.last_checkpoint_flush_timestamp;
         let checkpoint_height = last_consensus_stats.height;
         let next_checkpoint_seq = last_consensus_stats.checkpoint_seq + 1;
@@ -849,6 +953,7 @@ impl<C> ConsensusHandler<C> {
                 next_checkpoint_seq,
                 max_tx,
                 min_checkpoint_interval_ms,
+                undrained_flush_ms,
                 execution_scheduler_sender,
             )),
         }
@@ -884,6 +989,9 @@ impl<C> ConsensusHandler<C> {
             .protocol_config()
             .min_checkpoint_interval_ms_as_option()
             .unwrap_or_default();
+        let undrained_flush_ms = epoch_store
+            .protocol_config()
+            .checkpoint_queue_force_drain_ms();
         let last_built_timestamp = last_consensus_stats.last_checkpoint_flush_timestamp;
         let checkpoint_height = last_consensus_stats.height;
         Self {
@@ -911,6 +1019,7 @@ impl<C> ConsensusHandler<C> {
                 0,
                 max_tx,
                 min_checkpoint_interval_ms,
+                undrained_flush_ms,
                 execution_scheduler_sender,
             )),
         }
@@ -930,14 +1039,52 @@ struct CommitHandlerInput {
     transaction_deny_config_updates: Vec<(AuthorityName, SharedTransactionDenyConfig)>,
 }
 
+/// Copy counts from one commit for the staggered-submission duplication signal. They
+/// are counted before deduplication, so duplicates that get discarded still count.
+#[derive(Default)]
+struct StaggeringCommitCounts {
+    /// Copies beyond the number of proposers the transaction paid for. Only
+    /// transactions that do not restrict their proposers are counted. This is the
+    /// signal's numerator.
+    excess_copies: u64,
+    /// The number of distinct user transactions. This is the signal's denominator.
+    unique_user_txns: u64,
+    /// Duplicates the transaction paid for. The signal's ratio ignores them. They
+    /// count towards its volume floor.
+    paid_duplicate_copies: u64,
+    /// Duplicates of transactions that restrict their proposers. The signal's ratio
+    /// ignores them. They count towards its volume floor.
+    restricted_duplicate_copies: u64,
+}
+
+impl StaggeringCommitCounts {
+    /// Returns the counts keyed by their `staggered_submission_commit_copies` label.
+    fn by_kind(&self) -> [(&'static str, u64); 4] {
+        [
+            ("unique", self.unique_user_txns),
+            ("excess", self.excess_copies),
+            ("paid_duplicate", self.paid_duplicate_copies),
+            ("restricted_duplicate", self.restricted_duplicate_copies),
+        ]
+    }
+
+    /// Returns the number of user transactions in the commit, unique transactions and
+    /// all duplicates.
+    fn consensus_user_txns(&self) -> u64 {
+        self.by_kind().iter().map(|(_, copies)| copies).sum()
+    }
+}
+
 struct CommitHandlerState {
     dkg_failed: bool,
     randomness_round: Option<RandomnessRound>,
     output: ConsensusCommitOutput,
     indirect_state_observer: Option<IndirectStateObserver>,
     initial_reconfig_state: ReconfigState,
-    // Occurrence counts for user transactions, used for unpaid amplification detection.
+    // Occurrence counts within this commit. Amplification deferral uses them, so they
+    // must be identical on every validator.
     occurrence_counts: HashMap<TransactionDigest, u32>,
+    staggering_counts: StaggeringCommitCounts,
     // Transactions involved in same commit owned object lock contention (double-spend),
     // mapped to conflict info (gas vs non-gas breakdown).
     contested_transaction_digests: HashMap<TransactionDigest, ConflictInfo>,
@@ -952,6 +1099,7 @@ impl CommitHandlerState {
             indirect_state_observer: Some(IndirectStateObserver::new()),
             initial_reconfig_state: epoch_store.get_reconfig_state_read_lock_guard().clone(),
             occurrence_counts: HashMap::new(),
+            staggering_counts: StaggeringCommitCounts::default(),
             contested_transaction_digests: HashMap::new(),
         }
     }
@@ -978,9 +1126,9 @@ impl CommitHandlerState {
             let randomness_manager = randomness_manager
                 .as_mut()
                 .expect("randomness manager should exist if randomness is enabled");
-            match randomness_manager.dkg_status() {
+            match randomness_manager.dkg_status_for_commit_round(commit_info.round) {
                 DkgStatus::Pending => None,
-                DkgStatus::Failed => {
+                DkgStatus::TimedOut => {
                     dkg_failed = true;
                     None
                 }
@@ -1050,19 +1198,25 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
     ) {
         let transactions = consensus_commit.transactions();
         self.handle_consensus_commit(consensus_commit, transactions)
-            .await;
+            .await
+            .expect("runtime shutdown during test commit");
     }
 
+    /// Returns `Err(RuntimeShutdown)` if runtime shutdown cancelled work that the commit depends
+    /// on. The commit's output is then not persisted, and it is replayed after restart.
     #[instrument(level = "debug", skip_all, fields(epoch = self.epoch_store.epoch(), round = consensus_commit.leader_round()))]
     pub(crate) async fn handle_consensus_commit(
         &mut self,
         consensus_commit: impl ConsensusCommitAPI,
         transactions: ParsedConsensusTransactions,
-    ) {
+    ) -> Result<(), RuntimeShutdown> {
+        fail_point_async!("before-handle-consensus-commit");
+
         // This may block until one of two conditions happens:
         // - Number of uncommitted transactions in the writeback cache goes below the
         //   backpressure threshold.
-        // - The highest executed checkpoint catches up to the highest certified checkpoint.
+        // - The highest executed checkpoint catches up to both the highest certified checkpoint
+        //   and the highest verified checkpoint summary.
         self.backpressure_subscriber.await_no_backpressure().await;
 
         let epoch = self.epoch_store.epoch();
@@ -1162,7 +1316,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             randomness_dkg_messages,
             randomness_dkg_confirmations,
         )
-        .await;
+        .await?;
 
         let mut execution_time_estimator = self
             .epoch_store
@@ -1191,7 +1345,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         let make_checkpoint = should_accept_tx || final_round;
         if !make_checkpoint {
             // No need for any further processing
-            return;
+            return Ok(());
         }
 
         // If this is the final round, record execution time observations for storage in the
@@ -1305,6 +1459,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         });
 
         fail_point!("crash");
+        Ok(())
     }
 
     fn handle_close_epoch(
@@ -1422,6 +1577,8 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         let mut deferred_txns = BTreeMap::new();
         let mut cancelled_txns = BTreeMap::new();
 
+        self.record_duplication_signal(state);
+
         for transaction in ordered_txns {
             self.handle_deferral_and_cancellation(
                 state,
@@ -1473,6 +1630,72 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                 .lock();
             for (key, txns) in deferred_txns.into_iter() {
                 total_deferred_txns += txns.len();
+                // Keys reloaded by this commit are still present in the map here
+                // (record_deferral_deletion runs after this function), but no key
+                // inserted here can equal one of them: reloads cover
+                // future_round <= round while re-deferrals use round + 1, and a
+                // randomness reload and a randomness re-deferral are mutually exclusive
+                // per commit. A re-deferral does keep its original deferred_from_round,
+                // though: a randomness-using transaction deferred at round F by a check
+                // that precedes the randomness check (unpaid amplification, owned-object
+                // double spend) gets ConsensusRound{F + 1, F}, and when reloaded at
+                // F + 1 without randomness it lands on Randomness{F} - the key still
+                // holding round F's fresh randomness deferrals. Overwriting that entry
+                // (in memory and in the write batch below) strands the displaced
+                // transactions: finalized but never reloaded or executed this epoch,
+                // with their owned inputs locked until epoch end.
+                debug_assert!(
+                    !state
+                        .output
+                        .get_deleted_deferred_txn_keys()
+                        .any(|deleted| deleted == key),
+                    "deferral key {key:?} was reloaded by this commit and must not be re-inserted"
+                );
+                let txns = if protocol_config.merge_colliding_deferrals() {
+                    match deferred_transactions.remove(&key) {
+                        Some(mut merged) => {
+                            assert_reachable_gated!(
+                                "Merged colliding deferral entries instead of displacing finalized transactions.",
+                                |pc| pc.merge_colliding_deferrals()
+                                    && (pc.defer_owned_object_double_spend()
+                                        || pc.defer_unpaid_amplification())
+                            );
+                            debug_assert!(
+                                {
+                                    let prev_digests: HashSet<_> =
+                                        merged.iter().map(|t| *t.tx().digest()).collect();
+                                    txns.iter().all(|t| !prev_digests.contains(t.tx().digest()))
+                                },
+                                "colliding deferral entries must not share transactions"
+                            );
+                            // Deterministic merge: previously deferred transactions keep
+                            // their position ahead of this commit's.
+                            merged.extend(txns);
+                            merged
+                        }
+                        None => txns,
+                    }
+                } else {
+                    if let Some(prev) = deferred_transactions.get(&key) {
+                        // Last-writer-wins semantics must be preserved bit for bit for
+                        // protocol versions without the fix; flag the stranding.
+                        let new_digests: HashSet<_> =
+                            txns.iter().map(|t| *t.tx().digest()).collect();
+                        let displaced: Vec<_> = prev
+                            .iter()
+                            .map(|t| *t.tx().digest())
+                            .filter(|d| !new_digests.contains(d))
+                            .collect();
+                        if !displaced.is_empty() {
+                            debug_fatal!(
+                                "Deferral key collision displaced finalized transactions: key {:?}, displaced {:?}",
+                                key,
+                                displaced
+                            );
+                        }
+                    }
+                    txns
+                };
                 deferred_transactions.insert(key, txns.clone());
                 state.output.defer_transactions(key, txns);
             }
@@ -1649,44 +1872,31 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             .map(|c| c.height)
             .expect("at least one checkpoint root must be created per commit");
 
-        let mut pending_checkpoints = Vec::new();
-        for chunk in chunked_schedulables {
-            pending_checkpoints.extend(checkpoint_queue.push_chunk(
-                chunk.into(),
-                &assigned_versions,
-                commit_info.timestamp,
-                commit_info.consensus_commit_ref,
-                commit_info.rejected_transactions_digest,
-            ));
-        }
-
-        // We don't want to block checkpoint formation for non-randomness schedulables
-        // on randomness state update. Therefore, we include randomness chunks in the
-        // subsequent checkpoint. First we flush the queue, then enqueue randomness
-        // for merging into the subsequent commit.
-        pending_checkpoints.extend(checkpoint_queue.flush(commit_info.timestamp, final_round));
-
-        if should_write_random_checkpoint {
-            for chunk in chunked_randomness_schedulables {
-                pending_checkpoints.extend(checkpoint_queue.push_chunk(
-                    chunk.into(),
-                    &assigned_versions,
-                    commit_info.timestamp,
-                    commit_info.consensus_commit_ref,
-                    commit_info.rejected_transactions_digest,
-                ));
-            }
-            if final_round {
-                pending_checkpoints.extend(checkpoint_queue.flush(commit_info.timestamp, true));
-            }
+        let CommitCheckpoints {
+            checkpoints: mut pending_checkpoints,
+            drained: queue_drained,
+            forced_drain,
+        } = checkpoint_queue.push_commit(
+            chunked_schedulables.into_iter().map(Into::into),
+            chunked_randomness_schedulables.into_iter().map(Into::into),
+            &assigned_versions,
+            QueuedCommit {
+                timestamp: commit_info.timestamp,
+                consensus_commit_ref: commit_info.consensus_commit_ref,
+                rejected_transactions_digest: commit_info.rejected_transactions_digest,
+            },
+            final_round,
+        );
+        drop(checkpoint_queue);
+        if forced_drain {
+            self.metrics
+                .consensus_handler_checkpoint_queue_forced_flushes
+                .inc();
         }
 
         if final_round && let Some(last) = pending_checkpoints.last_mut() {
             last.details.last_of_epoch = true;
         }
-
-        let queue_drained = checkpoint_queue.is_empty();
-        drop(checkpoint_queue);
 
         for pending_checkpoint in pending_checkpoints {
             debug!(
@@ -1695,11 +1905,11 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                 "Writing pending checkpoint",
             );
             self.epoch_store
-                .write_pending_checkpoint(&mut state.output, &pending_checkpoint)
-                .expect("failed to write pending checkpoint");
+                .write_pending_checkpoint(&mut state.output, &pending_checkpoint);
         }
 
         state.output.set_checkpoint_queue_drained(queue_drained);
+        state.output.set_commit_timestamp(commit_info.timestamp);
 
         commit_height
     }
@@ -1757,6 +1967,63 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         ))
     }
 
+    /// Passes this commit's copy counts to the staggered-submission signal and updates
+    /// the signal metrics.
+    ///
+    /// The signal measures copies, not transactions, because copies are what waste
+    /// bandwidth. A copy counts as excess when the transaction has already reached
+    /// the number of proposers it paid for, or the free minimum if that is larger.
+    /// This count carries across commits while the transaction stays in the processed
+    /// cache. Copies are counted on arrival, so a deferred transaction counts as unique
+    /// only once.
+    ///
+    /// The signal always runs. It changes staggering only when both the protocol flag
+    /// and the node config enable it. Otherwise the metrics still show what it would do.
+    fn record_duplication_signal(&self, state: &CommitHandlerState) {
+        self.metrics
+            .staggered_submission_excess_copies
+            .observe(state.staggering_counts.excess_copies as f64);
+        // These counters let dashboards recompute the ratio over any time window.
+        for (kind, copies) in state.staggering_counts.by_kind() {
+            self.metrics
+                .staggered_submission_commit_copies
+                .with_label_values(&[kind])
+                .inc_by(copies);
+        }
+        let staggered = self.epoch_store.staggered_submission();
+        let outcome = staggered.record_commit(
+            state.staggering_counts.excess_copies,
+            state.staggering_counts.unique_user_txns,
+            state.staggering_counts.consensus_user_txns(),
+        );
+        let transition = outcome.transition;
+        self.metrics
+            .staggered_submission_duplication_ratio
+            .set(outcome.duplication_ratio);
+        self.metrics
+            .staggered_submission_window_consensus_user_transactions
+            .set(outcome.window_consensus_user_txns as i64);
+        // The gauges are set on every commit so they reset when a new epoch starts.
+        self.metrics
+            .staggered_submission_signal_band
+            .set(staggered.signal_band() as i64);
+        self.metrics
+            .staggered_submission_active
+            .set(staggered.is_active() as i64);
+        if let Some(band) = transition {
+            self.metrics
+                .staggered_submission_signal_transitions
+                .with_label_values(&[crate::staggered_submission::signal_band_label(band)])
+                .inc();
+            self.metrics
+                .staggered_submission_band_duration_commits
+                .with_label_values(&[crate::staggered_submission::signal_band_label(
+                    outcome.previous_band,
+                )])
+                .observe(outcome.commits_in_previous_band as f64);
+        }
+    }
+
     fn handle_deferral_and_cancellation(
         &self,
         state: &mut CommitHandlerState,
@@ -1773,29 +2040,32 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         let tx_digest = *transaction.tx().digest();
 
         // Check for unpaid amplification before other deferral checks.
-        // SIP-45: Paid amplification allows (gas_price / RGP + 1) submissions.
+        // SIP-45: the gas price pays for `paid_proposer_count` submissions.
         // Transactions with more duplicates than paid for are deferred.
         //
         // A transaction that names its proposers has already had its amplification bounded by
         // validity_check, which sizes the proposer set against the gas price, so there is nothing
         // left to charge for here. A set recorded for another epoch is ignored and so bounds
         // nothing, leaving the transaction subject to deferral like any other.
-        if protocol_config.defer_unpaid_amplification()
-            && !transaction
-                .tx()
-                .transaction_data()
-                .expiration()
-                .restricts_proposers(self.epoch_store.epoch())
-        {
+        let restricts_proposers = transaction
+            .tx()
+            .transaction_data()
+            .expiration()
+            .restricts_proposers(self.epoch_store.epoch());
+        if restricts_proposers {
+            assert_reachable!("committed a proposer-restricted transaction");
+        }
+        if protocol_config.defer_unpaid_amplification() && !restricts_proposers {
             let occurrence_count = state
                 .occurrence_counts
                 .get(&tx_digest)
                 .copied()
                 .unwrap_or(0);
 
-            let rgp = self.epoch_store.reference_gas_price();
-            let gas_price = transaction.tx().transaction_data().gas_price();
-            let allowed_count = (gas_price / rgp.max(1)) + 1;
+            let allowed_count = paid_proposer_count(
+                transaction.tx().transaction_data().gas_price(),
+                self.epoch_store.reference_gas_price(),
+            );
 
             if occurrence_count as u64 > allowed_count {
                 self.metrics
@@ -1874,9 +2144,23 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                         conflict_info.gas_object_conflicts,
                         conflict_info.non_gas_object_conflicts,
                     );
-                    assert_reachable!(
-                        "Successfully deferred transaction attempting to double spend owned object."
+                    assert_reachable_gated!(
+                        "Successfully deferred transaction attempting to double spend owned object.",
+                        |pc| pc.defer_owned_object_double_spend()
                     );
+                    if transaction.tx().transaction_data().uses_randomness()
+                        && state.randomness_round.is_none()
+                    {
+                        // Precondition for the deferral-key collision flagged in
+                        // collect_transactions_to_schedule: at the next commit without
+                        // randomness this transaction re-defers to Randomness{original
+                        // round}, the key that round's fresh randomness deferrals are
+                        // stored under.
+                        assert_reachable_gated!(
+                            "Double-spend deferred a randomness-using transaction at a round without randomness.",
+                            |pc| pc.defer_owned_object_double_spend()
+                        );
+                    }
                     deferred_txns
                         .entry(deferral_key)
                         .or_default()
@@ -2025,7 +2309,6 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                 &mut state.output,
                 commit_info.round,
             )
-            .expect("db error")
             .into_iter()
             .flat_map(|(key, txns)| txns.into_iter().map(move |tx| (key, tx)))
             .map(|(key, tx)| {
@@ -2042,7 +2325,6 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             let txns: Vec<_> = self
                 .epoch_store
                 .load_deferred_transactions_for_randomness_v2(&mut state.output)
-                .expect("db error")
                 .into_iter()
                 .flat_map(|(key, txns)| txns.into_iter().map(move |tx| (key, tx)))
                 .map(|(key, tx)| {
@@ -2082,8 +2364,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                     commit_info.round,
                     for_randomness,
                     txns,
-                )
-                .expect("db error"),
+                ),
             self.epoch_store.protocol_config(),
             for_randomness,
             self.congestion_logger.is_some(),
@@ -2210,7 +2491,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         randomness_manager: Option<&mut RandomnessManager>,
         randomness_dkg_messages: Vec<(AuthorityName, Vec<u8>)>,
         randomness_dkg_confirmations: Vec<(AuthorityName, Vec<u8>)>,
-    ) {
+    ) -> Result<(), RuntimeShutdown> {
         if !self.epoch_store.randomness_state_enabled() {
             let num_dkg_messages = randomness_dkg_messages.len();
             let num_dkg_confirmations = randomness_dkg_confirmations.len();
@@ -2221,7 +2502,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                     num_dkg_confirmations
                 );
             }
-            return;
+            return Ok(());
         }
 
         let randomness_manager =
@@ -2236,26 +2517,30 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             randomness_dkg_confirmations,
         );
 
-        // Keep advancing the DKG state machine until it is resolved, regardless of
-        // whether new messages/confirmations were processed this commit. Preserve
-        // the mainnet epoch fallback until the protocol flag is active everywhere.
-        let always_advance_dkg_to_resolution = (self
-            .epoch_store
-            .protocol_config()
-            .always_advance_dkg_to_resolution()
-            || (self.epoch_store.get_chain() == Chain::Mainnet
-                && self.epoch_store.epoch() >= 1143))
+        let protocol_config = self.epoch_store.protocol_config();
+        // Once timeout failure is derived per commit, merge and completion can only make progress
+        // when new consensus material arrives.
+        let always_advance_dkg_to_resolution = !protocol_config
+            .allow_dkg_completion_after_timeout()
+            && (protocol_config.always_advance_dkg_to_resolution()
+                || (self.epoch_store.get_chain() == Chain::Mainnet
+                    && self.epoch_store.epoch() >= 1143))
             && randomness_manager.dkg_status() == DkgStatus::Pending;
 
         if randomness_dkg_updates
             || randomness_dkg_confirmation_updates
             || always_advance_dkg_to_resolution
         {
-            randomness_manager
+            match randomness_manager
                 .advance_dkg(&mut state.output, commit_info.round)
                 .await
-                .expect("epoch ended");
+            {
+                Ok(()) => {}
+                Err(AdvanceDkgError::RuntimeShutdown) => return Err(RuntimeShutdown),
+                Err(AdvanceDkgError::Sui(e)) => panic!("failed to advance randomness DKG: {e:?}"),
+            }
         }
+        Ok(())
     }
 
     fn process_randomness_dkg_messages(
@@ -2586,11 +2871,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             }
             prefetch_refs.sort();
             prefetch_refs.dedup();
-            // On a read error fall back to an empty map (treat refs as unlocked) — the
-            // same lenient behavior the per-transaction read had.
-            self.epoch_store
-                .get_owned_object_locks_map(&prefetch_refs)
-                .unwrap_or_default()
+            self.epoch_store.get_owned_object_locks_map(&prefetch_refs)
         };
 
         for (block, parsed_transactions) in block_transactions {
@@ -2934,6 +3215,8 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
         transactions: Vec<(SequencedConsensusTransactionKind, u32)>,
     ) -> Vec<VerifiedSequencedConsensusTransaction> {
         let _scope = monitored_scope("ConsensusCommitHandler::deduplicate_consensus_txns");
+        let epoch = self.epoch_store.epoch();
+        let rgp = self.epoch_store.reference_gas_price().max(1);
         let mut all_transactions = Vec::new();
 
         // Track occurrence counts for each transaction key within this commit.
@@ -2987,7 +3270,38 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
             *count += 1;
             let in_commit = *count > 1;
 
-            let in_cache = self.processed_cache.put(key.clone(), ()).is_some();
+            let (total_occurrences, in_cache) = match self.processed_cache.get_mut(&key) {
+                Some(total) => {
+                    *total = total.saturating_add(1);
+                    (*total, true)
+                }
+                None => {
+                    // If the key was evicted during this commit, the commit's own count
+                    // is still correct. Only counts from earlier commits are lost.
+                    let total = u64::from(*count);
+                    self.processed_cache.put(key.clone(), total);
+                    (total, false)
+                }
+            };
+            let user_transaction = match &verified_transaction.0.transaction {
+                SequencedConsensusTransactionKind::External(transaction) => {
+                    transaction.kind.as_user_transaction()
+                }
+                SequencedConsensusTransactionKind::System(_) => None,
+            };
+            if let Some(transaction) = user_transaction {
+                let tx_data = transaction.data().transaction_data();
+                if !tx_data.expiration().restricts_proposers(epoch) {
+                    let allowance = paid_proposer_count(tx_data.gas_price(), rgp);
+                    if total_occurrences > allowance {
+                        state.staggering_counts.excess_copies += 1;
+                    } else if total_occurrences > 1 {
+                        state.staggering_counts.paid_duplicate_copies += 1;
+                    }
+                } else if total_occurrences > 1 {
+                    state.staggering_counts.restricted_duplicate_copies += 1;
+                }
+            }
             if in_commit || in_cache {
                 self.metrics.skipped_consensus_txns_cache_hit.inc();
                 continue;
@@ -3001,6 +3315,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
                 continue;
             }
 
+            state.staggering_counts.unique_user_txns += u64::from(user_transaction.is_some());
             first_commit_keys.insert(key.clone());
 
             state.output.record_consensus_message_processed(key);
@@ -3151,7 +3466,7 @@ impl<C: CheckpointServiceNotify + Send + Sync> ConsensusHandler<C> {
 /// Sends transactions to the execution scheduler in a separate task,
 /// to avoid blocking consensus handler.
 pub(crate) type SchedulerMessage = (
-    Vec<(Schedulable, AssignedVersions)>,
+    Vec<(Schedulable, ExecutionEnv)>,
     Option<SettlementBatchInfo>,
 );
 
@@ -3178,7 +3493,7 @@ impl ExecutionSchedulerSender {
 
     fn send(
         &self,
-        transactions: Vec<(Schedulable, AssignedVersions)>,
+        transactions: Vec<(Schedulable, ExecutionEnv)>,
         settlement: Option<SettlementBatchInfo>,
     ) {
         let _ = self.sender.send((transactions, settlement));
@@ -3191,14 +3506,10 @@ impl ExecutionSchedulerSender {
     ) {
         while let Some((transactions, settlement)) = recv.recv().await {
             let _guard = monitored_scope("ConsensusHandler::enqueue");
-            let txns = transactions
-                .into_iter()
-                .map(|(txn, versions)| (txn, ExecutionEnv::new().with_assigned_versions(versions)))
-                .collect();
             if let Some(settlement) = settlement {
-                settlement_scheduler.enqueue_v2(txns, settlement, &epoch_store);
+                settlement_scheduler.enqueue_v2(transactions, settlement, &epoch_store);
             } else {
-                settlement_scheduler.enqueue(txns, &epoch_store);
+                settlement_scheduler.enqueue(transactions, &epoch_store);
             }
         }
     }
@@ -3224,7 +3535,7 @@ impl MysticetiConsensusHandler {
         last_processed_commit_at_startup: CommitIndex,
         mut consensus_handler: ConsensusHandler<CheckpointService>,
         mut commit_receiver: UnboundedReceiver<consensus_core::CommittedSubDag>,
-        commit_consumer_monitor: Arc<CommitConsumerMonitor>,
+        consumer_monitor: Arc<ConsumerMonitor>,
     ) -> Self {
         debug!(
             last_processed_commit_at_startup,
@@ -3267,12 +3578,16 @@ impl MysticetiConsensusHandler {
                 let commit_index = consensus_commit.commit_ref.index;
                 if commit_index <= last_processed_commit_at_startup {
                     consensus_handler.handle_prior_consensus_commit(consensus_commit);
-                } else {
-                    consensus_handler
-                        .handle_consensus_commit(consensus_commit, transactions)
-                        .await;
+                } else if let Err(e) = consensus_handler
+                    .handle_consensus_commit(consensus_commit, transactions)
+                    .await
+                {
+                    info!(
+                        "Consensus commit {commit_index} was not handled ({e:?}); it will be replayed after restart"
+                    );
+                    break;
                 }
-                commit_consumer_monitor.set_highest_handled_commit(commit_index);
+                consumer_monitor.set_highest_handled_commit(commit_index);
             }
         }));
         Self { tasks }
@@ -3621,12 +3936,17 @@ impl CommitIntervalObserver {
 }
 
 #[cfg(test)]
+#[path = "unit_tests/staggered_submission_signal_tests.rs"]
+mod staggering_signal_tests;
+
+#[cfg(test)]
 mod tests {
     use consensus_core::{
         BlockAPI, CommitDigest, CommitRef, CommittedSubDag, TestBlock, Transaction, VerifiedBlock,
     };
     use futures::pin_mut;
     use prometheus::Registry;
+    use sui_macros::sim_test;
     use sui_protocol_config::{ConsensusTransactionOrdering, ProtocolConfig};
     use sui_types::{
         base_types::ExecutionDigests,
@@ -3645,6 +3965,10 @@ mod tests {
             CertifiedTransaction, TransactionData, TransactionDataAPI, VerifiedCertificate,
         },
     };
+
+    use sui_types::SUI_RANDOMNESS_STATE_OBJECT_ID;
+    use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
+    use sui_types::transaction::{ObjectArg, SharedObjectMutability};
 
     use super::*;
     use crate::{
@@ -3703,7 +4027,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[sim_test]
     async fn test_epoch_close_deadline_preserves_pre_deadline_blocking() {
         let state = TestAuthorityBuilder::new()
             .with_protocol_config(epoch_close_deadline_config(Some(100)))
@@ -3732,7 +4056,6 @@ mod tests {
         assert!(
             epoch_store
                 .get_pending_checkpoints(None)
-                .unwrap()
                 .iter()
                 .all(|(_, checkpoint)| !checkpoint.details.last_of_epoch)
         );
@@ -3747,7 +4070,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[sim_test]
     async fn test_epoch_close_deadline_none_preserves_indefinite_blocking() {
         let state = TestAuthorityBuilder::new()
             .with_protocol_config(epoch_close_deadline_config(None))
@@ -3775,7 +4098,7 @@ mod tests {
         assert!(!reconfig_state.is_reject_all_tx());
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[sim_test]
     async fn test_epoch_close_deadline_is_inert_without_deferred_transactions() {
         let state = TestAuthorityBuilder::new()
             .with_protocol_config(epoch_close_deadline_config(Some(100)))
@@ -3798,7 +4121,7 @@ mod tests {
                 .get_reconfig_state_read_lock_guard()
                 .is_reject_all_tx()
         );
-        let checkpoints = epoch_store.get_pending_checkpoints(None).unwrap();
+        let checkpoints = epoch_store.get_pending_checkpoints(None);
         assert!(checkpoints.last().unwrap().1.details.last_of_epoch);
         assert_eq!(
             setup
@@ -3811,7 +4134,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[sim_test]
     async fn test_epoch_close_deadline_counts_abandoned_transactions_and_closes_first() {
         let state = TestAuthorityBuilder::new()
             .with_protocol_config(epoch_close_deadline_config(Some(100)))
@@ -3842,7 +4165,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[sim_test]
     async fn test_epoch_close_deadline_does_not_report_transactions_drained_in_commit() {
         let state = TestAuthorityBuilder::new()
             .with_protocol_config(epoch_close_deadline_config(Some(100)))
@@ -3936,7 +4259,7 @@ mod tests {
             .await;
     }
 
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[sim_test]
     async fn test_consensus_commit_handler() {
         telemetry_subscribers::init_for_testing();
 
@@ -4127,7 +4450,7 @@ mod tests {
         state.execution_scheduler().check_empty_for_testing().await;
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[sim_test]
     async fn test_dropped_owned_object_lock_conflict_is_marked_processed() {
         telemetry_subscribers::init_for_testing();
 
@@ -4141,7 +4464,6 @@ mod tests {
 
         let state = TestAuthorityBuilder::new()
             .with_starting_objects(&all_objects)
-            .skip_genesis_owner_index()
             .build()
             .await;
         let epoch_store = state.epoch_store_for_testing();
@@ -4228,9 +4550,7 @@ mod tests {
             NotifyReadConsensusTxStatusResult::Status(ConsensusTxStatus::Dropped)
         ));
 
-        let locks = epoch_store
-            .get_owned_object_locks_map(&[owned_object_ref])
-            .unwrap();
+        let locks = epoch_store.get_owned_object_locks_map(&[owned_object_ref]);
         assert_eq!(locks.get(&owned_object_ref), Some(&winner_digest));
         assert!(
             epoch_store
@@ -4249,11 +4569,214 @@ mod tests {
             epoch_store.consensus_messages_processed_notify(vec![loser_key]),
         )
         .await
-        .expect("processed notification for dropped transaction should resolve")
-        .unwrap();
+        .expect("processed notification for dropped transaction should resolve");
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[sim_test]
+    async fn test_scheduled_transaction_carries_commit_timestamp() {
+        telemetry_subscribers::init_for_testing();
+
+        let (sender, keypair) = deterministic_random_account_key();
+        let gas_object = Object::with_id_owner_for_testing(ObjectID::random(), sender);
+        let state = TestAuthorityBuilder::new()
+            .with_starting_objects(std::slice::from_ref(&gas_object))
+            .build()
+            .await;
+
+        let transaction = test_user_transaction(&state, sender, &keypair, gas_object, vec![]).await;
+        let digest = *transaction.tx().digest();
+        let consensus_tx =
+            ConsensusTransaction::new_user_transaction_v2_message(&state.name, transaction.into());
+
+        // Commit timestamps are not allowed to precede the epoch start.
+        let commit_timestamp_ms = state
+            .epoch_store_for_testing()
+            .epoch_start_config()
+            .epoch_start_timestamp_ms()
+            + 1_234;
+        let mut setup = setup_consensus_handler_for_testing(&state).await;
+        setup
+            .consensus_handler
+            .handle_consensus_commit_for_test(TestConsensusCommit::new(
+                vec![consensus_tx],
+                100,
+                commit_timestamp_ms,
+                10,
+            ))
+            .await;
+
+        let captured_timestamp = || {
+            setup
+                .captured_transactions
+                .lock()
+                .iter()
+                .flat_map(|(txns, _)| txns.iter())
+                .find(|(s, _)| s.key() == TransactionKey::Digest(digest))
+                .map(|(_, env)| env.consensus_commit_timestamp_ms)
+        };
+        for _ in 0..100 {
+            if captured_timestamp().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(captured_timestamp(), Some(Some(commit_timestamp_ms)));
+    }
+
+    /// A transaction deferred for congestion before its `max_timestamp` and scheduled by a commit
+    /// after it fails with `TransactionExpired`. With a zero congestion budget, the first
+    /// transaction on the shared object is scheduled and the second is deferred. The rounds
+    /// skipped before the next commit clear the object's congestion debt, so that commit
+    /// schedules the second transaction.
+    #[sim_test]
+    async fn test_deferred_transaction_expires_at_scheduling_commit() {
+        use crate::consensus_adapter::consensus_tests::test_user_transaction_with_expiration;
+        use sui_protocol_config::{ExecutionTimeEstimateParams, PerObjectCongestionControlMode};
+        use sui_types::effects::TransactionEffectsAPI as _;
+        use sui_types::execution_status::{ExecutionErrorKind, ExecutionStatus};
+        use sui_types::transaction::TransactionExpiration;
+        telemetry_subscribers::init_for_testing();
+
+        let mut protocol_config = ProtocolConfig::get_for_max_version_UNSAFE();
+        protocol_config.set_enable_timestamp_transaction_expiration_for_testing(true);
+        protocol_config.set_per_object_congestion_control_mode_for_testing(
+            PerObjectCongestionControlMode::ExecutionTimeEstimate(ExecutionTimeEstimateParams {
+                target_utilization: 0,
+                allowed_txn_cost_overage_burst_limit_us: 0,
+                max_estimate_us: u64::MAX,
+                randomness_scalar: 100,
+                stored_observations_num_included_checkpoints: 10,
+                stored_observations_limit: u64::MAX,
+                stake_weighted_median_threshold: 0,
+                default_none_duration_for_new_keys: false,
+                observations_chunk_size: None,
+            }),
+        );
+        protocol_config.set_max_deferral_rounds_for_congestion_control_for_testing(1_000);
+
+        let (sender, keypair) = deterministic_random_account_key();
+        let gas_objects: Vec<_> = (0..2)
+            .map(|_| Object::with_id_owner_for_testing(ObjectID::random(), sender))
+            .collect();
+        let shared_object = Object::shared_for_testing();
+        let mut starting_objects = gas_objects.clone();
+        starting_objects.push(shared_object.clone());
+        let state = TestAuthorityBuilder::new()
+            .with_starting_objects(&starting_objects)
+            .with_protocol_config(protocol_config)
+            .build()
+            .await;
+        let epoch_store = state.epoch_store_for_testing();
+
+        // Commit timestamps are not allowed to precede the epoch start.
+        let epoch_start_ms = epoch_store.epoch_start_config().epoch_start_timestamp_ms();
+        let first_commit_ms = epoch_start_ms + 1_000;
+        let second_commit_ms = epoch_start_ms + 5_000;
+        let max_timestamp = first_commit_ms / 1000 + 1;
+        assert!(second_commit_ms / 1000 > max_timestamp);
+
+        let mut digests = Vec::new();
+        let mut consensus_transactions = Vec::new();
+        for gas_object in gas_objects {
+            let transaction = test_user_transaction_with_expiration(
+                &state,
+                sender,
+                &keypair,
+                gas_object,
+                vec![shared_object.clone()],
+                TransactionExpiration::ValidDuring {
+                    min_epoch: Some(epoch_store.epoch()),
+                    max_epoch: Some(epoch_store.epoch()),
+                    min_timestamp: None,
+                    max_timestamp: Some(max_timestamp),
+                    chain: state.get_chain_identifier(),
+                    nonce: 0,
+                },
+            )
+            .await;
+            digests.push(*transaction.tx().digest());
+            consensus_transactions.push(ConsensusTransaction::new_user_transaction_v2_message(
+                &state.name,
+                transaction.into(),
+            ));
+        }
+
+        let mut setup = setup_consensus_handler_for_testing(&state).await;
+        setup
+            .consensus_handler
+            .handle_consensus_commit_for_test(TestConsensusCommit::new(
+                consensus_transactions,
+                1,
+                first_commit_ms,
+                1,
+            ))
+            .await;
+        setup
+            .consensus_handler
+            .handle_consensus_commit_for_test(TestConsensusCommit::new(
+                vec![],
+                10,
+                second_commit_ms,
+                2,
+            ))
+            .await;
+
+        let scheduled = || {
+            let captured = setup.captured_transactions.lock();
+            digests
+                .iter()
+                .map(|digest| {
+                    captured.iter().flat_map(|(txns, _)| txns.iter()).find_map(
+                        |(schedulable, env)| match schedulable {
+                            Schedulable::Transaction(tx) if tx.digest() == digest => {
+                                Some((tx.clone(), env.clone()))
+                            }
+                            _ => None,
+                        },
+                    )
+                })
+                .collect::<Option<Vec<_>>>()
+        };
+        for _ in 0..100 {
+            if scheduled().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut scheduled = scheduled().expect("both transactions are scheduled");
+        // The later transaction reads the shared object version the earlier one writes.
+        scheduled.sort_by_key(|(_, env)| env.consensus_commit_timestamp_ms);
+
+        let mut statuses = Vec::new();
+        for (tx, env) in scheduled {
+            let commit_ms = env.consensus_commit_timestamp_ms;
+            let (effects, _) = state
+                .try_execute_immediately(&tx, env, &epoch_store)
+                .unwrap();
+            let error = match effects.status() {
+                ExecutionStatus::Success => None,
+                ExecutionStatus::Failure(failure) => Some(failure.error.clone()),
+            };
+            statuses.push((commit_ms, error));
+        }
+        // The test transaction calls a function that does not exist, so it fails in Move when it
+        // runs.
+        assert_eq!(
+            statuses,
+            vec![
+                (
+                    Some(first_commit_ms),
+                    Some(ExecutionErrorKind::FunctionNotFound)
+                ),
+                (
+                    Some(second_commit_ms),
+                    Some(ExecutionErrorKind::TransactionExpired)
+                ),
+            ]
+        );
+    }
+
+    #[sim_test]
     async fn test_rejected_transaction_sets_status_and_is_not_marked_processed() {
         telemetry_subscribers::init_for_testing();
 
@@ -4263,7 +4786,6 @@ mod tests {
 
         let state = TestAuthorityBuilder::new()
             .with_starting_objects(&[gas_object.clone(), owned_object.clone()])
-            .skip_genesis_owner_index()
             .build()
             .await;
         let epoch_store = state.epoch_store_for_testing();
@@ -4306,7 +4828,7 @@ mod tests {
         assert!(!epoch_store.is_consensus_message_processed(&key).unwrap());
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[sim_test]
     async fn test_user_transaction_ignored_at_epoch_close_sets_dropped_status() {
         telemetry_subscribers::init_for_testing();
 
@@ -4316,7 +4838,6 @@ mod tests {
 
         let state = TestAuthorityBuilder::new()
             .with_starting_objects(&[gas_object.clone(), owned_object.clone()])
-            .skip_genesis_owner_index()
             .build()
             .await;
         let epoch_store = state.epoch_store_for_testing();
@@ -4376,7 +4897,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[sim_test]
     async fn test_user_transaction_after_end_of_publish_sets_dropped_status() {
         telemetry_subscribers::init_for_testing();
 
@@ -4386,7 +4907,6 @@ mod tests {
 
         let state = TestAuthorityBuilder::new()
             .with_starting_objects(&[gas_object.clone(), owned_object.clone()])
-            .skip_genesis_owner_index()
             .build()
             .await;
         let epoch_store = state.epoch_store_for_testing();
@@ -4487,7 +5007,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[sim_test]
     async fn test_checkpoint_signature_dedup() {
         telemetry_subscribers::init_for_testing();
 
@@ -4602,7 +5122,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[sim_test]
     async fn test_verify_consensus_transaction_filters_mismatched_authorities() {
         telemetry_subscribers::init_for_testing();
 
@@ -4759,7 +5279,7 @@ mod tests {
     /// catching up can process commits without verifying every block. Updates are
     /// attributed to the consensus block author, so spoofed authority claims are
     /// still dropped.
-    #[tokio::test(flavor = "current_thread")]
+    #[sim_test]
     async fn test_deny_config_updates_applied_at_commit() {
         telemetry_subscribers::init_for_testing();
 
@@ -4848,6 +5368,120 @@ mod tests {
             !snapshot.contains_key(&AuthorityName::ZERO),
             "spoofed authority claim should be dropped"
         );
+    }
+
+    /// A transaction whose shared inputs include the randomness state object, so
+    /// `uses_randomness()` is true. Gas is random, so every call yields a new digest.
+    fn randomness_user_txn() -> VerifiedExecutableTransactionWithAliases {
+        let (committee, keypairs) = Committee::new_simple_test_committee();
+        let (sender, sender_keypair) = deterministic_random_account_key();
+        let mut builder = ProgrammableTransactionBuilder::new();
+        builder
+            .obj(ObjectArg::SharedObject {
+                id: SUI_RANDOMNESS_STATE_OBJECT_ID,
+                initial_shared_version: 1.into(),
+                mutability: SharedObjectMutability::Immutable,
+            })
+            .unwrap();
+        let tx = sui_types::transaction::Transaction::from_data_and_signer(
+            TransactionData::new_programmable(
+                sender,
+                vec![random_object_ref()],
+                builder.finish(),
+                1_000_000,
+                1_000,
+            ),
+            vec![&sender_keypair],
+        );
+        let tx = VerifiedExecutableTransaction::new_from_certificate(
+            VerifiedCertificate::new_unchecked(
+                CertifiedTransaction::new_from_keypairs_for_testing(
+                    tx.into_data(),
+                    &keypairs,
+                    &committee,
+                ),
+            ),
+        );
+        VerifiedExecutableTransactionWithAliases::no_aliases(tx)
+    }
+
+    /// Seeds the deferral-key collision: a randomness-using transaction deferred at
+    /// round 1 by a check that precedes the randomness check (owned-object double spend)
+    /// carries ConsensusRound{2, 1}. The test authority's DKG never completes, so no
+    /// commit generates randomness: reloaded at round 2, that transaction re-defers to
+    /// Randomness{1} - the key still holding round 1's fresh randomness deferrals.
+    /// Returns the digests of (parked randomness deferral, re-deferring transaction).
+    fn seed_deferral_key_collision(
+        epoch_store: &AuthorityPerEpochStore,
+    ) -> (TransactionDigest, TransactionDigest) {
+        let parked = randomness_user_txn();
+        let redeferred = randomness_user_txn();
+        let parked_digest = *parked.tx().digest();
+        let redeferred_digest = *redeferred.tx().digest();
+        // Round 1, no randomness generated: fresh randomness-using transactions were
+        // deferred under Randomness{1}...
+        epoch_store.insert_deferred_transactions_for_test(
+            DeferralKey::new_for_randomness(1),
+            vec![parked],
+        );
+        // ...while another randomness-using transaction won a contested owned-object
+        // lock in that commit and was double-spend-deferred under ConsensusRound{2, 1}.
+        epoch_store.insert_deferred_transactions_for_test(
+            DeferralKey::new_for_consensus_round(2, 1),
+            vec![redeferred],
+        );
+        (parked_digest, redeferred_digest)
+    }
+
+    /// With merge_colliding_deferrals enabled (current protocol version), the round 2
+    /// re-deferral merges into Randomness{1} instead of displacing its transactions.
+    #[sim_test]
+    async fn test_deferral_key_collision_merges_entries() {
+        let state = TestAuthorityBuilder::new().build().await;
+        let epoch_store = state.epoch_store_for_testing();
+        let (parked_digest, redeferred_digest) = seed_deferral_key_collision(&epoch_store);
+
+        let mid_epoch = epoch_store
+            .next_reconfiguration_timestamp_ms()
+            .saturating_sub(10_000);
+        let mut setup = setup_consensus_handler_for_testing(&state).await;
+        setup
+            .consensus_handler
+            .handle_consensus_commit_for_test(TestConsensusCommit::empty(2, mid_epoch, 1))
+            .await;
+
+        let deferred = epoch_store.get_all_deferred_transactions_for_test();
+        assert_eq!(deferred.len(), 1);
+        let (key, txns) = &deferred[0];
+        assert_eq!(*key, DeferralKey::new_for_randomness(1));
+        let digests: Vec<_> = txns.iter().map(|t| *t.tx().digest()).collect();
+        // Previously parked transactions keep their position ahead of the re-deferral.
+        assert_eq!(digests, vec![parked_digest, redeferred_digest]);
+    }
+
+    /// With merge_colliding_deferrals disabled, the last-writer-wins insert of older
+    /// protocol versions is preserved and the collision sensor flags the displaced
+    /// transactions (debug_fatal panics under test configuration).
+    #[tokio::test(flavor = "current_thread")]
+    #[should_panic(expected = "Deferral key collision displaced finalized transactions")]
+    async fn test_deferral_key_collision_displaces_randomness_deferrals() {
+        let mut protocol_config = ProtocolConfig::get_for_max_version_UNSAFE();
+        protocol_config.set_merge_colliding_deferrals_for_testing(false);
+        let state = TestAuthorityBuilder::new()
+            .with_protocol_config(protocol_config)
+            .build()
+            .await;
+        let epoch_store = state.epoch_store_for_testing();
+        seed_deferral_key_collision(&epoch_store);
+
+        let mid_epoch = epoch_store
+            .next_reconfiguration_timestamp_ms()
+            .saturating_sub(10_000);
+        let mut setup = setup_consensus_handler_for_testing(&state).await;
+        setup
+            .consensus_handler
+            .handle_consensus_commit_for_test(TestConsensusCommit::empty(2, mid_epoch, 1))
+            .await;
     }
 
     fn user_txn(gas_price: u64) -> VerifiedExecutableTransactionWithAliases {
@@ -4949,6 +5583,223 @@ mod tests {
             let pending = queue.flush(1000 + min_interval, false);
             assert!(pending.is_some());
             assert!(queue.pending_roots.is_empty());
+        }
+
+        // Builds a chunk of distinct keys without signing certificates, which push_chunk does not
+        // need.
+        fn make_key_chunk(tx_count: usize, height: u64) -> Chunk {
+            Chunk {
+                schedulables: (0..tx_count as u32)
+                    .map(|i| Schedulable::ConsensusCommitPrologue(0, height, i))
+                    .collect(),
+                settlement: None,
+                height,
+            }
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct CommitResult {
+            // Each entry lists the root heights of one emitted checkpoint.
+            checkpoints: Vec<Vec<u64>>,
+            regular_heights: Vec<u64>,
+            randomness_heights: Vec<u64>,
+            drained: bool,
+            forced_drain: bool,
+        }
+
+        // Runs one commit through push_commit, with one regular chunk per entry of `regular`
+        // and one randomness chunk per entry of `randomness`.
+        fn run_commit_with(
+            queue: &mut CheckpointQueue,
+            commit: u32,
+            ts: u64,
+            regular: &[usize],
+            randomness: &[usize],
+            final_round: bool,
+        ) -> CommitResult {
+            let mut chunks = |sizes: &[usize]| -> Vec<Chunk> {
+                sizes
+                    .iter()
+                    .map(|&n| make_key_chunk(n, queue.next_height()))
+                    .collect()
+            };
+            let regular = chunks(regular);
+            let randomness = chunks(randomness);
+            let regular_heights = regular.iter().map(|c| c.height).collect();
+            let randomness_heights = randomness.iter().map(|c| c.height).collect();
+            let result = queue.push_commit(
+                regular,
+                randomness,
+                &default_versions(),
+                QueuedCommit {
+                    timestamp: ts,
+                    consensus_commit_ref: make_commit_ref(commit),
+                    rejected_transactions_digest: Digest::default(),
+                },
+                final_round,
+            );
+            CommitResult {
+                checkpoints: result
+                    .checkpoints
+                    .iter()
+                    .map(|c| c.roots.iter().map(|r| r.height).collect())
+                    .collect(),
+                regular_heights,
+                randomness_heights,
+                drained: result.drained,
+                forced_drain: result.forced_drain,
+            }
+        }
+
+        fn run_commit(
+            queue: &mut CheckpointQueue,
+            commit: u32,
+            ts: u64,
+            regular: &[usize],
+            randomness: &[usize],
+        ) -> CommitResult {
+            run_commit_with(queue, commit, ts, regular, randomness, false)
+        }
+
+        // Returns the run length at each commit end.
+        fn undrained_runs(
+            with_limit: bool,
+            commit_spacing_ms: u64,
+            max_tx: usize,
+            regular: &[usize],
+            randomness: &[usize],
+        ) -> Vec<u32> {
+            let mut queue = CheckpointQueue::new_for_testing(0, 0, 0, max_tx, 200);
+            if !with_limit {
+                queue.undrained_flush_ms = None;
+            }
+            let mut run = 0;
+            let mut runs = Vec::new();
+            for commit in 1..=60u32 {
+                let ts = 1000 + u64::from(commit) * commit_spacing_ms;
+                if run_commit(&mut queue, commit, ts, regular, randomness).drained {
+                    run = 0;
+                } else {
+                    run += 1;
+                }
+                runs.push(run);
+            }
+            runs
+        }
+
+        #[test]
+        fn test_queue_drains_under_sustained_load() {
+            // Every commit overflows max_tx and restarts the interval timer, so only the forced
+            // flush drains the queue: within 1000 ms, or 10 commits, of commit time.
+            let runs = undrained_runs(true, 100, 10, &[10, 5], &[]);
+            assert_eq!(runs.iter().max(), Some(&10));
+            let runs = undrained_runs(false, 100, 10, &[10, 5], &[]);
+            assert_eq!(runs.last(), Some(&60));
+        }
+
+        #[test]
+        fn test_queue_drains_when_every_commit_has_randomness() {
+            // Commits at 0, 500 and 1000 ms into a run: the third reaches the limit.
+            let runs = undrained_runs(true, 500, 1000, &[3], &[1]);
+            assert_eq!(runs.iter().max(), Some(&2));
+            // Runs at 300 ms spacing reach 1000 ms at the fifth commit.
+            let runs = undrained_runs(true, 300, 1000, &[3], &[1]);
+            assert_eq!(runs.iter().max(), Some(&4));
+            let runs = undrained_runs(false, 500, 1000, &[3], &[1]);
+            assert_eq!(runs.last(), Some(&60));
+        }
+
+        // A forced flush must not put the commit's regular roots in the same checkpoint as its
+        // randomness roots, or those transactions wait for the randomness state update.
+        #[test]
+        fn test_forced_flush_keeps_randomness_separate() {
+            let mut queue = CheckpointQueue::new_for_testing(0, 0, 0, 10, 200);
+            let mut forced = 0;
+            for commit in 1..=60u32 {
+                let ts = 1000 + u64::from(commit) * 100;
+                let result = run_commit(&mut queue, commit, ts, &[10, 5], &[1]);
+                if !result.forced_drain {
+                    continue;
+                }
+                forced += 1;
+                assert!(result.drained);
+                for checkpoint in &result.checkpoints {
+                    let has_randomness = checkpoint
+                        .iter()
+                        .any(|h| result.randomness_heights.contains(h));
+                    let has_regular = checkpoint
+                        .iter()
+                        .any(|h| result.regular_heights.contains(h));
+                    assert!(
+                        !(has_randomness && has_regular),
+                        "commit {commit}: {checkpoint:?}"
+                    );
+                }
+            }
+            assert!(forced >= 5);
+        }
+
+        #[test]
+        fn test_final_round_flushes_randomness_separately() {
+            let mut queue = CheckpointQueue::new_for_testing(1000, 0, 0, 1000, 200);
+            let result = run_commit_with(&mut queue, 1, 1000, &[2], &[1], true);
+            assert_eq!(result.checkpoints, vec![vec![1], vec![2]]);
+            assert!(result.drained && !result.forced_drain);
+        }
+
+        // The limit is raised to min_checkpoint_interval_ms when that is larger.
+        #[test]
+        fn test_forced_flush_waits_for_longer_interval() {
+            let mut queue = CheckpointQueue::new_for_testing(0, 0, 0, 1000, 1500);
+            assert_eq!(queue.undrained_flush_ms, Some(1500));
+            let runs: Vec<bool> = (1..=6u32)
+                .map(|commit| {
+                    let ts = 1000 + u64::from(commit) * 500;
+                    run_commit(&mut queue, commit, ts, &[], &[1]).forced_drain
+                })
+                .collect();
+            // The run starts at 1500, and 3000 is the first commit 1500 ms into it.
+            assert_eq!(runs, vec![false, false, false, true, false, false]);
+        }
+
+        // A restarted validator rebuilds its queue at the last drained commit, from the
+        // persisted last_built_timestamp, height and checkpoint sequence. It must then form
+        // the same checkpoints as a validator that did not restart.
+        #[test]
+        fn test_queue_rebuilt_at_drained_commit_matches() {
+            let spacing = 500;
+            let mut original = CheckpointQueue::new_for_testing(0, 0, 0, 1000, 200);
+            let mut commit = 0;
+            let mut drained_count = 0;
+            // Stop right after a drained commit, where restart replay rebuilds the queue.
+            while drained_count < 3 {
+                commit += 1;
+                assert!(commit <= 20, "queue stopped draining");
+                let ts = 1000 + u64::from(commit) * spacing;
+                if run_commit(&mut original, commit, ts, &[3], &[1]).drained {
+                    drained_count += 1;
+                }
+            }
+            let mut rebuilt = CheckpointQueue::new_for_testing(
+                original.last_built_timestamp,
+                original.height,
+                original.current_checkpoint_seq,
+                1000,
+                200,
+            );
+            // At this spacing every drain comes from a forced flush.
+            let mut drains = 0;
+            for _ in 0..30 {
+                commit += 1;
+                let ts = 1000 + u64::from(commit) * spacing;
+                let expected = run_commit(&mut original, commit, ts, &[3], &[1]);
+                let actual = run_commit(&mut rebuilt, commit, ts, &[3], &[1]);
+                assert_eq!(expected, actual, "commit {commit}");
+                if expected.drained {
+                    drains += 1;
+                }
+            }
+            assert!(drains >= 5);
         }
 
         #[test]
@@ -5162,9 +6013,13 @@ mod tests {
 
             // Drain the first message from the channel.
             let msg1 = receiver.try_recv().unwrap();
+            assert!(
+                msg1.0
+                    .iter()
+                    .all(|(_, env)| env.checkpoint_seq == Some(initial_seq))
+            );
             let settlement1 = msg1.1.unwrap();
             assert_eq!(settlement1.checkpoint_seq, initial_seq);
-
             // Push a second chunk that triggers a flush of chunk1's roots.
             let chunk2 = Chunk {
                 schedulables: (0..max_tx / 2 + 1)
@@ -5186,9 +6041,13 @@ mod tests {
             // The second settlement must have checkpoint_seq = initial_seq + 1,
             // because the flush incremented current_checkpoint_seq.
             let msg2 = receiver.try_recv().unwrap();
+            assert!(
+                msg2.0
+                    .iter()
+                    .all(|(_, env)| env.checkpoint_seq == Some(initial_seq + 1))
+            );
             let settlement2 = msg2.1.unwrap();
             assert_eq!(settlement2.checkpoint_seq, initial_seq + 1);
-
             // Flush the remaining roots and verify the PendingCheckpoint's seq
             // matches the settlement's seq.
             let pending = queue.flush_forced().unwrap();

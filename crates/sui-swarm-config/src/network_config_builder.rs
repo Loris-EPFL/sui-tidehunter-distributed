@@ -512,6 +512,30 @@ impl<R: rand::RngCore + rand::CryptoRng> ConfigBuilder<R> {
             }
         };
 
+        // A per-validator setting cannot vary across a single validator, so a caller that sets
+        // one expects a larger committee.
+        if validators.len() == 1 {
+            const MSG: &str = "is per-validator but the committee has a single validator";
+            assert!(
+                !matches!(
+                    self.supported_protocol_versions_config,
+                    Some(ProtocolVersionsConfig::PerValidator(_))
+                ),
+                "supported protocol versions {MSG}"
+            );
+            assert!(
+                !matches!(
+                    self.global_state_hash_v2_enabled_config,
+                    Some(GlobalStateHashV2EnabledConfig::PerValidator(_))
+                ),
+                "global state hash v2 {MSG}"
+            );
+            assert!(
+                self.peer_deny_sync_config.is_none(),
+                "peer deny sync config {MSG}"
+            );
+        }
+
         let genesis_config = self
             .genesis_config
             .unwrap_or_else(GenesisConfig::for_local_testing);
@@ -727,7 +751,6 @@ mod test {
     use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
     use sui_types::epoch_data::EpochData;
     use sui_types::execution_params::ExecutionOrEarlyError;
-    use sui_types::gas::SuiGasStatus;
     use sui_types::in_memory_storage::InMemoryStorage;
     use sui_types::metrics::ExecutionMetrics;
     use sui_types::sui_system_state::SuiSystemStateTrait;
@@ -787,7 +810,7 @@ mod test {
                 // unsettled withdrawals for it to account for.
                 &sui_types::accumulator_root::EmptyUnsettledObjectFunds,
                 gas_data,
-                SuiGasStatus::new_unmetered(&protocol_config),
+                0, // reference gas price: unused, the genesis transaction is unmetered
                 kind,
                 None, // compat_args
                 signer,

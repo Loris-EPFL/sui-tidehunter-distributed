@@ -58,6 +58,9 @@ const SUI_ADDRESS_ALIAS_STATE_ID: address = @0xa;
 /// The hardcoded ID for the singleton ForwardingAddressRegistry object.
 const SUI_FORWARDING_ADDRESS_REGISTRY_OBJECT_ID: address = @0xfa;
 
+/// The hardcoded ID for the singleton FreezeList object.
+const SUI_FREEZE_LIST_OBJECT_ID: address = @0xcf;
+
 /// Sender is not @0x0 the system address.
 const ENotSystemAddress: u64 = 0;
 
@@ -210,6 +213,14 @@ public(package) fun forwarding_address_registry(): UID {
     }
 }
 
+/// Create the `UID` for the singleton `FreezeList` object.
+/// This should only be called once from `coin_regulation`.
+public(package) fun freeze_list(): UID {
+    UID {
+        id: ID { bytes: SUI_FREEZE_LIST_OBJECT_ID },
+    }
+}
+
 /// Get the inner `ID` of `uid`
 public fun uid_as_inner(uid: &UID): &ID {
     &uid.id
@@ -283,14 +294,22 @@ public(package) fun new_uid_from_hash(parent: address, bytes: address): UID {
     UID { id: ID { bytes } }
 }
 
+/// Returns true if `id` belongs to a shared object that is an input to this transaction.
+public(package) fun is_shared_input(id: &UID): bool {
+    is_shared_input_impl(id.id.bytes)
+}
+
 // === internal functions ===
 
 // helper for delete
 native fun delete_impl(id: address);
 
-// marks newly created UIDs from hash, tracking the root version of `parent` so that the new UID
-// `bytes` inherits the parent's root version.
+// marks newly created UIDs from hash. Unless `bytes` already has a tracked root version, it
+// inherits the root version of `parent`.
 native fun record_new_uid_from_hash(parent: address, bytes: address);
+
+// helper for is_shared_input
+native fun is_shared_input_impl(id: address): bool;
 
 #[test_only]
 /// Return the most recent created object ID.

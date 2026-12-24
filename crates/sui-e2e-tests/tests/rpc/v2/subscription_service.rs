@@ -1,9 +1,13 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::transfer_coin;
+use crate::rpc::transfer_coin;
+use crate::rpc::v2::RpcStatusExt;
 use prost::bytes::Bytes;
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
+use sui_config::local_ip_utils;
 use sui_macros::sim_test;
 use sui_rpc::Client;
 use sui_rpc::field::FieldMask;
@@ -13,6 +17,8 @@ use sui_rpc::proto::sui::rpc::v2::ExecutedTransaction;
 use sui_rpc::proto::sui::rpc::v2::SubscribeCheckpointsRequest;
 use sui_rpc::proto::sui::rpc::v2::ledger_service_client::LedgerServiceClient;
 use sui_rpc::proto::sui::rpc::v2::subscription_service_client::SubscriptionServiceClient;
+use sui_rpc_api::ledger_history::cursor::CursorKind;
+use sui_rpc_api::ledger_history::cursor::CursorToken;
 use sui_types::base_types::ObjectRef;
 use sui_types::base_types::SuiAddress;
 use sui_types::programmable_transaction_builder::ProgrammableTransactionBuilder;
@@ -20,6 +26,8 @@ use sui_types::transaction::TransactionData;
 use test_cluster::TestCluster;
 use test_cluster::TestClusterBuilder;
 use tokio_stream::StreamExt;
+use tonic::Streaming;
+use tonic::codec::CompressionEncoding;
 use tonic::transport::Channel;
 
 #[sim_test]
@@ -68,6 +76,167 @@ async fn subscribe_checkpoint() {
     }
 
     assert!(count >= 50);
+}
+
+/// The server zstd-compresses `SubscribeCheckpoints`, `SubscribeTransactions`
+/// and `SubscribeEvents` frames only for clients that advertise zstd in
+/// `grpc-accept-encoding`. A client that advertises zstd and one that does not
+/// decode the same checkpoint, transaction and event to equal messages.
+#[sim_test]
+async fn subscriptions_compress_only_for_clients_accepting_zstd() {
+    let cluster = subscription_cluster().await;
+    let sender = cluster.get_address_0();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/rpc/data/ledger_history/event/emit_test_event");
+    let (pkg, _) = super::publish_package(&cluster, sender, path).await;
+    let module = format!("{}::emit_test_event", pkg.to_canonical_string(true));
+
+    struct Subscriptions {
+        checkpoints: Streaming<v2::SubscribeCheckpointsResponse>,
+        transactions: Streaming<v2::SubscribeTransactionsResponse>,
+        events: Streaming<v2::SubscribeEventsResponse>,
+    }
+
+    fn response_encoding<T>(response: &tonic::Response<T>) -> Option<&str> {
+        response
+            .metadata()
+            .get("grpc-encoding")
+            .map(|value| value.to_str().unwrap())
+    }
+
+    async fn subscribe(
+        cluster: &TestCluster,
+        accept_zstd: bool,
+        sender: SuiAddress,
+        module: &str,
+    ) -> Subscriptions {
+        let mut client = alpha_subscription_client(cluster).await;
+        if accept_zstd {
+            client = client.accept_compressed(CompressionEncoding::Zstd);
+        }
+        let expected_encoding = accept_zstd.then_some("zstd");
+
+        let mut request = SubscribeCheckpointsRequest::default();
+        request.read_mask = Some(FieldMask::from_paths([
+            "sequence_number",
+            "digest",
+            "summary.bcs",
+            "contents.bcs",
+            "transactions.digest",
+            "transactions.effects.bcs",
+            "transactions.events.events.json",
+        ]));
+        let checkpoints = client.subscribe_checkpoints(request).await.unwrap();
+        assert_eq!(
+            response_encoding(&checkpoints),
+            expected_encoding,
+            "SubscribeCheckpoints"
+        );
+
+        let mut request = v2::SubscribeTransactionsRequest::default();
+        request.read_mask = Some(FieldMask::from_paths([
+            "digest",
+            "transaction.bcs",
+            "effects.bcs",
+            "events.events.event_type",
+            "events.events.json",
+            "balance_changes",
+        ]));
+        request.filter = Some(sender_tx_filter(sender, false));
+        let transactions = client.subscribe_transactions(request).await.unwrap();
+        assert_eq!(
+            response_encoding(&transactions),
+            expected_encoding,
+            "SubscribeTransactions"
+        );
+
+        let mut request = v2::SubscribeEventsRequest::default();
+        request.read_mask = Some(FieldMask::from_paths([
+            "checkpoint",
+            "transaction_digest",
+            "event_index",
+            "event_type",
+            "json",
+        ]));
+        request.filter = Some(emit_module_event_filter(module));
+        let events = client.subscribe_events(request).await.unwrap();
+        assert_eq!(
+            response_encoding(&events),
+            expected_encoding,
+            "SubscribeEvents"
+        );
+
+        Subscriptions {
+            checkpoints: checkpoints.into_inner(),
+            transactions: transactions.into_inner(),
+            events: events.into_inner(),
+        }
+    }
+
+    async fn next_matching<T, P>(
+        stream: &mut Streaming<T>,
+        mut select: impl FnMut(T) -> Option<P>,
+    ) -> P {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let frame = stream
+                    .next()
+                    .await
+                    .expect("subscription should remain open")
+                    .unwrap();
+                if let Some(payload) = select(frame) {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .expect("matching item should arrive on the subscription")
+    }
+
+    let mut compressed = subscribe(&cluster, true, sender, &module).await;
+    let mut plain = subscribe(&cluster, false, sender, &module).await;
+
+    let mut builder = ProgrammableTransactionBuilder::new();
+    builder.programmable_move_call(
+        pkg,
+        move_core_types::identifier::Identifier::new("emit_test_event").unwrap(),
+        move_core_types::identifier::Identifier::new("emit_test_event").unwrap(),
+        vec![],
+        vec![],
+    );
+    let tx = execute_programmable(&cluster, sender, builder).await;
+    let expected_digest = tx.digest().to_owned();
+    let expected_checkpoint = tx.checkpoint.expect("executed tx has a checkpoint");
+
+    let mut payloads = Vec::new();
+    for subscriptions in [&mut compressed, &mut plain] {
+        let checkpoint = next_matching(&mut subscriptions.checkpoints, |frame| {
+            frame
+                .checkpoint
+                .filter(|checkpoint| checkpoint.sequence_number == Some(expected_checkpoint))
+        })
+        .await;
+        let transaction = next_matching(&mut subscriptions.transactions, |frame| {
+            frame
+                .transaction
+                .filter(|transaction| transaction.digest.as_deref() == Some(&*expected_digest))
+        })
+        .await;
+        let event = next_matching(&mut subscriptions.events, |frame| {
+            frame
+                .event
+                .filter(|event| event.transaction_digest.as_deref() == Some(&*expected_digest))
+        })
+        .await;
+
+        // Guard against an equality where both sides are trivially empty.
+        assert!(checkpoint.summary.as_ref().unwrap().bcs.is_some());
+        assert!(transaction.effects.as_ref().unwrap().bcs.is_some());
+        assert!(event.json.is_some());
+
+        payloads.push((checkpoint, transaction, event));
+    }
+    assert_eq!(payloads[0], payloads[1]);
 }
 
 const DEFAULT_GAS_BUDGET: u64 = 5_000_000_000;
@@ -155,6 +324,15 @@ async fn submit_programmable(
     builder: ProgrammableTransactionBuilder,
 ) -> String {
     let gas = gas_object(cluster, sender).await;
+    submit_programmable_with_gas(cluster, sender, gas, builder).await
+}
+
+async fn submit_programmable_with_gas(
+    cluster: &TestCluster,
+    sender: SuiAddress,
+    gas: ObjectRef,
+    builder: ProgrammableTransactionBuilder,
+) -> String {
     let gas_price = cluster.wallet.get_reference_gas_price().await.unwrap();
     let data = TransactionData::new_programmable(
         sender,
@@ -887,6 +1065,161 @@ async fn subscription_cursor_backfills_via_list() {
     );
 }
 
+/// Pins rendering parity between subscription payloads and the unary Get
+/// APIs clients use to backfill gaps: for the same read mask, a
+/// SubscribeTransactions payload equals GetTransaction's transaction and a
+/// SubscribeCheckpoints payload equals GetCheckpoint's checkpoint, including
+/// resolved effects object types and event JSON.
+#[sim_test]
+async fn subscription_payloads_match_unary_rendering() {
+    let cluster = subscription_cluster().await;
+    let sender = cluster.get_address_0();
+
+    let transaction_mask = FieldMask::from_paths([
+        "digest",
+        "effects.changed_objects",
+        "effects.status",
+        "events.events.event_type",
+        "events.events.json",
+    ]);
+    let checkpoint_mask = FieldMask::from_paths([
+        "sequence_number",
+        "transactions.digest",
+        "transactions.effects.changed_objects",
+        "transactions.effects.status",
+        "transactions.events.events.json",
+    ]);
+
+    let mut client = alpha_subscription_client(&cluster).await;
+    let mut request = v2::SubscribeTransactionsRequest::default();
+    request.read_mask = Some(transaction_mask.clone());
+    request.filter = Some(sender_tx_filter(sender, false));
+    let mut transaction_stream = client
+        .subscribe_transactions(request)
+        .await
+        .unwrap()
+        .into_inner();
+
+    let mut request = v2::SubscribeCheckpointsRequest::default();
+    request.read_mask = Some(checkpoint_mask.clone());
+    request.filter = Some(sender_tx_filter(sender, false));
+    let mut checkpoint_stream = client
+        .subscribe_checkpoints(request)
+        .await
+        .unwrap()
+        .into_inner();
+
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/rpc/data/ledger_history/event/emit_test_event");
+    let (pkg, _) = super::publish_package(&cluster, sender, path).await;
+    let mut builder = ProgrammableTransactionBuilder::new();
+    builder.programmable_move_call(
+        pkg,
+        move_core_types::identifier::Identifier::new("emit_test_event").unwrap(),
+        move_core_types::identifier::Identifier::new("emit_test_event").unwrap(),
+        vec![],
+        vec![],
+    );
+    let tx = execute_programmable(&cluster, sender, builder).await;
+    let expected_digest = tx.digest().to_owned();
+    let expected_checkpoint = tx.checkpoint.expect("executed tx has a checkpoint");
+
+    // The package publish also matches the sender filter; skip its payload
+    // along with progress-only frames.
+    let subscribed_transaction = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let frame = transaction_stream
+                .next()
+                .await
+                .expect("transaction subscription should remain open")
+                .unwrap();
+            let Some(transaction) = frame.transaction else {
+                continue;
+            };
+            if transaction.digest.as_deref() == Some(expected_digest.as_str()) {
+                break transaction;
+            }
+        }
+    })
+    .await
+    .expect("event transaction should arrive on the transaction subscription");
+
+    let subscribed_checkpoint = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let frame = checkpoint_stream
+                .next()
+                .await
+                .expect("checkpoint subscription should remain open")
+                .unwrap();
+            let Some(checkpoint) = frame.checkpoint else {
+                continue;
+            };
+            if checkpoint.sequence_number == Some(expected_checkpoint) {
+                break checkpoint;
+            }
+        }
+    })
+    .await
+    .expect("event transaction's checkpoint should arrive on the checkpoint subscription");
+
+    // Guard against an equality where both sides are trivially empty.
+    let changed_objects = &subscribed_transaction
+        .effects
+        .as_ref()
+        .expect("effects requested in read mask")
+        .changed_objects;
+    assert!(
+        changed_objects
+            .iter()
+            .any(|object| object.object_type.as_deref().is_some_and(|t| !t.is_empty())),
+        "subscribed effects should resolve changed object types: {changed_objects:?}"
+    );
+    let events = &subscribed_transaction
+        .events
+        .as_ref()
+        .expect("events requested in read mask")
+        .events;
+    assert!(!events.is_empty(), "transaction should emit a Move event");
+    assert!(
+        events.iter().all(|event| event.json.is_some()),
+        "every subscribed event should carry rendered json: {events:?}"
+    );
+
+    let mut ledger = LedgerServiceClient::connect(cluster.rpc_url().to_owned())
+        .await
+        .unwrap();
+
+    let mut request = v2::GetTransactionRequest::default();
+    request.digest = Some(expected_digest.clone());
+    request.read_mask = Some(transaction_mask);
+    let unary_transaction = ledger
+        .get_transaction(request)
+        .await
+        .unwrap()
+        .into_inner()
+        .transaction
+        .expect("GetTransaction should return the transaction");
+    assert_eq!(
+        subscribed_transaction, unary_transaction,
+        "SubscribeTransactions payload should match GetTransaction rendering"
+    );
+
+    let unary_checkpoint = ledger
+        .get_checkpoint(
+            v2::GetCheckpointRequest::by_sequence_number(expected_checkpoint)
+                .with_read_mask(checkpoint_mask),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .checkpoint
+        .expect("GetCheckpoint should return the checkpoint");
+    assert_eq!(
+        subscribed_checkpoint, unary_checkpoint,
+        "SubscribeCheckpoints payload should match GetCheckpoint rendering"
+    );
+}
+
 #[sim_test]
 async fn subscribe_transactions_unanchored_negation() {
     let cluster = subscription_cluster().await;
@@ -1200,4 +1533,864 @@ async fn subscription_payload_metric_excludes_progress_frames() {
         payload_message_count(&cluster, "checkpoint"),
         checkpoint_baseline
     );
+}
+
+/// `(checkpoint, transaction_index, event_index)`: an item's key, or a frame's
+/// `cursor_position` (the boundary right before the item with that key), with the indexes a
+/// stream does not use left at 0. Ordered lexicographically, as ledger positions are.
+type LedgerPoint = (u64, u64, u32);
+
+/// Checks the `cursor_position` of each frame of a subscription, an ascending scan, in stream
+/// order: an item frame resumes right after its item; a progress frame carries a Boundary cursor
+/// and sits at the start of a checkpoint; positions never regress; and every delivered item lies
+/// before each later frame's position.
+#[derive(Default)]
+struct SubscriptionPositions {
+    last_position: Option<LedgerPoint>,
+    last_item: Option<LedgerPoint>,
+    progress_frames: usize,
+}
+
+impl SubscriptionPositions {
+    /// Checks the next frame, carrying `watermark` and either the item keyed `item.0`, whose
+    /// next boundary is `item.1`, or no item. Returns the frame's position.
+    fn observe(
+        &mut self,
+        item: Option<(LedgerPoint, LedgerPoint)>,
+        watermark: &v2::Watermark,
+    ) -> LedgerPoint {
+        let cursor = watermark.cursor.as_ref().expect("frame cursor");
+        let token = CursorToken::decode(cursor).expect("cursor decodes");
+        let carried = token.position.public_position();
+        let carried = (
+            carried.checkpoint,
+            carried.transaction_index,
+            carried.event_index,
+        );
+        let position = watermark
+            .cursor_position
+            .as_ref()
+            .map(|position| {
+                (
+                    position.checkpoint.unwrap_or(0),
+                    position.transaction_index.unwrap_or(0),
+                    position.event_index.unwrap_or(0),
+                )
+            })
+            .expect("every subscription frame carries a cursor_position");
+        match item {
+            Some((key, above_key)) => {
+                assert_eq!(
+                    position, above_key,
+                    "an item frame resumes right after its item {key:?}"
+                );
+                assert_eq!(
+                    carried, key,
+                    "an item cursor carries its item's key: {token:?}"
+                );
+                if let Some(last_item) = self.last_item {
+                    assert!(
+                        key > last_item,
+                        "items arrive in ledger order: {last_item:?} then {key:?}"
+                    );
+                }
+                self.last_item = Some(key);
+            }
+            None => {
+                assert_eq!(
+                    token.kind,
+                    CursorKind::Boundary,
+                    "a progress frame carries a Boundary cursor: {token:?}"
+                );
+                assert_eq!(
+                    (position.1, position.2),
+                    (0, 0),
+                    "a progress frame sits at the start of a checkpoint: {position:?}"
+                );
+                assert_eq!(
+                    carried, position,
+                    "a progress cursor carries the boundary it names: {token:?}"
+                );
+                self.progress_frames += 1;
+            }
+        }
+        if let Some(last_position) = self.last_position {
+            assert!(
+                position >= last_position,
+                "position regressed from {last_position:?} to {position:?}"
+            );
+        }
+        if let Some(last_item) = self.last_item {
+            assert!(
+                last_item < position,
+                "delivered item {last_item:?} lies at or past position {position:?}"
+            );
+        }
+        self.last_position = Some(position);
+        position
+    }
+}
+
+/// Every SubscribeTransactions and SubscribeEvents frame, filtered or not, carries a
+/// `cursor_position` that passes [`SubscriptionPositions::observe`].
+#[sim_test]
+async fn subscription_cursor_positions() {
+    let cluster = subscription_cluster().await;
+    let sender = cluster.get_address_0();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/rpc/data/ledger_history/event/emit_test_event");
+    let (pkg, _) = super::publish_package(&cluster, sender, path).await;
+    let module = format!("{}::emit_test_event", pkg.to_canonical_string(true));
+
+    let mut client = alpha_subscription_client(&cluster).await;
+    let mut transaction_streams = Vec::new();
+    for filter in [None, Some(sender_tx_filter(sender, false))] {
+        let mut request = v2::SubscribeTransactionsRequest::default();
+        request.read_mask = Some(FieldMask::from_paths([
+            "digest",
+            "checkpoint",
+            "transaction_index",
+        ]));
+        request.filter = filter;
+        let stream = client.subscribe_transactions(request).await.unwrap();
+        transaction_streams.push(stream.into_inner());
+    }
+    let mut event_streams = Vec::new();
+    for filter in [None, Some(emit_module_event_filter(&module))] {
+        let mut request = v2::SubscribeEventsRequest::default();
+        request.read_mask = Some(FieldMask::from_paths([
+            "checkpoint",
+            "transaction_digest",
+            "transaction_index",
+            "event_index",
+        ]));
+        request.filter = filter;
+        let stream = client.subscribe_events(request).await.unwrap();
+        event_streams.push(stream.into_inner());
+    }
+
+    // One transaction emitting two events.
+    let mut builder = ProgrammableTransactionBuilder::new();
+    for _ in 0..2 {
+        builder.programmable_move_call(
+            pkg,
+            move_core_types::identifier::Identifier::new("emit_test_event").unwrap(),
+            move_core_types::identifier::Identifier::new("emit_test_event").unwrap(),
+            vec![],
+            vec![],
+        );
+    }
+    let tx = execute_programmable(&cluster, sender, builder).await;
+    let digest = tx.digest().to_owned();
+    let tx_checkpoint = tx.checkpoint.expect("executed tx has a checkpoint");
+
+    // Read each stream until a position past the transaction's checkpoint.
+    for mut stream in transaction_streams {
+        let mut positions = SubscriptionPositions::default();
+        let mut delivered = false;
+        loop {
+            let frame = stream.next().await.expect("stream open").unwrap();
+            let watermark = frame.watermark.as_ref().expect("frame watermark");
+            let item = frame.transaction.as_ref().map(|transaction| {
+                delivered |= transaction.digest.as_deref() == Some(digest.as_str());
+                let key = (
+                    transaction.checkpoint.expect("checkpoint in read mask"),
+                    transaction.transaction_index.expect("index in read mask"),
+                    0,
+                );
+                (key, (key.0, key.1 + 1, 0))
+            });
+            if positions.observe(item, watermark).0 > tx_checkpoint {
+                break;
+            }
+        }
+        assert!(delivered, "the stream delivers the transaction {digest}");
+        assert!(
+            positions.progress_frames > 0,
+            "the stream sends progress frames"
+        );
+    }
+    for mut stream in event_streams {
+        let mut positions = SubscriptionPositions::default();
+        let mut delivered_event_indexes = Vec::new();
+        loop {
+            let frame = stream.next().await.expect("stream open").unwrap();
+            let watermark = frame.watermark.as_ref().expect("frame watermark");
+            let item = frame.event.as_ref().map(|event| {
+                let key = (
+                    event.checkpoint.expect("checkpoint in read mask"),
+                    event
+                        .transaction_index
+                        .expect("transaction index in read mask"),
+                    event.event_index.expect("event index in read mask"),
+                );
+                if event.transaction_digest.as_deref() == Some(digest.as_str()) {
+                    delivered_event_indexes.push(key.2);
+                }
+                (key, (key.0, key.1, key.2 + 1))
+            });
+            if positions.observe(item, watermark).0 > tx_checkpoint {
+                break;
+            }
+        }
+        assert_eq!(
+            delivered_event_indexes,
+            vec![0, 1],
+            "the stream delivers both events of {digest}"
+        );
+        assert!(
+            positions.progress_frames > 0,
+            "the stream sends progress frames"
+        );
+    }
+}
+
+/// A validator with `enable-validator-rpc` streams checkpoints to requests
+/// that accept `executed` data as soon as it builds them, before it
+/// has a certified copy: frames have no quorum signature, carry the
+/// checkpoint's transactions, match the checkpoint the network certifies,
+/// and continue without a gap across an epoch change, which rebuilds the
+/// validator's checkpoint service and delays the epoch's last checkpoint until
+/// it executes. Other requests get what the validator can serve at their
+/// finality level.
+#[sim_test]
+async fn validator_streams_locally_built_checkpoints() {
+    // Enabling the server takes a restart; the other validators keep
+    // certifying checkpoints, and serving them to the fullnode, meanwhile.
+    let cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
+        // The final comparison reads checkpoints from the previous epoch.
+        .disable_fullnode_pruning()
+        .build()
+        .await;
+    let sender = cluster.get_address_0();
+
+    let (address, mut checkpoints) = restart_with_validator_rpc(&cluster, None).await;
+
+    let transaction_digest = transfer_self(&cluster, sender).await.digest().to_owned();
+
+    // Stream checkpoints through the one that includes the transfer.
+    let mut streamed = Vec::new();
+    loop {
+        let checkpoint = next_locally_built_checkpoint(&mut checkpoints, &mut streamed).await;
+        if checkpoint
+            .transactions
+            .iter()
+            .any(|transaction| transaction.digest() == transaction_digest)
+        {
+            break;
+        }
+    }
+
+    assert_validator_finality_levels(address).await;
+    // Every checkpoint up to the fullnode's tip after the epoch change is
+    // buffered in the stream; read past it into the new epoch.
+    cluster.trigger_reconfiguration().await;
+    let tip_after_reconfiguration = super::fullnode_highest_executed(&cluster);
+    while streamed.last().unwrap().0 <= tip_after_reconfiguration {
+        next_locally_built_checkpoint(&mut checkpoints, &mut streamed).await;
+    }
+
+    // Every streamed checkpoint is the one the network certifies.
+    let mut ledger = LedgerServiceClient::connect(cluster.rpc_url().to_owned())
+        .await
+        .unwrap();
+    for (sequence_number, digest) in streamed {
+        let certified = loop {
+            match ledger
+                .get_checkpoint(
+                    v2::GetCheckpointRequest::by_sequence_number(sequence_number)
+                        .with_read_mask(FieldMask::from_paths(["digest"])),
+                )
+                .await
+            {
+                Ok(response) => break response.into_inner().checkpoint.unwrap(),
+                Err(status) if status.code() == tonic::Code::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(status) => panic!("get_checkpoint({sequence_number}) failed: {status}"),
+            }
+        };
+        assert_eq!(certified.digest(), digest);
+    }
+}
+
+/// Subscribes to the locally built checkpoints of the validator serving
+/// `address`.
+async fn subscribe_locally_built_checkpoints(
+    address: SocketAddr,
+) -> tonic::Streaming<v2::SubscribeCheckpointsResponse> {
+    let mut client = SubscriptionServiceClient::connect(format!("http://{address}"))
+        .await
+        .unwrap();
+    let mut request = SubscribeCheckpointsRequest::default();
+    request.read_mask = Some(FieldMask::from_paths([
+        "sequence_number",
+        "digest",
+        "signature",
+        "transactions.digest",
+    ]));
+    client
+        .subscribe_checkpoints(at_finality_level(request, "executed"))
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+/// `message` sent with `x-sui-finality-level: level`.
+fn at_finality_level<T>(message: T, level: &str) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request
+        .metadata_mut()
+        .insert(sui_rpc_api::X_SUI_FINALITY_LEVEL, level.parse().unwrap());
+    request
+}
+
+/// Checks what the validator serving `address` answers: live state only to
+/// requests that accept `executed` data, without a checkpoint height, and
+/// certified checkpoints by default.
+async fn assert_validator_finality_levels(address: SocketAddr) {
+    let mut ledger = LedgerServiceClient::connect(format!("http://{address}"))
+        .await
+        .unwrap();
+    let height = sui_rpc::headers::X_SUI_CHECKPOINT_HEIGHT;
+
+    let service_info = ledger
+        .get_service_info(v2::GetServiceInfoRequest::default())
+        .await
+        .unwrap();
+    assert!(service_info.metadata().contains_key(height));
+
+    let system_state = || {
+        let mut request = v2::GetObjectRequest::default();
+        request.object_id = Some("0x5".to_owned());
+        request
+    };
+    let refusal = ledger
+        .get_object(system_state())
+        .await
+        .expect_err("live state is refused at certified");
+    assert_eq!(refusal.code(), tonic::Code::Unimplemented);
+    let error_info = super::error_info(&refusal.rpc_status());
+    assert_eq!(
+        error_info.reason,
+        v2::ErrorReason::NotServedHere.as_str_name()
+    );
+    assert_eq!(error_info.metadata["cause"], "uncertified_live_state");
+    let live = ledger
+        .get_object(at_finality_level(system_state(), "executed"))
+        .await
+        .unwrap();
+    assert!(!live.metadata().contains_key(height));
+
+    let mut checkpoint = v2::GetCheckpointRequest::default();
+    checkpoint.read_mask = Some(FieldMask::from_paths(["sequence_number", "contents"]));
+    let contents = ledger
+        .get_checkpoint(checkpoint)
+        .await
+        .unwrap()
+        .into_inner()
+        .checkpoint
+        .unwrap();
+    assert!(contents.contents.is_some());
+}
+
+/// Receives the next checkpoint of a validator's locally built checkpoint
+/// stream. Checks that it has no quorum signature and directly follows the last
+/// checkpoint in `streamed`, to which it appends `(sequence number, digest)`.
+async fn next_locally_built_checkpoint(
+    checkpoints: &mut tonic::Streaming<v2::SubscribeCheckpointsResponse>,
+    streamed: &mut Vec<(u64, String)>,
+) -> v2::Checkpoint {
+    let checkpoint = tokio::time::timeout(Duration::from_secs(60), checkpoints.next())
+        .await
+        .expect("validator streams checkpoints")
+        .expect("stream open")
+        .unwrap()
+        .checkpoint
+        .expect("unfiltered frames carry a checkpoint");
+    let sequence_number = checkpoint.sequence_number();
+    if let Some((last, _)) = streamed.last() {
+        assert_eq!(sequence_number, last + 1);
+    }
+    assert!(
+        checkpoint.signature.is_none(),
+        "a locally built checkpoint has no quorum signature"
+    );
+    streamed.push((sequence_number, checkpoint.digest().to_owned()));
+    checkpoint
+}
+
+/// Checks that a validator executed-level watermark carries a checkpoint-start
+/// `Boundary` cursor and returns its covered checkpoint bound.
+fn assert_executed_boundary_watermark(watermark: &v2::Watermark, is_event: bool) -> u64 {
+    let covered = watermark
+        .checkpoint
+        .expect("executed watermark carries covered checkpoint");
+    let position = watermark
+        .cursor_position
+        .as_ref()
+        .expect("executed watermark carries cursor_position");
+    assert_eq!(position.checkpoint, Some(covered + 1));
+    assert_eq!(position.transaction_index, Some(0));
+    if is_event {
+        assert_eq!(position.event_index, Some(0));
+    } else {
+        assert_eq!(position.event_index, None);
+    }
+    let token = CursorToken::decode(watermark.cursor.as_ref().expect("watermark cursor")).unwrap();
+    assert_eq!(token.kind, CursorKind::Boundary);
+    assert_eq!(token.position.public_position().checkpoint, covered + 1);
+    assert_eq!(token.position.public_position().transaction_index, 0);
+    assert_eq!(token.position.public_position().event_index, 0);
+    covered
+}
+
+/// Restarts the first validator with `enable-validator-rpc` enabled and waits
+/// until it catches up and streams a locally built checkpoint ahead of
+/// certification.
+async fn restart_with_validator_rpc(
+    cluster: &TestCluster,
+    watermark_interval: Option<u32>,
+) -> (
+    SocketAddr,
+    tonic::Streaming<v2::SubscribeCheckpointsResponse>,
+) {
+    let validator = cluster.swarm.validator_nodes().next().unwrap();
+    let address = {
+        let ip = validator
+            .config()
+            .network_address
+            .to_socket_addr()
+            .unwrap()
+            .ip();
+        SocketAddr::new(ip, local_ip_utils::get_available_port(&ip.to_string()))
+    };
+    validator.stop();
+    validator.config().rpc = Some(sui_config::RpcConfig {
+        enable_validator_rpc: Some(true),
+        http_address: Some(address),
+        subscription_watermark_interval: watermark_interval,
+        ..Default::default()
+    });
+    if cfg!(msim) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    validator.start().await.unwrap();
+
+    // Right after the restart the validator's checkpoint builder is still
+    // catching up: it builds checkpoints after they are certified and may skip
+    // some, which closes the stream. Reconnect, as a client would, until a
+    // checkpoint arrives before the validator has certified it.
+    let checkpoints = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let mut checkpoints = subscribe_locally_built_checkpoints(address).await;
+            while let Some(Ok(frame)) = checkpoints.next().await {
+                let sequence_number = frame
+                    .checkpoint
+                    .expect("unfiltered frames carry a checkpoint")
+                    .sequence_number();
+                let certified = validator.get_node_handle().unwrap().with(|node| {
+                    node.state()
+                        .get_checkpoint_store()
+                        .get_checkpoint_by_sequence_number(sequence_number)
+                        .unwrap()
+                        .is_some()
+                });
+                if !certified {
+                    return checkpoints;
+                }
+            }
+        }
+    })
+    .await
+    .expect("a checkpoint arrives before the validator certifies it");
+
+    (address, checkpoints)
+}
+
+fn advance_executed_watermark(last: &mut u64, watermark: &v2::Watermark, is_event: bool) -> u64 {
+    let wm = assert_executed_boundary_watermark(watermark, is_event);
+    assert!(wm >= *last, "watermark regressed: {} -> {wm}", *last);
+    *last = wm;
+    wm
+}
+
+/// A validator with `enable-validator-rpc` streams `SubscribeTransactions` and
+/// `SubscribeEvents` at `executed` finality as each transaction executes,
+/// before its checkpoint is locally built: frames carry the pre-assigned
+/// checkpoint (matching the final certified checkpoint), leave
+/// `transaction_index` and `timestamp` unset, render objects/balance changes/
+/// event JSON from execution state, allow chaining dependent transactions
+/// directly from streamed outputs, carry monotonically advancing
+/// checkpoint-boundary watermarks, and continue across an epoch change.
+#[sim_test]
+async fn validator_streams_executed_transactions_and_events() {
+    let cluster = TestClusterBuilder::new()
+        .with_num_validators(4)
+        .disable_fullnode_pruning()
+        .build()
+        .await;
+    let sender = cluster.get_address_0();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/rpc/data/ledger_history/event/emit_test_event");
+    let (pkg, _) = super::publish_package(&cluster, sender, path).await;
+    let module = format!("{}::emit_test_event", pkg.to_canonical_string(true));
+
+    let validator = cluster.swarm.validator_nodes().next().unwrap();
+    let (address, _checkpoints) = restart_with_validator_rpc(&cluster, Some(1)).await;
+    let is_locally_built = |cp: u64| {
+        validator.get_node_handle().unwrap().with(|node| {
+            node.state()
+                .get_checkpoint_store()
+                .get_locally_computed_checkpoint(cp)
+                .unwrap()
+                .is_some()
+        })
+    };
+
+    let mut client = SubscriptionServiceClient::connect(format!("http://{address}"))
+        .await
+        .unwrap();
+    let mut tx_request = v2::SubscribeTransactionsRequest::default();
+    tx_request.read_mask = Some(FieldMask::from_paths([
+        "digest",
+        "checkpoint",
+        "timestamp",
+        "transaction_index",
+        "effects.status",
+        "events.events.event_type",
+        "events.events.json",
+        "objects.objects.object_id",
+        "objects.objects.version",
+        "objects.objects.digest",
+        "balance_changes",
+    ]));
+    tx_request.filter = Some(sender_tx_filter(sender, false));
+    let mut transactions = client
+        .subscribe_transactions(at_finality_level(tx_request, "executed"))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let mut ev_request = v2::SubscribeEventsRequest::default();
+    ev_request.read_mask = Some(FieldMask::from_paths([
+        "checkpoint",
+        "transaction_digest",
+        "transaction_index",
+        "event_index",
+        "event_type",
+        "json",
+    ]));
+    ev_request.filter = Some(emit_module_event_filter(&module));
+    let mut events = client
+        .subscribe_events(at_finality_level(ev_request, "executed"))
+        .await
+        .unwrap()
+        .into_inner();
+
+    // Wait for both initial checkpoint-boundary progress frames before
+    // submitting transactions so every submitted tx lands at or after entry.
+    let tx_start = tokio::time::timeout(Duration::from_secs(60), transactions.next())
+        .await
+        .expect("initial tx progress frame")
+        .expect("tx stream open")
+        .unwrap();
+    assert!(tx_start.transaction.is_none());
+    let tx_start_cursor = tx_start
+        .watermark
+        .as_ref()
+        .and_then(|w| w.cursor.clone())
+        .expect("initial tx start cursor");
+    let mut last_tx_wm =
+        assert_executed_boundary_watermark(tx_start.watermark.as_ref().unwrap(), false);
+
+    let ev_start = tokio::time::timeout(Duration::from_secs(60), events.next())
+        .await
+        .expect("initial event progress frame")
+        .expect("event stream open")
+        .unwrap();
+    assert!(ev_start.event.is_none());
+    let ev_start_cursor = ev_start
+        .watermark
+        .as_ref()
+        .and_then(|w| w.cursor.clone())
+        .expect("initial event start cursor");
+    let mut last_ev_wm =
+        assert_executed_boundary_watermark(ev_start.watermark.as_ref().unwrap(), true);
+    let emit_two_events_ptb = || {
+        let mut builder = ProgrammableTransactionBuilder::new();
+        for _ in 0..2 {
+            builder.programmable_move_call(
+                pkg,
+                move_core_types::identifier::Identifier::new("emit_test_event").unwrap(),
+                move_core_types::identifier::Identifier::new("emit_test_event").unwrap(),
+                vec![],
+                vec![],
+            );
+        }
+        builder
+    };
+
+    // Submit transactions sequentially (each spends the gas coin produced by
+    // the previous validator-streamed tx without waiting for fullnode sync)
+    // while reading both streams concurrently. Verify at least one transaction
+    // and its events arrive before the validator has locally built their
+    // checkpoint.
+    let mut observed_tx_before_checkpoint = false;
+    let mut observed_ev_before_checkpoint = false;
+    let mut submitted_digests_and_cps = Vec::new();
+    let mut gas = gas_object(&cluster, sender).await;
+
+    for attempt in 0..6 {
+        let submit_fut = submit_programmable_with_gas(&cluster, sender, gas, emit_two_events_ptb());
+        let tx_recv_fut = async {
+            loop {
+                let frame = tokio::time::timeout(Duration::from_secs(60), transactions.next())
+                    .await
+                    .expect("validator streams executed transaction")
+                    .expect("tx stream open")
+                    .unwrap();
+                let wm = advance_executed_watermark(
+                    &mut last_tx_wm,
+                    frame.watermark.as_ref().unwrap(),
+                    false,
+                );
+                if let Some(tx) = frame.transaction {
+                    let cp = tx.checkpoint.expect("executed tx carries checkpoint");
+                    return (tx, wm, !is_locally_built(cp));
+                }
+            }
+        };
+        let ev_recv_fut = async {
+            let mut pair = Vec::with_capacity(2);
+            let mut before_cp = false;
+            while pair.len() < 2 {
+                let frame = tokio::time::timeout(Duration::from_secs(60), events.next())
+                    .await
+                    .expect("validator streams executed events")
+                    .expect("event stream open")
+                    .unwrap();
+                let wm = advance_executed_watermark(
+                    &mut last_ev_wm,
+                    frame.watermark.as_ref().unwrap(),
+                    true,
+                );
+                if let Some(ev) = frame.event {
+                    let cp = ev.checkpoint.expect("executed event carries checkpoint");
+                    before_cp |= !is_locally_built(cp);
+                    pair.push((ev, wm));
+                }
+            }
+            (pair, before_cp)
+        };
+        let (digest, (tx, tx_wm, tx_before_cp), (ev_pair, ev_before_cp)) =
+            tokio::join!(submit_fut, tx_recv_fut, ev_recv_fut);
+
+        let cp = tx.checkpoint.unwrap();
+        assert_eq!(tx.digest(), digest);
+        assert_eq!(tx.timestamp, None);
+        assert_eq!(tx.transaction_index, None);
+        assert!(tx.effects.is_some());
+        assert!(!tx.balance_changes.is_empty());
+        assert!(!object_keys(&tx).is_empty());
+        assert!(
+            tx_wm < cp,
+            "in-flight tx frame watermark {tx_wm} must trail tx checkpoint {cp}"
+        );
+
+        assert_eq!(ev_pair.len(), 2);
+        for (expected_idx, (ev, ev_wm)) in ev_pair.iter().enumerate() {
+            assert_eq!(ev.checkpoint, Some(cp));
+            assert_eq!(ev.transaction_digest.as_deref(), Some(digest.as_str()));
+            assert_eq!(ev.transaction_index, None);
+            assert_eq!(ev.event_index, Some(expected_idx as u32));
+            assert!(ev.json.is_some());
+            assert!(*ev_wm < cp);
+        }
+
+        // Advance `gas` straight from the streamed output object so the next
+        // transaction causally depends on this one without waiting for fullnode
+        // state sync.
+        let gas_id_str = gas.0.to_canonical_string(true);
+        let updated_gas = tx
+            .objects
+            .as_ref()
+            .unwrap()
+            .objects
+            .iter()
+            .filter(|o| o.object_id.as_deref() == Some(gas_id_str.as_str()))
+            .max_by_key(|o| o.version.unwrap_or(0))
+            .expect("updated gas coin in streamed object set");
+        gas = (
+            gas.0,
+            sui_types::base_types::SequenceNumber::from_u64(updated_gas.version.unwrap()),
+            updated_gas.digest.as_deref().unwrap().parse().unwrap(),
+        );
+
+        observed_tx_before_checkpoint |= tx_before_cp;
+        observed_ev_before_checkpoint |= ev_before_cp;
+        submitted_digests_and_cps.push((digest.clone(), cp));
+
+        if attempt >= 1 && observed_tx_before_checkpoint && observed_ev_before_checkpoint {
+            break;
+        }
+    }
+
+    assert!(
+        observed_tx_before_checkpoint,
+        "expected at least one executed transaction to stream before its checkpoint was locally built"
+    );
+    assert!(
+        observed_ev_before_checkpoint,
+        "expected at least one executed event to stream before its checkpoint was locally built"
+    );
+
+    // Watermarks advance past the last submitted transaction's checkpoint once
+    // that checkpoint completes.
+    let target_cp = submitted_digests_and_cps.last().unwrap().1;
+    while last_tx_wm < target_cp {
+        let frame = tokio::time::timeout(Duration::from_secs(60), transactions.next())
+            .await
+            .expect("tx watermark advances past target checkpoint")
+            .expect("tx stream open")
+            .unwrap();
+        advance_executed_watermark(&mut last_tx_wm, frame.watermark.as_ref().unwrap(), false);
+    }
+    while last_ev_wm < target_cp {
+        let frame = tokio::time::timeout(Duration::from_secs(60), events.next())
+            .await
+            .expect("event watermark advances past target checkpoint")
+            .expect("event stream open")
+            .unwrap();
+        advance_executed_watermark(&mut last_ev_wm, frame.watermark.as_ref().unwrap(), true);
+    }
+    // Both streams survive an epoch change and deliver transactions/events in
+    // the new epoch.
+    cluster.trigger_reconfiguration().await;
+    let post_reconfig_tx = execute_programmable(&cluster, sender, emit_two_events_ptb()).await;
+    let post_reconfig_digest = post_reconfig_tx.digest().to_owned();
+    let post_reconfig_cp = post_reconfig_tx.checkpoint.expect("fullnode tx checkpoint");
+
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(60), transactions.next())
+            .await
+            .expect("post-reconfig tx delivered")
+            .expect("tx stream open")
+            .unwrap();
+        advance_executed_watermark(&mut last_tx_wm, frame.watermark.as_ref().unwrap(), false);
+        if let Some(tx) = frame.transaction
+            && tx.digest() == post_reconfig_digest
+        {
+            assert_eq!(tx.checkpoint, Some(post_reconfig_cp));
+            assert_eq!(tx.transaction_index, None);
+            assert_eq!(tx.timestamp, None);
+            break;
+        }
+    }
+    let mut post_reconfig_events = Vec::new();
+    while post_reconfig_events.len() < 2 {
+        let frame = tokio::time::timeout(Duration::from_secs(60), events.next())
+            .await
+            .expect("post-reconfig events delivered")
+            .expect("event stream open")
+            .unwrap();
+        advance_executed_watermark(&mut last_ev_wm, frame.watermark.as_ref().unwrap(), true);
+        if let Some(ev) = frame.event
+            && ev.transaction_digest.as_deref() == Some(post_reconfig_digest.as_str())
+        {
+            assert_eq!(ev.checkpoint, Some(post_reconfig_cp));
+            assert_eq!(ev.transaction_index, None);
+            post_reconfig_events.push(ev.event_index.unwrap());
+        }
+    }
+    assert_eq!(post_reconfig_events, vec![0, 1]);
+
+    // Every pre-assigned checkpoint matches the certified checkpoint on the fullnode.
+    let mut ledger = LedgerServiceClient::connect(cluster.rpc_url().to_owned())
+        .await
+        .unwrap();
+    for (digest, expected_cp) in &submitted_digests_and_cps {
+        let certified_cp = loop {
+            let mut request = v2::GetTransactionRequest::default();
+            request.digest = Some(digest.clone());
+            request.read_mask = Some(FieldMask::from_paths(["checkpoint"]));
+            match ledger.get_transaction(request).await {
+                Ok(resp) => {
+                    if let Some(cp) = resp.into_inner().transaction().checkpoint {
+                        break cp;
+                    }
+                }
+                Err(status) if status.code() == tonic::Code::NotFound => {}
+                Err(status) => panic!("get_transaction({digest}) failed: {status}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(certified_cp, *expected_cp);
+    }
+
+    // Watermark cursors emitted by the validator's executed streams resume
+    // cleanly against the fullnode's ListTransactions / ListEvents APIs and
+    // return every submitted transaction and event without gaps.
+    let expected_digests: Vec<String> = submitted_digests_and_cps
+        .iter()
+        .map(|(d, _)| d.clone())
+        .chain(std::iter::once(post_reconfig_digest.clone()))
+        .collect();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let mut options = v2::QueryOptions::default();
+            options.limit = Some(100);
+            options.after = Some(tx_start_cursor.clone());
+            let mut request = v2::ListTransactionsRequest::default();
+            request.read_mask = Some(FieldMask::from_paths(["digest"]));
+            request.filter = Some(sender_tx_filter(sender, false));
+            request.options = Some(options);
+            if let Ok(resp) = ledger.list_transactions(request).await {
+                let mut stream = resp.into_inner();
+                let mut listed = Vec::new();
+                while let Ok(Some(item)) = stream.message().await {
+                    if let Some(digest) = item.transaction.and_then(|tx| tx.digest) {
+                        listed.push(digest);
+                    }
+                }
+                if expected_digests.iter().all(|d| listed.contains(d)) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("validator executed tx cursor resumes via fullnode ListTransactions");
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let mut options = v2::QueryOptions::default();
+            options.limit = Some(100);
+            options.after = Some(ev_start_cursor.clone());
+            let mut request = v2::ListEventsRequest::default();
+            request.read_mask = Some(FieldMask::from_paths(["transaction_digest", "event_index"]));
+            request.filter = Some(emit_module_event_filter(&module));
+            request.options = Some(options);
+            if let Ok(resp) = ledger.list_events(request).await {
+                let mut stream = resp.into_inner();
+                let mut listed = Vec::new();
+                while let Ok(Some(item)) = stream.message().await {
+                    if let Some(ev) = item.event {
+                        listed.push((ev.transaction_digest.unwrap(), ev.event_index.unwrap()));
+                    }
+                }
+                if expected_digests
+                    .iter()
+                    .all(|d| listed.contains(&(d.clone(), 0)) && listed.contains(&(d.clone(), 1)))
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("validator executed event cursor resumes via fullnode ListEvents");
 }

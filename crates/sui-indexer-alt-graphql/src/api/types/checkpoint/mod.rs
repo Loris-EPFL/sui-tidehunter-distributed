@@ -7,10 +7,8 @@ use anyhow::Context as _;
 use async_graphql::Context;
 use async_graphql::Object;
 use async_graphql::connection::Connection;
+use bytes::Bytes;
 use sui_indexer_alt_reader::kv_loader::KvLoader;
-use sui_rpc_cursor::CursorKind;
-use sui_rpc_cursor::CursorToken;
-use sui_rpc_cursor::Position;
 use sui_types::crypto::AuthorityStrongQuorumSignInfo;
 use sui_types::digests::CheckpointDigest;
 use sui_types::message_envelope::Message;
@@ -21,8 +19,6 @@ use sui_types::messages_checkpoint::CheckpointSummary;
 use crate::api::query::Query;
 use crate::api::scalars::base64::Base64;
 use crate::api::scalars::cursor::ByteCursor;
-use crate::api::scalars::cursor::JsonCursor;
-use crate::api::scalars::cursor::MultiCursor;
 use crate::api::scalars::cursor::OpaqueCursor;
 use crate::api::scalars::date_time::DateTime;
 use crate::api::scalars::id::Id;
@@ -34,6 +30,8 @@ use crate::api::types::checkpoint::filter::cp_by_epoch;
 use crate::api::types::checkpoint::filter::cp_unfiltered;
 use crate::api::types::epoch::Epoch;
 use crate::api::types::gas::GasCostSummary;
+use crate::api::types::ledger_cursor::Envelope;
+use crate::api::types::ledger_cursor::EnvelopeRef;
 use crate::api::types::transaction::CTransaction;
 use crate::api::types::transaction::Transaction;
 use crate::api::types::transaction::filter::TransactionFilter;
@@ -45,6 +43,7 @@ use crate::pagination::Page;
 use crate::pagination::PaginationConfig;
 use crate::pagination::StreamConnection;
 use crate::scope::Scope;
+use crate::scope::StreamedCheckpoint;
 use crate::task::streaming::ProcessedCheckpoint;
 use crate::task::watermark::Watermarks;
 
@@ -76,17 +75,11 @@ struct CheckpointContents {
     streamed_data: Option<Arc<ProcessedCheckpoint>>,
 }
 
-/// Validated checkpoint cursor coordinates.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckpointToken {
-    /// Tracks the originating `CursorToken`'s kind, so it can be reproduced on re-encode.
-    kind: CursorKind,
-    checkpoint: u64,
-}
+/// A decoded checkpoint cursor: the sequence number of the checkpoint it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointToken(u64);
 
-/// Compatibility dispatch over the on-wire cursor formats: `CursorToken` (primary) or the
-/// legacy JSON cursor (secondary).
-pub type CCheckpoint = MultiCursor<OpaqueCursor<CheckpointToken>, JsonCursor<u64>>;
+pub type CCheckpoint = OpaqueCursor<CheckpointToken>;
 
 /// Checkpoints contain finalized transactions and are used for node synchronization and global transaction ordering.
 #[Object]
@@ -278,21 +271,41 @@ impl CheckpointContents {
 }
 
 impl Checkpoint {
-    /// Construct a checkpoint that is represented by just its identifier (its sequence number).
-    ///
-    /// If no sequence_number is provided, defaults to the scope's checkpoint.
-    /// Returns `None` if the checkpoint is set in the future relative to the current scope's
-    /// checkpoint, or when no checkpoint is set in scope (e.g. execution scope, where checkpoint
-    /// queries return None to prevent temporal inconsistency).
+    /// Construct a checkpoint by sequence number, according to the scope's checkpoint context. Live
+    /// and backfill delivery each resolve their delivered checkpoint when it is the one asked for. A
+    /// query resolves any checkpoint at or below its `checkpoint_viewed_at` (defaulting to it). A
+    /// scope with no checkpoint context, e.g. execution, returns `None`.
     pub(crate) fn with_sequence_number(scope: Scope, sequence_number: Option<u64>) -> Option<Self> {
-        let scope_checkpoint = scope.checkpoint_viewed_at()?;
-        let sequence_number = sequence_number.unwrap_or(scope_checkpoint);
+        match scope.streamed_checkpoint() {
+            // Live: the streamed checkpoint is held in memory (the index may not have reached it yet).
+            Some(StreamedCheckpoint::Live(processed)) => {
+                (sequence_number == Some(processed.summary.sequence_number)).then(|| Self {
+                    sequence_number: processed.summary.sequence_number,
+                    scope,
+                    streamed_data: Some(processed),
+                })
+            }
 
-        (sequence_number <= scope_checkpoint).then_some(Self {
-            scope,
-            sequence_number,
-            streamed_data: None,
-        })
+            // Backfill: the delivered checkpoint is indexed; contents load lazily.
+            Some(StreamedCheckpoint::Backfill(checkpoint)) => (sequence_number == Some(checkpoint))
+                .then_some(Self {
+                    sequence_number: checkpoint,
+                    scope,
+                    streamed_data: None,
+                }),
+
+            // Query: bounded by `checkpoint_viewed_at`; execution has none and returns `None`.
+            None => {
+                let scope_checkpoint = scope.checkpoint_viewed_at()?;
+                let sequence_number = sequence_number.unwrap_or(scope_checkpoint);
+
+                (sequence_number <= scope_checkpoint).then_some(Self {
+                    scope,
+                    sequence_number,
+                    streamed_data: None,
+                })
+            }
+        }
     }
 
     /// Resolve a checkpoint by its digest. Translates the digest to a sequence number via the
@@ -403,92 +416,26 @@ impl CheckpointContents {
 impl CheckpointToken {
     /// Mint the edge cursor for the checkpoint at the given sequence number.
     pub fn cursor(checkpoint: u64) -> CCheckpoint {
-        CCheckpoint::new(OpaqueCursor::new(Self {
-            kind: CursorKind::Item,
-            checkpoint,
-        }))
+        OpaqueCursor::new(Self(checkpoint))
     }
-}
 
-impl CCheckpoint {
+    /// The checkpoint the cursor names.
     pub(crate) fn sequence_number(&self) -> u64 {
-        match self {
-            CCheckpoint::Primary(c) => c.checkpoint,
-            CCheckpoint::Secondary(c) => **c,
-        }
-    }
-
-    /// The underlying checkpoint cursor token. A legacy JSON cursor carries only the sequence
-    /// number, so it is reproduced as an `Item` token.
-    pub(crate) fn token(&self) -> CheckpointToken {
-        match self {
-            CCheckpoint::Primary(c) => (**c).clone(),
-            CCheckpoint::Secondary(c) => CheckpointToken {
-                kind: CursorKind::Item,
-                checkpoint: **c,
-            },
-        }
+        self.0
     }
 }
 
 impl ByteCursor for CheckpointToken {
     fn decode_cursor(bytes: &[u8]) -> anyhow::Result<Self> {
-        CursorToken::decode(bytes)?.try_into()
-    }
-
-    fn encode_cursor(&self) -> bytes::Bytes {
-        CursorToken::from(self).encode()
-    }
-}
-
-impl From<&CCheckpoint> for CursorToken {
-    fn from(cursor: &CCheckpoint) -> Self {
-        CursorToken::from(&cursor.token())
-    }
-}
-
-impl From<&CheckpointToken> for CursorToken {
-    fn from(token: &CheckpointToken) -> Self {
-        CursorToken {
-            kind: token.kind,
-            position: Position::Checkpoints {
-                checkpoint: token.checkpoint,
-            },
-        }
-    }
-}
-
-impl TryFrom<CursorToken> for CheckpointToken {
-    type Error = anyhow::Error;
-
-    fn try_from(token: CursorToken) -> anyhow::Result<Self> {
-        let Position::Checkpoints { checkpoint } = token.position else {
-            anyhow::bail!("invalid cursor");
+        let Envelope::Checkpoint(checkpoint) = Envelope::decode(bytes)? else {
+            anyhow::bail!("Not a checkpoint cursor");
         };
-        Ok(Self {
-            kind: token.kind,
-            checkpoint,
-        })
+
+        Ok(Self(checkpoint))
     }
-}
 
-impl TryFrom<CursorToken> for CCheckpoint {
-    type Error = anyhow::Error;
-
-    fn try_from(token: CursorToken) -> anyhow::Result<Self> {
-        Ok(CCheckpoint::new(OpaqueCursor::new(
-            CheckpointToken::try_from(token)?,
-        )))
-    }
-}
-
-impl Eq for CCheckpoint {}
-
-/// Cursors minted by different paths can disagree on the kind, so pagination only compares the
-/// checkpoint coordinate.
-impl PartialEq for CCheckpoint {
-    fn eq(&self, other: &Self) -> bool {
-        self.sequence_number() == other.sequence_number()
+    fn encode_cursor(&self) -> Bytes {
+        EnvelopeRef::Checkpoint(self.0).encode()
     }
 }
 
@@ -499,11 +446,6 @@ mod tests {
     use fastcrypto::encoding::Base64 as B64;
     use fastcrypto::encoding::Encoding;
 
-    /// Legacy pg-style cursor: a bare JSON-encoded checkpoint sequence number.
-    fn legacy_cursor(checkpoint: u64) -> CCheckpoint {
-        CCheckpoint::Secondary(JsonCursor::new(checkpoint))
-    }
-
     #[test]
     fn primary_cursor_roundtrips() {
         let cursor = CheckpointToken::cursor(42);
@@ -512,21 +454,15 @@ mod tests {
         assert_eq!(decoded, cursor);
     }
 
-    /// A legacy cursor paginates the same as a grpc cursor at the same sequence number.
+    /// A cursor for another type, or in the protobuf format earlier releases issued, must not
+    /// decode as a checkpoint cursor.
     #[test]
-    fn legacy_cursor_matches_primary() {
-        assert_eq!(legacy_cursor(42).sequence_number(), 42);
-        assert_eq!(legacy_cursor(42), CheckpointToken::cursor(42));
-    }
+    fn rejects_other_cursor_types() {
+        // kind=ITEM, checkpoints { checkpoint: 7 }.
+        let protobuf = [0x28, 0x01, 0x32, 0x02, 0x08, 0x07];
+        assert!(CCheckpoint::decode_cursor(&B64::encode(protobuf)).is_err());
 
-    /// A token scoped to another endpoint must not decode as a checkpoint cursor.
-    #[test]
-    fn rejects_wrong_variant_cursor() {
-        let token = CursorToken::item(Position::Transactions {
-            checkpoint: 1,
-            tx_seq: 2,
-        });
-        let encoded = B64::encode(token.encode());
-        assert!(CCheckpoint::decode_cursor(&encoded).is_err());
+        let owned = crate::api::types::transaction::TransactionToken::checkpoint_start(1);
+        assert!(CCheckpoint::decode_cursor(&owned.encode_cursor()).is_err());
     }
 }

@@ -9,12 +9,12 @@ use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use sui_inverted_index::BitmapQuery;
 use sui_inverted_index::SkipPolicy;
+use sui_inverted_index::WatermarkPacing;
 use sui_kvstore::BitmapIndexSpec;
-use sui_kvstore::tables::event_bitmap_index;
-use sui_kvstore::tables::transaction_bitmap_index;
 use sui_rpc::proto::sui::rpc::v2::EventFilter;
 use sui_rpc::proto::sui::rpc::v2::TransactionFilter;
 use sui_rpc_api::RpcError;
+use sui_rpc_api::ledger_history::query_options::RangeExhaustion;
 use tokio::time::Instant;
 
 use crate::KvRpcMetrics;
@@ -22,6 +22,7 @@ use crate::KvRpcServer;
 use crate::PackageResolver;
 use crate::bigtable_client::BigTableClient;
 use crate::config::{LedgerHistoryConfig, PipelineStage, ResolvedStageConfig, StagesConfig};
+use crate::served_height::ServedHeight;
 use sui_rpc_api::ledger_history::filter::event_filter_to_query;
 use sui_rpc_api::ledger_history::filter::transaction_filter_to_query;
 
@@ -90,22 +91,39 @@ impl QueryContext {
         self.checkpoint_hi_exclusive
     }
 
-    /// Per-request evaluated-bucket budget for `spec`. Handlers pass this
-    /// into `eval_bitmap_query_stream`, which constructs a
-    /// `BitmapScanBudget` internally and reports the resulting
-    /// `BitmapScanMetrics` via the `on_metrics` callback. The budget caps
-    /// evaluated buckets, not backend reads — see
-    /// `eval_bitmap_query_stream` for the (≤ unique_leaf_count) slop at
-    /// exhaustion.
-    pub(crate) fn scan_budget(&self, spec: BitmapIndexSpec) -> u64 {
-        match spec.table_name {
-            transaction_bitmap_index::NAME => self.ledger_history.bitmap_bucket_budget_tx(),
-            event_bitmap_index::NAME => self.ledger_history.bitmap_bucket_budget_event(),
-            other => panic!("unknown bitmap index table {other}; add a budget for it"),
-        }
+    /// The transaction bitmap index table the List APIs read.
+    pub(crate) fn tx_bitmap_spec(&self) -> BitmapIndexSpec {
+        BitmapIndexSpec::tx(self.ledger_history.bitmap_schema())
     }
+
+    /// The event bitmap index table the List APIs read.
+    pub(crate) fn event_bitmap_spec(&self) -> BitmapIndexSpec {
+        BitmapIndexSpec::event(self.ledger_history.bitmap_schema())
+    }
+
     pub(crate) fn bitmap_skip_policy(&self) -> SkipPolicy {
         self.ledger_history.bitmap_skip_policy()
+    }
+
+    /// When the bitmap-query evaluator emits the scan watermarks that
+    /// [`crate::pipeline::resolve_scan_watermarks`] turns into progress
+    /// beacons, one BigTable lookup each: the first at once, later ones after
+    /// `watermark-beacon-buckets` of scan work (bucket rows charged, with each
+    /// reopen step counted as `bitmap-drain-probe-rows`) without an item or
+    /// beacon.
+    ///
+    /// Only a range that ends at a cursor bound keeps the held watermark at the
+    /// end of the scan. Its terminal frame claims exactly the coverage of the
+    /// frames before it (`ScanTerminal::into_watermark` claims
+    /// `covered_checkpoint_bound` for `CursorBound`), so the scan's last
+    /// progress must reach the resolver for the terminal frame to claim it. A
+    /// range that ends naturally claims the range's last checkpoint itself, so
+    /// resolving the held watermark there would be a wasted lookup.
+    pub(crate) fn watermark_pacing(&self, exhaustion: RangeExhaustion) -> WatermarkPacing {
+        WatermarkPacing {
+            min_buckets: self.ledger_history.watermark_beacon_buckets().get(),
+            emit_held_at_end: matches!(exhaustion, RangeExhaustion::CursorBound { .. }),
+        }
     }
 
     pub(crate) fn observe_response_render(
@@ -203,33 +221,26 @@ impl KvRpcServer {
         )
     }
 
-    async fn cached_checkpoint_hi_exclusive(&self) -> Result<u64, RpcError> {
-        let checkpoint_hi_inclusive = {
-            let cache = self.cache.read().await;
-            cache.as_ref().and_then(|info| info.checkpoint_height)
-        }
-        .ok_or_else(|| {
-            RpcError::new(
-                tonic::Code::Unavailable,
-                "service info cache missing checkpoint height",
-            )
-        })?;
-
-        checkpoint_hi_inclusive.checked_add(1).ok_or_else(|| {
+    /// The context of an `operation` request served at `served_height`, reading through
+    /// `client`, the request's gated client (see [`Self::limited_client`]).
+    pub(crate) fn query_context(
+        &self,
+        operation: &'static str,
+        client: BigTableClient,
+        served_height: ServedHeight,
+    ) -> Result<QueryContext, RpcError> {
+        let checkpoint_hi_exclusive = served_height.checkpoint.checked_add(1).ok_or_else(|| {
             RpcError::new(
                 tonic::Code::Internal,
-                "cached checkpoint height cannot be represented as an exclusive bound",
+                "served checkpoint height cannot be represented as an exclusive bound",
             )
-        })
-    }
-
-    async fn query_context(&self, operation: &'static str) -> Result<QueryContext, RpcError> {
+        })?;
         Ok(QueryContext::new(
-            self.limited_client(operation),
+            client,
             self.package_resolver.clone(),
             self.metrics.clone(),
             operation,
-            self.cached_checkpoint_hi_exclusive().await?,
+            checkpoint_hi_exclusive,
             self.ledger_history.clone(),
             self.stages.clone(),
         ))
@@ -247,19 +258,34 @@ impl KvRpcServer {
         F: FnOnce(QueryContext, Req) -> Fut + Send,
         Fut: Future<Output = Result<BoxStream<'static, Result<T, RpcError>>, RpcError>> + Send,
     {
-        let deadline = Instant::now() + spec.timeout;
-        let request = request.into_inner();
+        let ctx = self.query_context(
+            spec.name,
+            self.limited_client(spec.name),
+            ServedHeight::of(&request)?,
+        )?;
+        self.serve_stream(spec, handler(ctx, request.into_inner()))
+            .await
+    }
 
-        let stream = tokio::time::timeout_at(deadline, async move {
-            let ctx = self.query_context(spec.name).await?;
-            handler(ctx, request).await
-        })
-        .await
-        .map_err(|_| {
-            tracing::warn!(operation = spec.name, "construction phase timed out");
-            tonic::Status::deadline_exceeded(format!("{} request deadline exceeded", spec.name))
-        })?
-        .map_err(tonic::Status::from)?;
+    /// Serve the stream `stream` builds, under `spec`'s deadline, which covers both building it
+    /// and delivering it.
+    pub(crate) async fn serve_stream<T, Fut>(
+        &self,
+        spec: OperationSpec,
+        stream: Fut,
+    ) -> Result<tonic::Response<BoxStream<'static, Result<T, tonic::Status>>>, tonic::Status>
+    where
+        T: Send + 'static,
+        Fut: Future<Output = Result<BoxStream<'static, Result<T, RpcError>>, RpcError>> + Send,
+    {
+        let deadline = Instant::now() + spec.timeout;
+        let stream = tokio::time::timeout_at(deadline, stream)
+            .await
+            .map_err(|_| {
+                tracing::warn!(operation = spec.name, "construction phase timed out");
+                tonic::Status::deadline_exceeded(format!("{} request deadline exceeded", spec.name))
+            })?
+            .map_err(tonic::Status::from)?;
 
         let stream = stream.map_err(tonic::Status::from);
         Ok(tonic::Response::new(

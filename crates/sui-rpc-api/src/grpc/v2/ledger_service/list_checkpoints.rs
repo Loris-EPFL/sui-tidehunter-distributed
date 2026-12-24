@@ -8,6 +8,7 @@ use std::time::Instant;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use sui_inverted_index::BitmapQuery;
+use sui_inverted_index::ScanDirection;
 use sui_rpc::field::FieldMaskTree;
 use sui_rpc::proto::sui::rpc::v2::Checkpoint;
 use sui_rpc::proto::sui::rpc::v2::GetCheckpointRequest;
@@ -17,7 +18,6 @@ use sui_rpc::proto::sui::rpc::v2::QueryEnd;
 use sui_rpc::proto::sui::rpc::v2::QueryEndReason;
 use sui_rpc::proto::sui::rpc::v2::Watermark;
 use sui_rpc::proto::sui::rpc::v2::get_checkpoint_request::CheckpointId;
-use sui_rpc_cursor::Position;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -25,12 +25,19 @@ use tracing::info;
 use crate::RpcError;
 use crate::RpcService;
 use crate::grpc::v2::ledger_service::get_checkpoint::get_checkpoint;
+use crate::ledger_history::cursor::LedgerPoint;
+use crate::ledger_history::cursor::Position;
 use crate::ledger_history::filter::transaction_filter_to_query;
+use crate::ledger_history::query_options::LedgerWindow;
 use crate::ledger_history::query_options::QueryOptions;
 use crate::ledger_history::query_options::RangeExhaustion;
 use crate::ledger_history::query_options::ResolvedCheckpointRange;
 use crate::ledger_history::query_options::ResolvedScan;
+use crate::ledger_history::query_options::ScanWindow;
+use crate::ledger_history::query_options::below_serving_floor;
 use crate::ledger_history::query_options::validate_checkpoint_bounds;
+use crate::ledger_history::row_placement::RowPlacement;
+use crate::ledger_history::watermark::RangeEnd;
 use crate::metrics::ListRequestMetrics;
 use crate::metrics::ListStreamMetrics;
 use crate::read_mask_defaults;
@@ -51,14 +58,16 @@ use super::ledger_read::checkpoint_to_tx_range;
 use super::ledger_read::clamp_checkpoints_to_serving_floor;
 use super::ledger_read::clamp_to_serving_floor;
 use super::ledger_read::get_tx_seq_digest_multi;
+use super::ledger_read::place_frontier;
+use super::ledger_read::pruned_or;
+use super::ledger_read::reject_window_below_serving_floor;
 use super::ledger_read::remaining_range_after;
-use super::ledger_read::sequence_frontier_checkpoint;
-use crate::ledger_history::watermark::ScanTerminal;
+use super::ledger_read::serving_floor_error_or;
 use crate::ledger_history::watermark::advance_covered_bound_before_checkpoint;
+use crate::ledger_history::watermark::boundary_cursor_cp;
 use crate::ledger_history::watermark::boundary_watermark;
 use crate::ledger_history::watermark::item_watermark;
 use crate::ledger_history::watermark::merge_covered_checkpoint_bound;
-use crate::ledger_history::watermark::scan_frontier_cursor_cp;
 
 const METHOD: &str = "list_checkpoints";
 
@@ -122,7 +131,6 @@ pub(crate) async fn list_checkpoints(
         filter_query,
     };
 
-    let terminal_options = options.clone();
     Ok(async_stream::try_stream! {
         let chunk_metrics = request_metrics.chunk_metrics();
         let mut scan = ChunkedScan::new(
@@ -176,14 +184,27 @@ pub(crate) async fn list_checkpoints(
         let bitmap_buckets_evaluated = filtered.then(|| scan.bitmap_buckets_evaluated());
         let produced = scan.produced();
         let chunk_terminal = scan.into_terminal().expect("query emits terminal state");
-        let terminal_reason = super::query_end::effective_terminal_reason(
+        let terminal_reason = match super::query_end::effective_terminal_reason(
             produced,
             limit_items,
             chunk_terminal.reason(),
-        );
+        ) {
+            Ok(terminal_reason) => terminal_reason,
+            Err(error) => {
+                // Below its item limit, the scan reached this server's serving floor: hand back
+                // the watermark at the floor, then fail, since everything below it is pruned.
+                let response =
+                    watermark_response(chunk_terminal.into_watermark(covered_checkpoint_bound));
+                request_metrics.observe_frame(&response, false);
+                let yield_started = request_metrics.yield_clock();
+                yield response;
+                request_metrics.observe_yield_wait(yield_started);
+                Err::<(), _>(error)?;
+                return;
+            }
+        };
         if terminal_reason != QueryEndReason::ItemLimit {
-            let terminal_watermark =
-                chunk_terminal.into_watermark(&terminal_options, covered_checkpoint_bound);
+            let terminal_watermark = chunk_terminal.into_watermark(covered_checkpoint_bound);
             let response = end_response(terminal_watermark, terminal_reason);
             request_metrics.observe_frame(&response, false);
             request_metrics.finish_success(terminal_reason, bitmap_buckets_evaluated);
@@ -241,9 +262,7 @@ enum CheckpointScanState {
     },
     Unfiltered {
         range: Range<u64>,
-        exhaustion: RangeExhaustion,
-        end_checkpoint: u64,
-        end_position: u64,
+        range_end: RangeEnd,
     },
     Filtered {
         query: BitmapQuery,
@@ -252,11 +271,9 @@ enum CheckpointScanState {
         buffered_cp_seqs: VecDeque<u64>,
         last_cp_seq: Option<u64>,
         covered_checkpoint_bound: Option<u64>,
-        /// Checkpoint containing the cursor-trimmed interval's first scan position.
+        /// The window's first checkpoint in scan direction; no coverage claim passes it.
         entry_checkpoint: u64,
-        exhaustion: RangeExhaustion,
-        end_checkpoint: u64,
-        end_position: u64,
+        range_end: RangeEnd,
     },
 }
 
@@ -286,7 +303,17 @@ fn next_checkpoint_chunk(
                 checkpoint_hi_exclusive(&service)?,
                 &options,
             )?;
-            let mut cp_range = resolve_cp_range(checkpoint_range, &options);
+            reject_window_below_serving_floor(
+                &service,
+                &checkpoint_range.range,
+                start_checkpoint,
+                &options,
+            )?;
+            let (mut cp_range, window) =
+                resolve_cp_range(checkpoint_range, start_checkpoint, end_checkpoint, &options)
+                    .map_err(|error| {
+                        serving_floor_error_or(&service, start_checkpoint, &options, error)
+                    })?;
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
@@ -309,24 +336,15 @@ fn next_checkpoint_chunk(
                     &options,
                 )?
             {
-                cp_range.apply_serving_floor(floor, floor, &options);
+                cp_range.apply_serving_floor(floor, floor, &options)?;
             }
             let range = cp_range.range();
-            let interval_empty = range.is_empty();
-            let mut end_checkpoint = cp_range.end_checkpoint;
-            let mut end_position = cp_range.end_position;
-            let mut terminal = ScanTerminal::from_range_exhaustion(
-                cp_range.exhaustion,
-                Position::Checkpoints {
-                    checkpoint: end_position,
-                },
-                interval_empty,
-            );
-            let mut entry_checkpoint = if options.is_ascending() {
-                range.start
-            } else {
-                range.end.saturating_sub(1)
+            let range_end = |cp_range: &ResolvedScan<u64>| {
+                cp_range.range_end(&window, &options, |checkpoint, _| Position::Checkpoints {
+                    checkpoint,
+                })
             };
+            let mut terminal = range_end(&cp_range).terminal();
             if range.is_empty() {
                 return Ok(CheckpointChunkDone {
                     items: Vec::new(),
@@ -346,22 +364,14 @@ fn next_checkpoint_chunk(
                         &options,
                     )?
                 {
-                    let consumed = apply_serving_floor_to_filtered_window(
+                    apply_serving_floor_to_filtered_window(
                         &mut tx_range,
-                        &mut entry_checkpoint,
-                        &mut end_checkpoint,
-                        &mut end_position,
+                        &mut cp_range,
                         floor.tx_seq,
                         floor.checkpoint,
-                        options.is_ascending(),
-                    );
-                    terminal = ScanTerminal::from_range_exhaustion(
-                        cp_range.exhaustion,
-                        Position::Checkpoints {
-                            checkpoint: end_position,
-                        },
-                        consumed,
-                    );
+                        &options,
+                    )?;
+                    terminal = range_end(&cp_range).terminal();
                 }
                 if tx_range.is_empty() {
                     return Ok(CheckpointChunkDone {
@@ -379,17 +389,13 @@ fn next_checkpoint_chunk(
                     buffered_cp_seqs: VecDeque::new(),
                     last_cp_seq: None,
                     covered_checkpoint_bound: None,
-                    entry_checkpoint,
-                    exhaustion: cp_range.exhaustion,
-                    end_checkpoint,
-                    end_position,
+                    entry_checkpoint: cp_range.entry_checkpoint,
+                    range_end: range_end(&cp_range),
                 }
             } else {
                 CheckpointScanState::Unfiltered {
                     range,
-                    exhaustion: cp_range.exhaustion,
-                    end_checkpoint,
-                    end_position,
+                    range_end: range_end(&cp_range),
                 }
             };
             next_checkpoint_chunk(
@@ -405,17 +411,10 @@ fn next_checkpoint_chunk(
                 metrics,
             )
         }
-        CheckpointScanState::Unfiltered {
-            range,
-            exhaustion,
-            end_checkpoint,
-            end_position,
-        } => next_unfiltered_checkpoint_chunk(
+        CheckpointScanState::Unfiltered { range, range_end } => next_unfiltered_checkpoint_chunk(
             service,
             range,
-            exhaustion,
-            end_checkpoint,
-            end_position,
+            range_end,
             read_mask,
             options,
             scan_budget,
@@ -431,9 +430,7 @@ fn next_checkpoint_chunk(
             last_cp_seq,
             covered_checkpoint_bound,
             entry_checkpoint,
-            exhaustion,
-            end_checkpoint,
-            end_position,
+            range_end,
         } => next_filtered_checkpoint_chunk(
             service,
             query,
@@ -443,9 +440,7 @@ fn next_checkpoint_chunk(
             last_cp_seq,
             covered_checkpoint_bound,
             entry_checkpoint,
-            exhaustion,
-            end_checkpoint,
-            end_position,
+            range_end,
             read_mask,
             options,
             scan_budget,
@@ -461,9 +456,7 @@ fn next_checkpoint_chunk(
 fn next_unfiltered_checkpoint_chunk(
     service: RpcService,
     range: Range<u64>,
-    exhaustion: RangeExhaustion,
-    end_checkpoint: u64,
-    end_position: u64,
+    range_end: RangeEnd,
     read_mask: FieldMaskTree,
     options: QueryOptions,
     scan_budget: usize,
@@ -476,12 +469,7 @@ fn next_unfiltered_checkpoint_chunk(
     let next_state = seqs
         .last()
         .and_then(|cp_seq| remaining_range_after(range, *cp_seq, ascending))
-        .map(|range| CheckpointScanState::Unfiltered {
-            range,
-            exhaustion,
-            end_checkpoint,
-            end_position,
-        });
+        .map(|range| CheckpointScanState::Unfiltered { range, range_end });
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
@@ -491,13 +479,7 @@ fn next_unfiltered_checkpoint_chunk(
         items,
         produced,
         next_state,
-        terminal: ScanTerminal::from_range_exhaustion(
-            exhaustion,
-            Position::Checkpoints {
-                checkpoint: end_position,
-            },
-            false,
-        ),
+        terminal: range_end.terminal(),
         remaining_scan_budget: scan_budget,
     })
 }
@@ -511,9 +493,7 @@ fn next_filtered_checkpoint_chunk(
     mut last_cp_seq: Option<u64>,
     mut covered_checkpoint_bound: Option<u64>,
     entry_checkpoint: u64,
-    exhaustion: RangeExhaustion,
-    end_checkpoint: u64,
-    end_position: u64,
+    range_end: RangeEnd,
     read_mask: FieldMaskTree,
     options: QueryOptions,
     scan_budget: usize,
@@ -523,14 +503,12 @@ fn next_filtered_checkpoint_chunk(
     cancel: &CancellationToken,
     metrics: Option<&ListStreamMetrics>,
 ) -> Result<CheckpointChunkDone, RpcError> {
-    let ascending = options.is_ascending();
     let item_limit = chunk_item_limit.min(remaining_request_item_limit);
     let mut remaining_scan_budget = scan_budget;
     let mut cp_seqs = buffered_cp_seqs
         .drain(..item_limit.min(buffered_cp_seqs.len()))
         .collect::<Vec<_>>();
-    let mut chunk_scan_limit_reached = false;
-    let mut frontier: Option<u64> = None;
+    let mut scan_limit_frontier: Option<u64> = None;
     // Per-chunk bucket cap, bounding this chunk's total scan across all drain
     // iterations so a sparse scan yields incremental scan watermarks instead of
     // one at the per-request limit. Stays <= remaining_scan_budget (both shrink
@@ -582,9 +560,8 @@ fn next_filtered_checkpoint_chunk(
         chunk_scan_budget -= hits.buckets_scanned;
         pending_bucket = hits.pending_bucket;
         tx_range = hits.next_range;
-        if let CheckpointDrainControl::ScanLimit(scan_frontier) = drain_control {
-            chunk_scan_limit_reached = true;
-            frontier = scan_frontier;
+        if let CheckpointDrainControl::ScanLimit(frontier) = drain_control {
+            scan_limit_frontier = Some(frontier);
             break;
         }
         if hits.items.is_empty() {
@@ -605,32 +582,21 @@ fn next_filtered_checkpoint_chunk(
     // A chunk scan-limit only ends the request when the request budget is also
     // exhausted, or when there is no continuation state. Otherwise the next
     // chunk resumes from the frontier carried below.
-    let request_scan_limit_reached = chunk_scan_limit_reached
+    let request_scan_limit_reached = scan_limit_frontier.is_some()
         && (remaining_scan_budget == 0
             || (tx_range.is_none() && pending_bucket.is_none() && buffered_cp_seqs.is_empty()));
-    let frontier = if chunk_scan_limit_reached {
-        Some(frontier.ok_or_else(|| {
-            RpcError::new(
-                tonic::Code::Internal,
-                "checkpoint scan limit missing authoritative transaction frontier",
-            )
-        })?)
-    } else {
-        None
-    };
-    let frontier_watermark =
-        if request_scan_limit_reached || (chunk_scan_limit_reached && cp_seqs.is_empty()) {
+    let frontier_watermark = match scan_limit_frontier {
+        Some(frontier) if request_scan_limit_reached || cp_seqs.is_empty() => {
             Some(scan_checkpoint_watermark(
                 &service,
                 &options,
-                frontier.expect("checked for scan-limit chunk"),
+                frontier,
                 covered_checkpoint_bound,
                 entry_checkpoint,
-                ascending,
             )?)
-        } else {
-            None
-        };
+        }
+        _ => None,
+    };
     if let Some(checkpoint) = frontier_watermark
         .as_ref()
         .and_then(|watermark| watermark.checkpoint)
@@ -650,9 +616,7 @@ fn next_filtered_checkpoint_chunk(
                 last_cp_seq,
                 covered_checkpoint_bound,
                 entry_checkpoint,
-                exhaustion,
-                end_checkpoint,
-                end_position,
+                range_end,
             },
         )
     };
@@ -671,22 +635,14 @@ fn next_filtered_checkpoint_chunk(
     if let Some(watermark) = scan_watermark {
         items.push(watermark);
     }
-    let terminal_position = Position::Checkpoints {
-        checkpoint: end_position,
-    };
-    let terminal = scan_limit_or_range(
-        request_scan_limit_reached,
-        exhaustion,
-        terminal_position,
-        || {
-            frontier_watermark.ok_or_else(|| {
-                RpcError::new(
-                    tonic::Code::Internal,
-                    "request scan limit missing checkpoint frontier watermark",
-                )
-            })
-        },
-    )?;
+    let terminal = scan_limit_or_range(request_scan_limit_reached, range_end, || {
+        frontier_watermark.ok_or_else(|| {
+            RpcError::new(
+                tonic::Code::Internal,
+                "request scan limit missing checkpoint frontier watermark",
+            )
+        })
+    })?;
     Ok(CheckpointChunkDone {
         items,
         produced,
@@ -698,7 +654,7 @@ fn next_filtered_checkpoint_chunk(
 
 enum CheckpointDrainControl {
     Continue,
-    ScanLimit(Option<u64>),
+    ScanLimit(u64),
 }
 
 fn absorb_drained_checkpoint_hits(
@@ -721,12 +677,12 @@ fn absorb_drained_checkpoint_hits(
         );
     }
 
-    if hits.chunk_scan_limit_reached {
+    if let Some(frontier) = hits.scan_limit_frontier {
         // Hits were earned before this authoritative first-unscanned frontier.
         // Keep every mapped checkpoint ahead of the terminal, even when doing
         // so temporarily exceeds the internal chunk target.
         cp_seqs.extend(buffered_cp_seqs.drain(..));
-        Ok(CheckpointDrainControl::ScanLimit(hits.coalesced_frontier))
+        Ok(CheckpointDrainControl::ScanLimit(frontier))
     } else {
         Ok(CheckpointDrainControl::Continue)
     }
@@ -758,63 +714,54 @@ fn merge_checkpoint_seqs(
 
 /// Scan watermark for a filtered checkpoint chunk whose scan budget ran out.
 /// The filter scans the transaction bitmap, so the frontier is a
-/// `tx_sequence_number`; resolve it to checkpoint space. At ascending genesis
-/// no checkpoint is fully covered, but checkpoint coordinate zero remains a
-/// safe resume cursor and is emitted with no checkpoint coverage claim.
+/// `tx_sequence_number`; resolve it to checkpoint space. The ascending genesis
+/// frontier is placed in checkpoint 0 without a read: no checkpoint is fully
+/// covered, and checkpoint coordinate zero is a safe resume cursor.
 fn scan_checkpoint_watermark(
     service: &RpcService,
     options: &QueryOptions,
     frontier: u64,
     covered_checkpoint_bound: Option<u64>,
     entry_checkpoint: u64,
-    ascending: bool,
 ) -> Result<Watermark, RpcError> {
-    checkpoint_frontier_watermark(
+    let placed = place_frontier(
+        service,
+        RowPlacement::transaction_boundary(frontier, options.scan_direction()),
+    )?;
+    Ok(checkpoint_frontier_watermark(
         options,
-        frontier,
-        sequence_frontier_checkpoint(service, frontier, ascending)?,
+        placed.checkpoint,
         covered_checkpoint_bound,
         entry_checkpoint,
-    )
+    ))
 }
 
 fn checkpoint_frontier_watermark(
     options: &QueryOptions,
-    frontier: u64,
-    checkpoint: Option<u64>,
+    checkpoint: u64,
     covered_checkpoint_bound: Option<u64>,
     entry_checkpoint: u64,
-) -> Result<Watermark, RpcError> {
+) -> Watermark {
     // The frontier lands partway through its checkpoint, so that checkpoint is
     // not proven complete. Preserve any stronger proof already established by
     // emitted checkpoints.
-    let boundary = match checkpoint {
-        Some(cp) => advance_covered_bound_before_checkpoint(
-            covered_checkpoint_bound,
-            cp,
-            entry_checkpoint,
-            options,
-        ),
-        None => covered_checkpoint_bound,
-    };
-    let cursor_cp = scan_frontier_cursor_cp(checkpoint, frontier, options.scan_direction())
-        .map(|cursor_cp| {
-            clamp_checkpoint_frontier_past_covered(cursor_cp, covered_checkpoint_bound, options)
-        })
-        .ok_or_else(|| {
-            RpcError::new(
-                tonic::Code::Internal,
-                format!(
-                    "checkpoint scan frontier transaction {frontier} has no checkpoint mapping"
-                ),
-            )
-        })?;
-    Ok(boundary_watermark(
+    let boundary = advance_covered_bound_before_checkpoint(
+        covered_checkpoint_bound,
+        checkpoint,
+        entry_checkpoint,
+        options,
+    );
+    let cursor_cp = boundary_cursor_cp(checkpoint, options.scan_direction());
+    boundary_watermark(
         Position::Checkpoints {
-            checkpoint: cursor_cp,
+            checkpoint: clamp_checkpoint_frontier_past_covered(
+                cursor_cp,
+                covered_checkpoint_bound,
+                options,
+            ),
         },
         boundary,
-    ))
+    )
 }
 
 fn clamp_checkpoint_frontier_past_covered(
@@ -859,7 +806,13 @@ fn render_checkpoint_seqs(
         }
         checkpoint_boundary = merge_covered_checkpoint_bound(checkpoint_boundary, cp_seq, options);
         let render_started = metrics.map(|_| Instant::now());
-        let response = render_checkpoint_seq(service, cp_seq, read_mask, checkpoint_boundary)?;
+        let response = render_checkpoint_seq(
+            service,
+            cp_seq,
+            read_mask,
+            options.scan_direction(),
+            checkpoint_boundary,
+        )?;
         if let (Some(metrics), Some(render_started)) = (metrics, render_started) {
             metrics.observe_render(render_started.elapsed());
         }
@@ -872,13 +825,15 @@ fn render_checkpoint_seq(
     service: &RpcService,
     cp_seq: u64,
     read_mask: &FieldMaskTree,
+    direction: ScanDirection,
     checkpoint_boundary: Option<u64>,
 ) -> Result<ListCheckpointsResponse, RpcError> {
     let read_mask = read_mask.to_field_mask();
     let mut request = GetCheckpointRequest::default();
     request.checkpoint_id = Some(CheckpointId::SequenceNumber(cp_seq));
     request.read_mask = Some(read_mask);
-    let checkpoint = get_checkpoint(service, request)?
+    let checkpoint = get_checkpoint(service, request)
+        .map_err(|error| pruned_or(service, cp_seq, error))?
         .checkpoint
         .ok_or_else(|| {
             RpcError::new(
@@ -888,47 +843,51 @@ fn render_checkpoint_seq(
         })?;
     let watermark = item_watermark(
         Position::Checkpoints { checkpoint: cp_seq },
+        direction,
         checkpoint_boundary,
     );
     Ok(response_for(watermark, checkpoint))
 }
 
 /// [`ResolvedScan::<u64>::apply_serving_floor`]'s analogue for the filtered
-/// checkpoint scan, whose watermark metadata lives in checkpoint space
-/// beside a transaction-space scan window. A floor inside the window starts
-/// the scan there (ascending entry rises to the floor checkpoint, a
-/// descending terminal is pinned to it). Returns `true` when the floor
-/// consumed the whole window: nothing is scannable, the window
-/// canonicalizes to empty, and the terminal metadata stays at the requested
-/// boundary so it cannot move outside the requested interval.
+/// checkpoint scan, whose watermark metadata lives in `cp_range` (checkpoint
+/// space) beside a transaction-space scan window. A floor inside the window
+/// starts the scan there: an ascending scan's entry rises to the floor
+/// checkpoint, and a descending scan ends at the floor with
+/// [`RangeExhaustion::ServingFloor`]. A floor that consumes the whole window
+/// leaves nothing to cover and is `OutOfRange`.
 fn apply_serving_floor_to_filtered_window(
-    tx_range: &mut std::ops::Range<u64>,
-    entry_checkpoint: &mut u64,
-    end_checkpoint: &mut u64,
-    end_position: &mut u64,
+    tx_range: &mut Range<u64>,
+    cp_range: &mut ResolvedScan<u64>,
     floor_tx: u64,
     floor_checkpoint: u64,
-    ascending: bool,
-) -> bool {
+    options: &QueryOptions,
+) -> Result<(), RpcError> {
     if floor_tx >= tx_range.end {
-        *tx_range = tx_range.end..tx_range.end;
-        return true;
+        return Err(below_serving_floor(floor_checkpoint));
     }
     tx_range.start = floor_tx;
-    if ascending {
-        *entry_checkpoint = (*entry_checkpoint).max(floor_checkpoint);
+    if options.is_ascending() {
+        cp_range.entry_checkpoint = cp_range.entry_checkpoint.max(floor_checkpoint);
     } else {
-        *end_checkpoint = floor_checkpoint;
-        *end_position = floor_checkpoint;
+        cp_range.end_public_position = LedgerPoint::checkpoint_start(floor_checkpoint);
+        cp_range.end_scan_position = floor_checkpoint;
+        cp_range.exhaustion = RangeExhaustion::ServingFloor { floor_checkpoint };
     }
-    false
+    Ok(())
 }
+
 fn resolve_cp_range(
     cp_range: ResolvedCheckpointRange,
+    start_checkpoint: Option<u64>,
+    end_checkpoint: Option<u64>,
     options: &QueryOptions,
-) -> ResolvedScan<u64> {
+) -> Result<(ResolvedScan<u64>, ScanWindow<u64>), RpcError> {
     let range = cp_range.range.clone();
-    ResolvedScan::<u64>::resolve(cp_range, range, options)
+    let ledger = LedgerWindow::checkpoints(&range, start_checkpoint, end_checkpoint);
+    let window = ScanWindow::whole_checkpoints(range, ledger);
+    let resolved = ResolvedScan::<u64>::resolve(cp_range, window.clone(), options)?;
+    Ok((resolved, window))
 }
 
 fn response_for(watermark: Watermark, message: Checkpoint) -> ListCheckpointsResponse {
@@ -959,7 +918,12 @@ mod tests {
     use super::*;
     use sui_rpc::proto::sui::rpc::v2::Ordering;
     use sui_rpc::proto::sui::rpc::v2::QueryOptions as ProtoQueryOptions;
-    use sui_rpc_cursor::CursorToken;
+
+    use crate::ledger_history::cursor::CursorToken;
+    use crate::ledger_history::watermark::ScanTerminal;
+
+    use crate::ledger_history::query_options::ScanBounds;
+    use crate::ledger_history::query_options::assert_below_serving_floor_error;
 
     fn options(ascending: bool) -> QueryOptions {
         let mut proto = ProtoQueryOptions::default();
@@ -992,63 +956,107 @@ mod tests {
     }
 
     /// The filtered checkpoint scan's serving-floor reconciliation mirrors
-    /// [`ResolvedScan::<u64>::apply_serving_floor`]: floor inside the window moves
-    /// the scan start plus the direction-relevant checkpoint metadata; a
-    /// floor at/past the window's end consumes it — the window canonicalizes
-    /// to empty and no metadata (in particular the descending terminal)
-    /// moves outside the requested interval.
+    /// [`ResolvedScan::<u64>::apply_serving_floor`]: a floor inside the window
+    /// moves the scan start plus the direction-relevant checkpoint metadata,
+    /// and a descending scan ends at the floor with
+    /// [`RangeExhaustion::ServingFloor`]; a floor at/past the window's end
+    /// consumes it and is `OutOfRange` in both directions.
     #[test]
     fn filtered_window_serving_floor_matrix() {
-        // (ascending, floor_tx, floor_cp, expected: consumed, tx_range, entry, end_cp, end_pos)
+        // (ascending, floor_tx, floor_cp, expected: tx_range, entry, end_public_position,
+        // end_scan_position, exhaustion)
         // Window: txs 0..40 spanning checkpoints 0..=8. A floor tx inside
-        // the window maps to a checkpoint inside the interval (tx 20 -> cp
-        // 4); only a floor past the window can carry an out-of-interval
-        // checkpoint (cp 10).
-        for (ascending, floor_tx, floor_cp, consumed, expected_range, entry, end_cp, end_pos) in [
+        // the window maps to a checkpoint inside the interval (tx 20 -> cp 4).
+        for (
+            ascending,
+            floor_tx,
+            floor_cp,
+            expected_range,
+            entry,
+            end_public_position,
+            end_scan_position,
+            exhaustion,
+        ) in [
             // Floor inside: ascending raises the entry claim only.
-            (true, 20, 4, false, 20..40, 4, 8, 40),
-            // Floor inside: descending pins the terminal only.
-            (false, 20, 4, false, 20..40, 8, 4, 4),
-            // Floor at / past the window end: consumed in both directions —
-            // window empties, nothing moves (descending terminal stays at
-            // the requested boundary, not the out-of-interval floor).
-            (true, 40, 10, true, 40..40, 0, 8, 40),
-            (true, 50, 10, true, 40..40, 0, 8, 40),
-            (false, 40, 10, true, 40..40, 8, 0, 0),
-            (false, 50, 10, true, 40..40, 8, 0, 0),
+            (
+                true,
+                20,
+                4,
+                20..40,
+                4,
+                LedgerPoint::checkpoint_start(8),
+                40,
+                RangeExhaustion::CheckpointBound,
+            ),
+            // Floor inside: descending ends at the floor.
+            (
+                false,
+                20,
+                4,
+                20..40,
+                8,
+                LedgerPoint::checkpoint_start(4),
+                4,
+                RangeExhaustion::ServingFloor {
+                    floor_checkpoint: 4,
+                },
+            ),
         ] {
+            let options = options(ascending);
             let mut tx_range = 0..40u64;
-            let (mut entry_checkpoint, mut end_checkpoint, mut end_position) = if ascending {
-                (0u64, 8u64, 40u64)
-            } else {
-                (8u64, 0u64, 0u64)
-            };
-            let got_consumed = apply_serving_floor_to_filtered_window(
+            let mut cp_range = filtered_window(ascending);
+            apply_serving_floor_to_filtered_window(
                 &mut tx_range,
-                &mut entry_checkpoint,
-                &mut end_checkpoint,
-                &mut end_position,
+                &mut cp_range,
                 floor_tx,
                 floor_cp,
-                ascending,
-            );
+                &options,
+            )
+            .unwrap();
+            let context = format!("floor_tx {floor_tx} asc {ascending}");
+            assert_eq!(tx_range, expected_range, "{context}");
+            assert_eq!(cp_range.entry_checkpoint, entry, "{context}");
             assert_eq!(
-                got_consumed, consumed,
-                "floor_tx {floor_tx} asc {ascending}"
+                cp_range.end_public_position, end_public_position,
+                "{context}"
             );
-            assert_eq!(
-                tx_range, expected_range,
-                "floor_tx {floor_tx} asc {ascending}"
-            );
-            assert_eq!(
-                entry_checkpoint, entry,
-                "floor_tx {floor_tx} asc {ascending}"
-            );
-            assert_eq!(
-                end_checkpoint, end_cp,
-                "floor_tx {floor_tx} asc {ascending}"
-            );
-            assert_eq!(end_position, end_pos, "floor_tx {floor_tx} asc {ascending}");
+            assert_eq!(cp_range.end_scan_position, end_scan_position, "{context}");
+            assert_eq!(cp_range.exhaustion, exhaustion, "{context}");
+        }
+
+        // Floor at / past the window end: consumed in both directions.
+        for ascending in [true, false] {
+            for floor_tx in [40, 50] {
+                let options = options(ascending);
+                let mut tx_range = 0..40u64;
+                let mut cp_range = filtered_window(ascending);
+                let error = apply_serving_floor_to_filtered_window(
+                    &mut tx_range,
+                    &mut cp_range,
+                    floor_tx,
+                    10,
+                    &options,
+                )
+                .expect_err("a consumed window is OutOfRange");
+                assert_below_serving_floor_error(error, 10);
+            }
+        }
+    }
+
+    /// The checkpoint metadata of a filtered scan over checkpoints 0..=8 (txs 0..40).
+    fn filtered_window(ascending: bool) -> ResolvedScan<u64> {
+        let (entry_checkpoint, end_checkpoint, end_scan_position, window_claim) = if ascending {
+            (0, 8, 40, Some(7))
+        } else {
+            (8, 0, 0, Some(0))
+        };
+        ResolvedScan {
+            bounds: ScanBounds::from_range(0..9),
+            entry_checkpoint,
+            end_public_position: LedgerPoint::checkpoint_start(end_checkpoint),
+            end_scan_position,
+            exhaustion: RangeExhaustion::CheckpointBound,
+            window_claim,
         }
     }
 
@@ -1094,8 +1102,7 @@ mod tests {
                     Some(0..frontier)
                 },
                 buckets_scanned: 1,
-                coalesced_frontier: Some(frontier),
-                chunk_scan_limit_reached: true,
+                scan_limit_frontier: Some(frontier),
             };
             let mut emitted = Vec::new();
             let mut buffered = VecDeque::new();
@@ -1116,7 +1123,7 @@ mod tests {
             assert!(
                 matches!(
                     drain_control,
-                    CheckpointDrainControl::ScanLimit(Some(scan_frontier))
+                    CheckpointDrainControl::ScanLimit(scan_frontier)
                         if scan_frontier == frontier
                 ),
                 "{case}",
@@ -1131,12 +1138,10 @@ mod tests {
             let options = options(ascending);
             let terminal_watermark = checkpoint_frontier_watermark(
                 &options,
-                first.coalesced_frontier.unwrap(),
-                Some(if ascending { 6 } else { 5 }),
+                if ascending { 6 } else { 5 },
                 emitted.last().copied(),
                 if ascending { 4 } else { 7 },
-            )
-            .unwrap();
+            );
             let terminal = end_response(terminal_watermark, QueryEndReason::ScanLimit);
             let frames = emitted
                 .iter()
@@ -1179,8 +1184,7 @@ mod tests {
                 pending_bucket: None,
                 next_range: None,
                 buckets_scanned: 1,
-                coalesced_frontier: None,
-                chunk_scan_limit_reached: false,
+                scan_limit_frontier: None,
             };
             let mut suffix = Vec::new();
             let resume_control = absorb_drained_checkpoint_hits(
@@ -1210,12 +1214,11 @@ mod tests {
 
     #[test]
     fn scan_limit_checkpoint_frontiers_are_clamped_past_emitted_coverage() {
-        for (case, ascending, frontier, checkpoint, covered, expected_cursor, expected_proof) in [
+        for (case, ascending, checkpoint, covered, expected_cursor, expected_proof) in [
             (
                 "ascending frontier maps to emitted checkpoint",
                 true,
-                41,
-                Some(10),
+                10,
                 Some(10),
                 11,
                 Some(10),
@@ -1223,8 +1226,7 @@ mod tests {
             (
                 "ascending frontier advances to new checkpoint",
                 true,
-                42,
-                Some(12),
+                12,
                 Some(10),
                 12,
                 Some(11),
@@ -1234,15 +1236,13 @@ mod tests {
                 true,
                 0,
                 None,
-                None,
                 0,
                 None,
             ),
             (
-                "ascending numeric edge preserves prior proof",
+                "ascending genesis preserves prior proof",
                 true,
                 0,
-                None,
                 Some(5),
                 6,
                 Some(5),
@@ -1250,8 +1250,7 @@ mod tests {
             (
                 "ascending terminal proof does not regress",
                 true,
-                43,
-                Some(8),
+                8,
                 Some(10),
                 11,
                 Some(10),
@@ -1259,8 +1258,7 @@ mod tests {
             (
                 "descending frontier maps to emitted checkpoint",
                 false,
-                19,
-                Some(10),
+                10,
                 Some(10),
                 10,
                 Some(10),
@@ -1268,35 +1266,15 @@ mod tests {
             (
                 "descending frontier advances to new checkpoint",
                 false,
-                18,
-                Some(8),
+                8,
                 Some(10),
                 9,
                 Some(9),
             ),
             (
-                "descending numeric edge does not fabricate proof",
-                false,
-                u64::MAX,
-                None,
-                None,
-                u64::MAX,
-                None,
-            ),
-            (
-                "descending numeric edge preserves prior proof",
-                false,
-                u64::MAX,
-                None,
-                Some(5),
-                5,
-                Some(5),
-            ),
-            (
                 "descending terminal proof does not regress",
                 false,
-                17,
-                Some(12),
+                12,
                 Some(10),
                 10,
                 Some(10),
@@ -1304,14 +1282,8 @@ mod tests {
         ] {
             let options = options(ascending);
             let entry_checkpoint = if ascending { 0 } else { u64::MAX - 1 };
-            let watermark = checkpoint_frontier_watermark(
-                &options,
-                frontier,
-                checkpoint,
-                covered,
-                entry_checkpoint,
-            )
-            .unwrap();
+            let watermark =
+                checkpoint_frontier_watermark(&options, checkpoint, covered, entry_checkpoint);
             let expected_position = Position::Checkpoints {
                 checkpoint: expected_cursor,
             };
@@ -1327,6 +1299,14 @@ mod tests {
                 "{case}",
             );
             assert_eq!(watermark.checkpoint, expected_proof, "{case}");
+            assert_eq!(
+                watermark.cursor_position,
+                Some(
+                    LedgerPoint::checkpoint_start(expected_cursor)
+                        .to_ledger_position(&expected_position)
+                ),
+                "{case}: a checkpoint cursor names its own ledger point",
+            );
             if let Some(covered) = covered {
                 if ascending && covered != u64::MAX {
                     assert!(
@@ -1342,10 +1322,8 @@ mod tests {
             }
 
             let terminal = ScanTerminal::ScanLimit { watermark };
-            let response = end_response(
-                terminal.into_watermark(&options, covered),
-                QueryEndReason::ScanLimit,
-            );
+            let response =
+                end_response(terminal.into_watermark(covered), QueryEndReason::ScanLimit);
             assert!(response.checkpoint.is_none(), "{case}");
             assert_eq!(
                 response.watermark.as_ref().and_then(|wm| wm.checkpoint),

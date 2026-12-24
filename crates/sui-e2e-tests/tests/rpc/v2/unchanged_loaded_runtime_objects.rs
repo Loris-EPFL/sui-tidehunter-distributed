@@ -23,7 +23,7 @@ use sui_types::transaction::TransactionData;
 use sui_types::transaction::TransactionKind;
 use test_cluster::TestClusterBuilder;
 
-use crate::{stake_with_validator, transfer_coin};
+use crate::rpc::{stake_with_validator, transfer_coin};
 
 #[sim_test]
 async fn test_unchanged_loaded_runtime_objects() {
@@ -120,7 +120,7 @@ async fn test_unchanged_loaded_runtime_objects() {
 
     // TODO: The data that we get back from execute_transaction isn't complete since we still need
     // to pipe through the info from the validators
-    let _transaction = super::execute_transaction(&mut client, &txn).await;
+    let executed = super::execute_transaction(&mut client, &txn).await;
 
     let t = client
         .ledger_client()
@@ -141,9 +141,20 @@ async fn test_unchanged_loaded_runtime_objects() {
     );
 
     assert_eq!(t.effects().unchanged_consensus_objects().len(), 1);
+    let read_only_root = &t.effects().unchanged_consensus_objects()[0];
     assert_eq!(
-        t.effects().unchanged_consensus_objects()[0].object_id(),
+        read_only_root.object_id(),
         "0x0000000000000000000000000000000000000000000000000000000000000005"
+    );
+    assert!(
+        read_only_root
+            .object_type()
+            .ends_with("::sui_system::SuiSystemState"),
+        "{read_only_root:?}"
+    );
+    assert_eq!(
+        executed.effects().unchanged_consensus_objects(),
+        t.effects().unchanged_consensus_objects()
     );
 }
 
@@ -198,7 +209,7 @@ async fn test_tto_receive_twice() {
         )],
         owner: address,
         price: 1000,
-        budget: 100_000_000,
+        budget: 2_000_000_000,
     };
 
     let kind = TransactionKind::ProgrammableTransaction(ptb);
@@ -476,7 +487,7 @@ async fn test_tto_success() {
         )],
         owner: address,
         price: 1000,
-        budget: 100_000_000,
+        budget: 2_000_000_000,
     };
 
     let kind = TransactionKind::ProgrammableTransaction(ptb);
@@ -840,7 +851,7 @@ async fn test_receive_input() {
         )],
         owner: address,
         price: 1000,
-        budget: 100_000_000,
+        budget: 2_000_000_000,
     };
 
     let kind = TransactionKind::ProgrammableTransaction(ptb);

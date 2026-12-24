@@ -8,7 +8,7 @@ use crate::system_state_observer::SystemStateObserver;
 use crate::workloads::addr_bal_deposit::{AddrBalDepositConfig, AddrBalDepositWorkloadBuilder};
 use crate::workloads::batch_payment::BatchPaymentWorkloadBuilder;
 use crate::workloads::delegation::DelegationWorkloadBuilder;
-use crate::workloads::party::PartyWorkloadBuilder;
+use crate::workloads::gas_double_spend::{GasDoubleSpendSubmission, GasDoubleSpendWorkloadBuilder};
 use crate::workloads::shared_counter::SharedCounterWorkloadBuilder;
 use crate::workloads::slow::SlowWorkloadBuilder;
 use crate::workloads::transfer_object::TransferObjectWorkloadBuilder;
@@ -43,9 +43,9 @@ pub struct WorkloadWeights {
     pub randomness: u32,
     pub randomized_transaction: u32,
     pub slow: u32,
-    pub party: u32,
     pub conflicting_transfer: u32,
     pub composite: u32,
+    pub gas_double_spend: u32,
 }
 
 pub struct WorkloadConfig {
@@ -60,8 +60,11 @@ pub struct WorkloadConfig {
     pub shared_counter_hotness_factor: u32,
     pub num_shared_counters: Option<u64>,
     pub shared_counter_max_tip: u64,
+    pub shared_counter_gas_price_multiplier: f64,
     pub num_contested_objects: u64,
     pub randomized_transaction_concurrency: u64,
+    pub gas_double_spend_copies: usize,
+    pub gas_double_spend_submission: GasDoubleSpendSubmission,
     pub target_qps: u64,
     pub in_flight_ratio: u64,
     pub duration: Interval,
@@ -96,13 +99,16 @@ impl WorkloadConfiguration {
                 randomness,
                 randomized_transaction,
                 slow,
-                party,
                 conflicting_transfer,
                 composite,
+                gas_double_spend,
                 shared_counter_hotness_factor,
                 num_shared_counters,
                 shared_counter_max_tip,
+                shared_counter_gas_price_multiplier,
                 num_contested_objects,
+                gas_double_spend_copies,
+                gas_double_spend_submission,
                 batch_payment_size,
                 adversarial_cfg,
                 expected_failure_type,
@@ -166,9 +172,9 @@ impl WorkloadConfiguration {
                             randomness: randomness[i],
                             randomized_transaction: randomized_transaction[i],
                             slow: slow[i],
-                            party: party[i],
                             conflicting_transfer: conflicting_transfer[i],
                             composite: composite[i],
+                            gas_double_spend: gas_double_spend[i],
                         },
                         large_transaction_size_bytes: large_transaction_size_bytes[i],
                         adversarial_cfg: AdversarialPayloadCfg::from_str(&adversarial_cfg[i])
@@ -181,8 +187,14 @@ impl WorkloadConfiguration {
                         shared_counter_hotness_factor: shared_counter_hotness_factor[i],
                         num_shared_counters: num_shared_counters.as_ref().map(|n| n[i]),
                         shared_counter_max_tip: shared_counter_max_tip[i],
+                        shared_counter_gas_price_multiplier: shared_counter_gas_price_multiplier[i],
                         num_contested_objects: num_contested_objects[i],
                         randomized_transaction_concurrency: 4,
+                        gas_double_spend_copies: gas_double_spend_copies[i],
+                        gas_double_spend_submission: GasDoubleSpendSubmission::from_str(
+                            &gas_double_spend_submission[i],
+                        )
+                        .unwrap(),
                         target_qps: target_qps[i],
                         in_flight_ratio: in_flight_ratio[i],
                         duration: duration[i],
@@ -229,19 +241,16 @@ impl WorkloadConfiguration {
         gas_request_chunk_size: u64,
         submission_amplification_by_group: BTreeMap<GroupID, SubmissionAmplification>,
     ) -> Result<BTreeMap<GroupID, Vec<WorkloadInfo>>> {
-        // Generate the workloads and init them
-        let reference_gas_price = system_state_observer.state.borrow().reference_gas_price;
+        // Generate the workloads and init them. Gas coin splits are setup transactions and
+        // pay the setup gas price so they are not queued behind the workload's transactions.
+        let setup_gas_price = system_state_observer.setup_gas_price();
         let (workload_params, workload_builders): (Vec<_>, Vec<_>) = workload_builders
             .into_iter()
             .flatten()
             .map(|x| (x.workload_params, x.workload_builder))
             .unzip();
         let workloads = bank
-            .generate(
-                workload_builders,
-                reference_gas_price,
-                gas_request_chunk_size,
-            )
+            .generate(workload_builders, setup_gas_price, gas_request_chunk_size)
             .await?;
         let init_futures = workloads.into_iter().map(|mut workload| {
             let execution_proxy = bank.execution_proxy.clone();
@@ -288,8 +297,11 @@ impl WorkloadConfiguration {
             shared_counter_hotness_factor,
             num_shared_counters,
             shared_counter_max_tip,
+            shared_counter_gas_price_multiplier,
             num_contested_objects: _,
             randomized_transaction_concurrency,
+            gas_double_spend_copies,
+            gas_double_spend_submission,
             target_qps,
             in_flight_ratio,
             duration,
@@ -340,9 +352,9 @@ impl WorkloadConfiguration {
             + weights.expected_failure
             + weights.randomized_transaction
             + weights.slow
-            + weights.party
             + weights.conflicting_transfer
-            + weights.composite;
+            + weights.composite
+            + weights.gas_double_spend;
         let mut workload_builders = vec![];
         let shared_workload = SharedCounterWorkloadBuilder::from(
             weights.shared_counter as f32 / total_weight as f32,
@@ -352,6 +364,7 @@ impl WorkloadConfiguration {
             shared_counter_hotness_factor,
             num_shared_counters,
             shared_counter_max_tip,
+            shared_counter_gas_price_multiplier,
             reference_gas_price,
             duration,
             group,
@@ -450,6 +463,18 @@ impl WorkloadConfiguration {
             randomized_transaction_concurrency,
         );
         workload_builders.push(randomized_transaction_workload);
+        let gas_double_spend_workload = GasDoubleSpendWorkloadBuilder::from(
+            weights.gas_double_spend as f32 / total_weight as f32,
+            target_qps,
+            num_workers,
+            in_flight_ratio,
+            gas_double_spend_copies,
+            reference_gas_price,
+            gas_double_spend_submission,
+            duration,
+            group,
+        );
+        workload_builders.push(gas_double_spend_workload);
         let slow_workload = SlowWorkloadBuilder::from(
             weights.slow as f32 / total_weight as f32,
             target_qps,
@@ -459,15 +484,6 @@ impl WorkloadConfiguration {
             group,
         );
         workload_builders.push(slow_workload);
-        let party_workload = PartyWorkloadBuilder::from(
-            weights.party as f32 / total_weight as f32,
-            target_qps,
-            num_workers,
-            in_flight_ratio,
-            duration,
-            group,
-        );
-        workload_builders.push(party_workload);
         if let Some(config) = composite_config {
             let composite_workload = CompositeWorkloadBuilder::from(
                 weights.composite as f32 / total_weight as f32,

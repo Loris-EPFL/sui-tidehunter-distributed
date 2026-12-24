@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use crate::base_types::{ExecutionData, ObjectID, ObjectRef};
 use crate::effects::{TransactionEffects, TransactionEffectsAPI, TransactionEvents};
-use crate::messages_checkpoint::{CertifiedCheckpointSummary, CheckpointContents};
+use crate::messages_checkpoint::{
+    CertifiedCheckpointSummary, CheckpointContents, CheckpointSequenceNumber, CheckpointSummary,
+};
 use crate::object::Object;
 use crate::signature::GenericSignature;
 use crate::storage::ObjectKey;
@@ -59,46 +61,6 @@ impl CheckpointData {
             .flat_map(|tx| &tx.input_objects)
             .chain(self.transactions.iter().flat_map(|tx| &tx.output_objects))
             .collect()
-    }
-
-    pub fn epoch_info(&self) -> Result<Option<EpochInfo>, StorageError> {
-        if self.checkpoint_summary.end_of_epoch_data.is_none()
-            && self.checkpoint_summary.sequence_number != 0
-        {
-            return Ok(None);
-        }
-        let (start_checkpoint, transaction) = if self.checkpoint_summary.sequence_number == 0 {
-            (0, &self.transactions[0])
-        } else {
-            let Some(transaction) = self.transactions.iter().find(|tx| {
-                matches!(
-                    tx.transaction.intent_message().value.kind(),
-                    TransactionKind::ChangeEpoch(_) | TransactionKind::EndOfEpochTransaction(_)
-                )
-            }) else {
-                return Err(StorageError::custom(format!(
-                    "Failed to get end of epoch transaction in checkpoint {} with EndOfEpochData",
-                    self.checkpoint_summary.sequence_number,
-                )));
-            };
-            (self.checkpoint_summary.sequence_number + 1, transaction)
-        };
-        let system_state =
-            get_sui_system_state(&transaction.output_objects.as_slice()).map_err(|e| {
-                StorageError::custom(format!(
-                    "Failed to find system state object output from end of epoch transaction: {e}"
-                ))
-            })?;
-        Ok(Some(EpochInfo {
-            epoch: system_state.epoch(),
-            protocol_version: Some(system_state.protocol_version()),
-            start_timestamp_ms: Some(system_state.epoch_start_timestamp_ms()),
-            end_timestamp_ms: None,
-            start_checkpoint: Some(start_checkpoint),
-            end_checkpoint: None,
-            reference_gas_price: Some(system_state.reference_gas_price()),
-            system_state: Some(system_state),
-        }))
     }
 }
 
@@ -199,12 +161,44 @@ impl BackingPackageStore for CheckpointData {
 static_assertions::assert_not_impl_any!(Checkpoint: serde::Serialize, serde::de::DeserializeOwned);
 static_assertions::assert_not_impl_any!(ExecutedTransaction: serde::Serialize, serde::de::DeserializeOwned);
 static_assertions::assert_not_impl_any!(ObjectSet: serde::Serialize, serde::de::DeserializeOwned);
+static_assertions::assert_not_impl_any!(LocallyBuiltCheckpoint: serde::Serialize, serde::de::DeserializeOwned);
+static_assertions::assert_not_impl_any!(LocallyExecutedTransaction: serde::Serialize, serde::de::DeserializeOwned);
 
 #[derive(Clone, Debug)]
 pub struct Checkpoint {
     pub summary: CertifiedCheckpointSummary,
     pub contents: CheckpointContents,
     pub transactions: Vec<ExecutedTransaction>,
+    pub object_set: ObjectSet,
+}
+
+/// A checkpoint as this node built it from its own consensus output and execution, before the
+/// network certified it. It carries the same data as [`Checkpoint`] except the quorum signature,
+/// so nothing proves that the rest of the network agrees with it.
+#[derive(Clone, Debug)]
+pub struct LocallyBuiltCheckpoint {
+    pub summary: CheckpointSummary,
+    pub contents: CheckpointContents,
+    pub transactions: Vec<ExecutedTransaction>,
+    pub object_set: ObjectSet,
+    /// First `LocallyExecutedTransaction::sequence_number` reserved after every
+    /// transaction in this checkpoint finished executing, when a per-transaction
+    /// publisher is active. Every transaction of this checkpoint that executed
+    /// in this process has a strictly smaller sequence number.
+    pub executed_tx_barrier: Option<u64>,
+}
+
+/// One transaction executed locally by this node, before its checkpoint is
+/// built or certified.
+#[derive(Clone, Debug)]
+pub struct LocallyExecutedTransaction {
+    /// Strictly increasing per-publisher sequence number assigned in causal
+    /// completion order, used by consumers to detect dropped transactions.
+    pub sequence_number: u64,
+    /// Pre-assigned sequence number of the checkpoint that includes this
+    /// transaction.
+    pub checkpoint: CheckpointSequenceNumber,
+    pub transaction: ExecutedTransaction,
     pub object_set: ObjectSet,
 }
 
@@ -226,6 +220,14 @@ pub struct ObjectSet(BTreeMap<ObjectKey, Object>);
 impl ObjectSet {
     pub fn get(&self, key: &ObjectKey) -> Option<&Object> {
         self.0.get(key)
+    }
+
+    /// The highest version of `id` in the set.
+    pub fn get_latest(&self, id: &ObjectID) -> Option<&Object> {
+        self.0
+            .range(ObjectKey::min_for_id(id)..=ObjectKey::max_for_id(id))
+            .next_back()
+            .map(|(_, object)| object)
     }
 
     pub fn insert(&mut self, object: Object) {
@@ -288,6 +290,7 @@ impl Checkpoint {
             end_checkpoint: None,
             reference_gas_price: Some(system_state.reference_gas_price()),
             system_state: Some(system_state),
+            ..Default::default()
         }))
     }
 

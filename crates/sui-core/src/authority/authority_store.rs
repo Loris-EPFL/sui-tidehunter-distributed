@@ -6,7 +6,7 @@ use std::{iter, mem, thread};
 
 use crate::authority::authority_per_epoch_store::AuthorityPerEpochStore;
 use crate::authority::authority_store_pruner::{
-    AuthorityStorePruner, AuthorityStorePruningMetrics, EPOCH_DURATION_MS_FOR_TESTING,
+    AuthorityStorePruner, AuthorityStorePruningMetrics, EPOCH_DURATION_MS_FOR_TESTING, PruningMode,
 };
 use crate::authority::authority_store_types::{StoreObject, StoreObjectWrapper, get_store_object};
 use crate::authority::epoch_marker_key::EpochMarkerKey;
@@ -19,6 +19,7 @@ use move_core_types::account_address::AccountAddress;
 use move_core_types::resolver::{ModuleResolver, SerializedPackage};
 use sui_config::node::AuthorityStorePruningConfig;
 use sui_macros::fail_point_arg;
+use sui_package_resolver::{PackageStoreWithLruCache, SyncResolver};
 use sui_types::execution::TypeLayoutStore;
 use sui_types::global_state_hash::GlobalStateHash;
 use sui_types::message_envelope::Message;
@@ -981,13 +982,13 @@ impl AuthorityStore {
         old_epoch_store: &AuthorityPerEpochStore,
     ) -> SuiResult
     where
-        T: TypeLayoutStore + Send + Copy,
+        T: TypeLayoutStore + Send + Sync + Copy,
     {
         if !self.enable_epoch_sui_conservation_check {
             return Ok(());
         }
 
-        let executor = old_epoch_store.executor();
+        let package_store = PackageStoreWithLruCache::new(type_layout_store);
         info!("Starting SUI conservation check. This may take a while..");
         let cur_time = Instant::now();
         let mut pending_objects = vec![];
@@ -1004,11 +1005,9 @@ impl AuthorityStore {
                         if count % 1_000_000 == 0 {
                             let mut task_objects = vec![];
                             mem::swap(&mut pending_objects, &mut task_objects);
+                            let package_store = &package_store;
                             pending_tasks.push(s.spawn(move || {
-                                let mut layout_resolver = executor.type_layout_resolver(
-                                    old_epoch_store.protocol_config(),
-                                    Box::new(type_layout_store),
-                                );
+                                let mut layout_resolver = SyncResolver::new(package_store);
                                 let mut total_storage_rebate = 0;
                                 let mut total_sui = 0;
                                 for object in task_objects {
@@ -1016,7 +1015,7 @@ impl AuthorityStore {
                                     // get_total_sui includes storage rebate, however all storage rebate is
                                     // also stored in the storage fund, so we need to subtract it here.
                                     let object_contained_sui = match object
-                                        .get_total_sui(layout_resolver.as_mut())
+                                        .get_total_sui(&mut layout_resolver)
                                     {
                                         Ok(sui) => sui,
                                         Err(e)
@@ -1055,14 +1054,11 @@ impl AuthorityStore {
                 (init.0 + result.0, init.1 + result.1)
             })
         });
-        let mut layout_resolver = executor.type_layout_resolver(
-            old_epoch_store.protocol_config(),
-            Box::new(type_layout_store),
-        );
+        let mut layout_resolver = SyncResolver::new(&package_store);
         for object in pending_objects {
             total_storage_rebate += object.storage_rebate;
             total_sui +=
-                object.get_total_sui(layout_resolver.as_mut()).unwrap() - object.storage_rebate;
+                object.get_total_sui(&mut layout_resolver).unwrap() - object.storage_rebate;
         }
         info!(
             "Scanned {} live objects, took {:?}",
@@ -1311,6 +1307,44 @@ impl AuthorityStore {
         let _ = AuthorityStorePruner::compact(&self.perpetual_tables);
     }
 
+    /// Prune object versions through `through_checkpoint` with zero retention, as the node's
+    /// pruner does, pruning `rpc_store`'s history cohort to the same floor in the same step, then
+    /// compact the object table, so that no range-deleted version is still readable. Everything
+    /// is pruned in one batch, so the floor moves once. Tombstones are kept when
+    /// `keep_tombstones`, as with `killswitch_tombstone_pruning`. The rpc indexes must have
+    /// committed `through_checkpoint`: unlike the node's pruner, this does not wait for them.
+    pub async fn prune_objects_and_rpc_store_for_testing(
+        &self,
+        checkpoint_store: &Arc<CheckpointStore>,
+        rpc_store: &sui_rpc_store::Store,
+        through_checkpoint: CheckpointSequenceNumber,
+        keep_tombstones: bool,
+    ) -> anyhow::Result<()> {
+        let pruning_config = AuthorityStorePruningConfig {
+            max_checkpoints_in_batch: usize::MAX,
+            max_transactions_in_batch: usize::MAX,
+            killswitch_tombstone_pruning: keep_tombstones,
+            ..Default::default()
+        };
+        AuthorityStorePruner::prune_for_eligible_epochs(
+            &self.perpetual_tables,
+            checkpoint_store,
+            Some(rpc_store),
+            &mut sui_rpc_store::RetractionCursors::default(),
+            PruningMode::Objects,
+            0,
+            self.perpetual_tables
+                .get_highest_pruned_checkpoint()?
+                .unwrap_or_default(),
+            through_checkpoint + 1,
+            pruning_config,
+            AuthorityStorePruningMetrics::new_for_test(),
+        )
+        .await?;
+        AuthorityStorePruner::compact(&self.perpetual_tables)?;
+        Ok(())
+    }
+
     pub fn remove_executed_effects_for_testing(
         &self,
         tx_digest: &TransactionDigest,
@@ -1375,17 +1409,6 @@ impl GlobalStateHashStore for AuthorityStore {
             .root_state_hash_by_epoch
             .get(&epoch)
             .map_err(Into::into)
-    }
-
-    fn get_root_state_hash_for_highest_epoch(
-        &self,
-    ) -> SuiResult<Option<(EpochId, (CheckpointSequenceNumber, GlobalStateHash))>> {
-        Ok(self
-            .perpetual_tables
-            .root_state_hash_by_epoch
-            .reversed_safe_iter_with_bounds(None, None)?
-            .next()
-            .transpose()?)
     }
 
     fn insert_state_hash_for_epoch(

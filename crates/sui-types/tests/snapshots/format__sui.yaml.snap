@@ -351,6 +351,12 @@ CompressedSignature:
       ZkLogin:
         NEWTYPE:
           TYPENAME: ZkLoginAuthenticatorAsBytes
+    5:
+      MLDSA65:
+        NEWTYPE:
+          TUPLEARRAY:
+            CONTENT: U8
+            SIZE: 3309
 CongestedObjects:
   NEWTYPESTRUCT:
     SEQ:
@@ -513,6 +519,8 @@ EndOfEpochTransactionKind:
           TYPENAME: WriteAccumulatorStorageCost
     13:
       ForwardingAddressRegistryCreate: UNIT
+    14:
+      FreezeListCreate: UNIT
 Event:
   STRUCT:
     - package_id:
@@ -675,6 +683,8 @@ ExecutionErrorKind:
         STRUCT:
           - id:
               TYPENAME: ObjectID
+    42:
+      TransactionExpired: UNIT
 ExecutionFailure:
   STRUCT:
     - error:
@@ -1064,6 +1074,12 @@ PublicKey:
       ZkLogin:
         NEWTYPE:
           TYPENAME: ZkLoginPublicIdentifier
+    5:
+      MLDSA65:
+        NEWTYPE:
+          TUPLEARRAY:
+            CONTENT: U8
+            SIZE: 1952
 RandomnessRound:
   NEWTYPESTRUCT: U64
 RandomnessStateUpdate:
@@ -1484,6 +1500,13 @@ WithdrawFrom:
           - funder:
               TYPENAME: SuiAddress
           - allowance:
+              TYPENAME: ObjectID
+    3:
+      FrozenAddress:
+        STRUCT:
+          - seized_from:
+              TYPENAME: SuiAddress
+          - seize_auth:
               TYPENAME: ObjectID
 WithdrawalTypeArg:
   ENUM:

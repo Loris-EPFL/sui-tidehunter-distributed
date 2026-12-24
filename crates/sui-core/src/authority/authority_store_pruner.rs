@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::authority_store_tables::AuthorityPerpetualTables;
-use crate::checkpoints::CheckpointStore;
-use crate::jsonrpc_index::IndexStore;
+use crate::checkpoints::{CheckpointPruneBatch, CheckpointStore};
 use anyhow::anyhow;
 use mysten_metrics::monitored_scope;
 #[cfg(not(tidehunter))]
@@ -46,6 +45,7 @@ use sui_types::{
 use tokio::sync::oneshot::{self, Sender};
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
+use typed_store::rocks::DBBatch;
 #[cfg(not(tidehunter))]
 use typed_store::rocksdb::LiveFile;
 use typed_store::{Map, TypedStoreError};
@@ -82,9 +82,9 @@ pub struct AuthorityStorePruningMetrics {
     pub num_pruned_objects: IntCounter,
     pub num_pruned_tombstones: IntCounter,
     pub last_pruned_effects_checkpoint: IntGauge,
-    pub last_pruned_indexes_transaction: IntGauge,
     pub num_epochs_to_retain_for_objects: IntGauge,
     pub num_epochs_to_retain_for_checkpoints: IntGauge,
+    pub last_pruned_executed_tx_digests_epoch: IntGauge,
 }
 
 impl AuthorityStorePruningMetrics {
@@ -114,12 +114,6 @@ impl AuthorityStorePruningMetrics {
                 registry
             )
             .unwrap(),
-            last_pruned_indexes_transaction: register_int_gauge_with_registry!(
-                "last_pruned_indexes_transaction",
-                "Last pruned indexes transaction",
-                registry
-            )
-            .unwrap(),
             num_epochs_to_retain_for_objects: register_int_gauge_with_registry!(
                 "num_epochs_to_retain_for_objects",
                 "Number of epochs to retain for objects",
@@ -129,6 +123,12 @@ impl AuthorityStorePruningMetrics {
             num_epochs_to_retain_for_checkpoints: register_int_gauge_with_registry!(
                 "num_epochs_to_retain_for_checkpoints",
                 "Number of epochs to retain for checkpoints",
+                registry
+            )
+            .unwrap(),
+            last_pruned_executed_tx_digests_epoch: register_int_gauge_with_registry!(
+                "last_pruned_executed_tx_digests_epoch",
+                "Highest epoch whose executed_transaction_digests entries have been pruned",
                 registry
             )
             .unwrap(),
@@ -247,6 +247,9 @@ impl AuthorityStorePruner {
                 pruned_tx_seq_exclusive,
                 &transaction_effects,
             )?;
+            // Tests pause here to read the stores while the rpc-store is pruned and the object
+            // versions are not yet.
+            sui_macros::fail_point_async!("prune-objects-before-perpetual-commit");
         }
 
         wb.write()?;
@@ -299,6 +302,9 @@ impl AuthorityStorePruner {
                 pruned_tx_seq_exclusive,
                 &transaction_effects,
             )?;
+            // Tests pause here to read the stores while the rpc-store is pruned and the object
+            // versions are not yet.
+            sui_macros::fail_point_async!("prune-objects-before-perpetual-commit");
         }
 
         wb.write()?;
@@ -316,6 +322,40 @@ impl AuthorityStorePruner {
     ) -> anyhow::Result<()> {
         let _scope = monitored_scope("EffectsLivePruner");
 
+        let (perpetual_batch, checkpoints_batch) = Self::checkpoint_prune_batches(
+            perpetual_db,
+            checkpoint_db,
+            checkpoint_number,
+            checkpoints_to_prune,
+            checkpoint_content_to_prune,
+            effects_to_prune,
+        )?;
+        // The pruner resumes from `HighestPruned`, which only `checkpoints_batch`
+        // advances. Committing `perpetual_batch` first means a crash between the
+        // two writes re-runs these deletes on restart, while the contents that
+        // list the transactions to delete are still present.
+        perpetual_batch.write()?;
+        checkpoints_batch.write()?;
+        metrics
+            .last_pruned_effects_checkpoint
+            .set(checkpoint_number as i64);
+
+        Ok(())
+    }
+
+    /// The batches that prune checkpoints up to and including
+    /// `checkpoint_number`: the perpetual-store batch deletes their
+    /// transaction data and advances the pruned-effects watermark; the
+    /// checkpoint-store batch deletes their contents and advances
+    /// `HighestPruned`.
+    fn checkpoint_prune_batches<'a>(
+        perpetual_db: &Arc<AuthorityPerpetualTables>,
+        checkpoint_db: &'a Arc<CheckpointStore>,
+        checkpoint_number: CheckpointSequenceNumber,
+        checkpoints_to_prune: Vec<CheckpointDigest>,
+        checkpoint_content_to_prune: Vec<CheckpointContents>,
+        effects_to_prune: &Vec<(CheckpointSequenceNumber, TransactionEffects)>,
+    ) -> anyhow::Result<(DBBatch, CheckpointPruneBatch<'a>)> {
         let mut perpetual_batch = perpetual_db.objects.batch();
         let transactions: Vec<_> = checkpoint_content_to_prune
             .iter()
@@ -345,22 +385,26 @@ impl AuthorityStorePruner {
             transactions.iter(),
         )?;
         perpetual_batch.delete_batch(&perpetual_db.effects, effect_digests)?;
+        // Readers judge transaction-data availability by this watermark as well
+        // as `HighestPruned`, so it lands in the same write as the deletes. A
+        // re-run after a crash between the two writes can end below the
+        // previous run, whose deletes are already durable, so the watermark
+        // never moves backwards.
+        let pruned_effects_checkpoint = perpetual_db
+            .get_highest_pruned_effects_checkpoint()?
+            .map_or(checkpoint_number, |pruned| pruned.max(checkpoint_number));
+        perpetual_db.set_highest_pruned_effects_checkpoint(
+            &mut perpetual_batch,
+            pruned_effects_checkpoint,
+        )?;
 
-        let checkpoint_content_digests = checkpoint_content_to_prune
-            .iter()
-            .map(|checkpoint| *checkpoint.digest())
-            .collect();
-        perpetual_batch.write()?;
-        checkpoint_db.prune_checkpoint_data(
+        let checkpoints_batch = checkpoint_db.checkpoint_prune_batch(
             checkpoint_number,
             checkpoints_to_prune,
-            checkpoint_content_digests,
+            &checkpoint_content_to_prune,
         )?;
-        metrics
-            .last_pruned_effects_checkpoint
-            .set(checkpoint_number as i64);
 
-        Ok(())
+        Ok((perpetual_batch, checkpoints_batch))
     }
 
     /// The exclusive upper bound the embedded rpc-store imposes on the
@@ -657,92 +701,77 @@ impl AuthorityStorePruner {
         Ok(())
     }
 
-    #[cfg(not(tidehunter))]
-    fn prune_indexes(
-        indexes: Option<&IndexStore>,
-        config: &AuthorityStorePruningConfig,
-        epoch_duration_ms: u64,
+    /// Deletes `executed_transaction_digests` entries for every epoch <= current_epoch - 2.
+    ///
+    /// Only the current and previous epochs are ever read from this table
+    /// (`was_transaction_executed_in_last_epoch` and the startup check in
+    /// `AuthorityState::new`), so this runs on every node independently of the
+    /// history-retention settings (`num_epochs_to_retain*`). Without it the table grows
+    /// without bound; on tidehunter each epoch additionally pins ~4096 cells with an
+    /// in-memory bloom filter each, which is what exhausts memory on unpruned nodes.
+    ///
+    /// The cutoff is derived from the highest *executed* checkpoint, whose epoch never
+    /// exceeds the epoch store's current epoch (checkpoints of epoch N+1 are only executed
+    /// after reconfiguring to N+1), so epoch `epoch_store.epoch() - 1` always survives even
+    /// though the first tick fires before the startup check. On tidehunter the relocation
+    /// filter on this table (`AuthorityPerpetualTables::open`) independently removes
+    /// entries below the checkpoint-retention watermark; that is a subset of what is
+    /// dropped here and both keep the current and previous epoch intact.
+    ///
+    /// `last_pruned_epoch` short-circuits the call when the epoch has not advanced since
+    /// the previous invocation, so the delete is issued once per epoch rather than on
+    /// every tick, and narrows later deletes to the epochs that became eligible since.
+    fn prune_executed_tx_digests(
+        perpetual_db: &Arc<AuthorityPerpetualTables>,
+        checkpoint_store: &Arc<CheckpointStore>,
         metrics: &AuthorityStorePruningMetrics,
+        last_pruned_epoch: &mut Option<EpochId>,
     ) -> anyhow::Result<()> {
-        if let (Some(mut epochs_to_retain), Some(indexes)) =
-            (config.num_epochs_to_retain_for_indexes, indexes)
+        let current_epoch = checkpoint_store
+            .get_highest_executed_checkpoint()?
+            .map(|c| c.epoch)
+            .unwrap_or_default();
+
+        if current_epoch < 2 || last_pruned_epoch.is_some_and(|e| e >= current_epoch) {
+            return Ok(());
+        }
+
+        // Epochs strictly below this one are deleted; this one and later are preserved.
+        let retain_from_epoch = current_epoch - 1;
+        // Everything below the previous cutoff is already gone, so only cover the epochs
+        // that became eligible since then. A fresh process starts from epoch 0.
+        let from_epoch = last_pruned_epoch.map_or(0, |e| e - 1);
+        info!(
+            "Pruning executed_transaction_digests for epochs {}..{} (current epoch: {})",
+            from_epoch, retain_from_epoch, current_epoch
+        );
+
+        #[cfg(tidehunter)]
         {
-            if epochs_to_retain < 7 {
-                warn!("num_epochs_to_retain_for_indexes is too low. Reseting it to 7");
-                epochs_to_retain = 7;
-            }
-            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-            if let Some(cut_time_ms) =
-                u64::try_from(now)?.checked_sub(epochs_to_retain * epoch_duration_ms)
-            {
-                let transaction_id = indexes.prune(cut_time_ms)?;
-                metrics
-                    .last_pruned_indexes_transaction
-                    .set(transaction_id as i64);
-            }
+            let from_key = (from_epoch, TransactionDigest::ZERO);
+            let to_key = (retain_from_epoch - 1, TransactionDigest::new([0xff; 32]));
+            perpetual_db
+                .executed_transaction_digests
+                .drop_cells_in_range(&from_key, &to_key)?;
         }
-        Ok(())
-    }
-
-    #[cfg(not(tidehunter))]
-    async fn prune_executed_tx_digests(
-        perpetual_db: &Arc<AuthorityPerpetualTables>,
-        checkpoint_store: &Arc<CheckpointStore>,
-    ) -> anyhow::Result<()> {
-        let current_epoch = checkpoint_store
-            .get_highest_executed_checkpoint()?
-            .map(|c| c.epoch)
-            .unwrap_or_default();
-
-        if current_epoch < 2 {
-            return Ok(());
+        #[cfg(not(tidehunter))]
+        {
+            let start_key = (from_epoch, TransactionDigest::ZERO);
+            // `to` is non-inclusive so retain_from_epoch and all later epochs are preserved
+            let end_key = (retain_from_epoch, TransactionDigest::ZERO);
+            let mut batch = perpetual_db.executed_transaction_digests.batch();
+            batch.schedule_delete_range(
+                &perpetual_db.executed_transaction_digests,
+                &start_key,
+                &end_key,
+            )?;
+            batch.write()?;
         }
 
-        let target_epoch = current_epoch - 1;
-
-        let start_key = (0u64, TransactionDigest::ZERO);
-        let end_key = (target_epoch, TransactionDigest::ZERO);
-
-        info!(
-            "Pruning executed_transaction_digests for epochs < {} (current epoch: {})",
-            target_epoch, current_epoch
-        );
-
-        let mut batch = perpetual_db.executed_transaction_digests.batch();
-        batch.schedule_delete_range(
-            &perpetual_db.executed_transaction_digests,
-            &start_key,
-            // `to` is non-inclusive so target_epoch and all later epochs are preserved
-            &end_key,
-        )?;
-        batch.write()?;
-        Ok(())
-    }
-
-    #[cfg(tidehunter)]
-    fn prune_executed_tx_digests_th(
-        perpetual_db: &Arc<AuthorityPerpetualTables>,
-        checkpoint_store: &Arc<CheckpointStore>,
-    ) -> anyhow::Result<()> {
-        let current_epoch = checkpoint_store
-            .get_highest_executed_checkpoint()?
-            .map(|c| c.epoch)
-            .unwrap_or_default();
-
-        if current_epoch < 2 {
-            return Ok(());
-        }
-
-        let last_epoch_to_delete = current_epoch - 2;
-        let from_key = (0u64, TransactionDigest::ZERO);
-        let to_key = (last_epoch_to_delete, TransactionDigest::new([0xff; 32]));
-        info!(
-            "Pruning executed_transaction_digests for epochs 0 to {} (current epoch: {})",
-            last_epoch_to_delete, current_epoch
-        );
-        perpetual_db
-            .executed_transaction_digests
-            .drop_cells_in_range(&from_key, &to_key)?;
+        metrics
+            .last_pruned_executed_tx_digests_epoch
+            .set((retain_from_epoch - 1) as i64);
+        *last_pruned_epoch = Some(current_epoch);
         Ok(())
     }
 
@@ -830,7 +859,6 @@ impl AuthorityStorePruner {
             .certified_checkpoints
             .db
             .start_relocation()?;
-        Self::prune_executed_tx_digests_th(perpetual_db, checkpoint_store)?;
         Ok(())
     }
 
@@ -921,7 +949,6 @@ impl AuthorityStorePruner {
         perpetual_db: Arc<AuthorityPerpetualTables>,
         checkpoint_store: Arc<CheckpointStore>,
         rpc_store: Option<RpcStore>,
-        jsonrpc_index: Option<Arc<IndexStore>>,
         metrics: Arc<AuthorityStorePruningMetrics>,
         pruner_watermarks: Arc<PrunerWatermarks>,
     ) -> Sender<()> {
@@ -950,52 +977,60 @@ impl AuthorityStorePruner {
 
         #[cfg(tidehunter)]
         {
-            // Index pruning is only implemented for the rocksdb backend.
-            let _ = jsonrpc_index;
-            if let Some(num_epochs_to_retain) = config.num_epochs_to_retain_for_checkpoints() {
-                let prune_objects = config.num_epochs_to_retain != u64::MAX;
-                let prune_loop = async move {
-                    let mut retraction_cursors = RetractionCursors::default();
-                    let mut objects_prune_interval = tokio::time::interval_at(
-                        Instant::now() + pruning_initial_delay,
-                        tick_duration,
-                    );
-                    let mut checkpoints_prune_interval = tokio::time::interval_at(
-                        Instant::now() + pruning_initial_delay,
-                        tick_duration,
-                    );
-                    loop {
-                        tokio::select! {
-                            _ = objects_prune_interval.tick(), if prune_objects => {
-                                if let Err(err) = Self::prune_objects_for_eligible_epochs(&perpetual_db, &checkpoint_store, rpc_store.as_ref(), &mut retraction_cursors, config.clone(), metrics.clone(), epoch_duration_ms).await {
-                                    error!("Failed to prune objects: {:?}", err);
-                                }
-                            },
-                            _ = checkpoints_prune_interval.tick() => {
-                                if let Err(err) = Self::prune_th(&perpetual_db, &checkpoint_store, num_epochs_to_retain, pruner_watermarks.clone(), !prune_objects) {
-                                    error!("Failed to prune checkpoints: {:?}", err);
-                                }
-                            },
-                            _ = &mut recv => break,
-                        }
+            // Object and checkpoint pruning (relocation) are only active when checkpoint
+            // retention is configured. The executed-transaction-digest cleanup below runs
+            // regardless, so the loop is always spawned.
+            let checkpoint_retention = config.num_epochs_to_retain_for_checkpoints();
+            let prune_objects =
+                checkpoint_retention.is_some() && config.num_epochs_to_retain != u64::MAX;
+            let prune_loop = async move {
+                let mut retraction_cursors = RetractionCursors::default();
+                let mut last_pruned_tx_digests_epoch = None;
+                let mut objects_prune_interval =
+                    tokio::time::interval_at(Instant::now() + pruning_initial_delay, tick_duration);
+                let mut checkpoints_prune_interval =
+                    tokio::time::interval_at(Instant::now() + pruning_initial_delay, tick_duration);
+                // No initial delay: a node that accumulated many epochs of digests while
+                // this cleanup was disabled must reclaim them right after startup.
+                let mut tx_digests_prune_interval =
+                    tokio::time::interval_at(Instant::now(), tick_duration);
+                loop {
+                    tokio::select! {
+                        _ = objects_prune_interval.tick(), if prune_objects => {
+                            if let Err(err) = Self::prune_objects_for_eligible_epochs(&perpetual_db, &checkpoint_store, rpc_store.as_ref(), &mut retraction_cursors, config.clone(), metrics.clone(), epoch_duration_ms).await {
+                                error!("Failed to prune objects: {:?}", err);
+                            }
+                        },
+                        _ = checkpoints_prune_interval.tick(), if checkpoint_retention.is_some() => {
+                            let Some(num_epochs_to_retain) = checkpoint_retention else { continue };
+                            if let Err(err) = Self::prune_th(&perpetual_db, &checkpoint_store, num_epochs_to_retain, pruner_watermarks.clone(), !prune_objects) {
+                                error!("Failed to prune checkpoints: {:?}", err);
+                            }
+                        },
+                        _ = tx_digests_prune_interval.tick() => {
+                            if let Err(err) = Self::prune_executed_tx_digests(&perpetual_db, &checkpoint_store, &metrics, &mut last_pruned_tx_digests_epoch) {
+                                error!("Failed to prune executed_transaction_digests: {:?}", err);
+                            }
+                        },
+                        _ = &mut recv => break,
                     }
-                };
+                }
+            };
 
-                #[cfg(not(msim))]
-                std::thread::Builder::new()
-                    .name("authority-store-pruner".to_string())
-                    .spawn(move || {
-                        let runtime = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .expect("Failed to build pruner tokio runtime");
-                        runtime.block_on(prune_loop);
-                    })
-                    .expect("Failed to spawn authority store pruner thread");
+            #[cfg(not(msim))]
+            std::thread::Builder::new()
+                .name("authority-store-pruner".to_string())
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("Failed to build pruner tokio runtime");
+                    runtime.block_on(prune_loop);
+                })
+                .expect("Failed to spawn authority store pruner thread");
 
-                #[cfg(msim)]
-                tokio::task::spawn(prune_loop);
-            }
+            #[cfg(msim)]
+            tokio::task::spawn(prune_loop);
         }
         #[cfg(not(tidehunter))]
         {
@@ -1026,20 +1061,25 @@ impl AuthorityStorePruner {
 
             let prune_loop = async move {
                 let mut retraction_cursors = RetractionCursors::default();
+                let mut last_pruned_tx_digests_epoch = None;
                 let mut objects_prune_interval =
                     tokio::time::interval_at(Instant::now() + pruning_initial_delay, tick_duration);
                 let mut checkpoints_prune_interval =
                     tokio::time::interval_at(Instant::now() + pruning_initial_delay, tick_duration);
-                let mut indexes_prune_interval =
-                    tokio::time::interval_at(Instant::now() + pruning_initial_delay, tick_duration);
+                // Not gated on any retention setting and without initial delay; see
+                // `prune_executed_tx_digests`.
+                let mut tx_digests_prune_interval =
+                    tokio::time::interval_at(Instant::now(), tick_duration);
                 loop {
                     tokio::select! {
                         _ = objects_prune_interval.tick(), if config.num_epochs_to_retain != u64::MAX => {
                             if let Err(err) = Self::prune_objects_for_eligible_epochs(&perpetual_db, &checkpoint_store, rpc_store.as_ref(), &mut retraction_cursors, config.clone(), metrics.clone(), epoch_duration_ms).await {
                                 error!("Failed to prune objects: {:?}", err);
                             }
-                            if let Err(err) = Self::prune_executed_tx_digests(&perpetual_db, &checkpoint_store).await {
-                                error!("Failed to prune executed_tx_digests: {:?}", err);
+                        },
+                        _ = tx_digests_prune_interval.tick() => {
+                            if let Err(err) = Self::prune_executed_tx_digests(&perpetual_db, &checkpoint_store, &metrics, &mut last_pruned_tx_digests_epoch) {
+                                error!("Failed to prune executed_transaction_digests: {:?}", err);
                             }
                         },
                         _ = checkpoints_prune_interval.tick(), if !matches!(config.num_epochs_to_retain_for_checkpoints(), None | Some(u64::MAX) | Some(0)) => {
@@ -1047,11 +1087,6 @@ impl AuthorityStorePruner {
                                 error!("Failed to prune checkpoints: {:?}", err);
                             }
                         },
-                        _ = indexes_prune_interval.tick(), if config.num_epochs_to_retain_for_indexes.is_some() => {
-                            if let Err(err) = Self::prune_indexes(jsonrpc_index.as_deref(), &config, epoch_duration_ms, &metrics) {
-                                error!("Failed to prune indexes: {:?}", err);
-                            }
-                        }
                         _ = &mut recv => break,
                     }
                 }
@@ -1079,7 +1114,6 @@ impl AuthorityStorePruner {
         perpetual_db: Arc<AuthorityPerpetualTables>,
         checkpoint_store: Arc<CheckpointStore>,
         rpc_store: Option<RpcStore>,
-        jsonrpc_index: Option<Arc<IndexStore>>,
         mut pruning_config: AuthorityStorePruningConfig,
         is_validator: bool,
         epoch_duration_ms: u64,
@@ -1089,14 +1123,14 @@ impl AuthorityStorePruner {
         // On tidehunter, the per-keyspace `objects_compactor`
         // (see `AuthorityPerpetualTables::open`) already retains only the latest
         // version per ObjectID during compaction, so running the object pruner
-        // would duplicate that work. The compactor is enabled for validators
-        // and for any node configured with `num_epochs_to_retain = 0` — keep
-        // this predicate in sync with the one in `sui-node/src/lib.rs`.
-        // Force-disable the pruner whenever the compactor is active.
+        // would duplicate that work. Force-disable the pruner whenever the
+        // compactor is active.
         #[cfg(tidehunter)]
         {
-            let objects_compactor_enabled =
-                is_validator || pruning_config.num_epochs_to_retain == 0;
+            let objects_compactor_enabled = super::authority_store_tables::AuthorityPerpetualTablesOptions::objects_compactor_enabled(
+                is_validator,
+                pruning_config.num_epochs_to_retain,
+            );
             if objects_compactor_enabled && pruning_config.num_epochs_to_retain != u64::MAX {
                 info!(
                     "Tidehunter: disabling object pruner (was num_epochs_to_retain={}). The objects compactor performs equivalent compaction.",
@@ -1126,7 +1160,6 @@ impl AuthorityStorePruner {
                 perpetual_db,
                 checkpoint_store,
                 rpc_store,
-                jsonrpc_index,
                 AuthorityStorePruningMetrics::new(registry),
                 pruner_watermarks,
             ),
@@ -1503,5 +1536,116 @@ mod tests {
         );
         ma::assert_le!(after_compaction_size, before_compaction_size);
         Ok(())
+    }
+
+    /// `prune_checkpoints` commits the perpetual-store batch, which deletes
+    /// transaction data, before the checkpoint-store batch, which advances
+    /// `HighestPruned`. Between the two writes the lowest available checkpoint
+    /// must already exclude the pruned checkpoints; otherwise a reader admitted
+    /// by it finds their effects missing.
+    #[tokio::test]
+    async fn lowest_available_checkpoint_excludes_effects_pruned_before_highest_pruned() {
+        use crate::authority::test_authority_builder::TestAuthorityBuilder;
+        use crate::execution_cache::build_execution_cache_from_env;
+        use crate::storage::RocksDbStore;
+        use sui_types::base_types::ExecutionDigests;
+        use sui_types::message_envelope::Message;
+        use sui_types::messages_checkpoint::{CheckpointContents, CheckpointDigest};
+        use sui_types::storage::ReadStore;
+
+        let state = TestAuthorityBuilder::new().build().await;
+        let store = state.database_for_testing();
+        let perpetual_db = store.perpetual_tables.clone();
+        let checkpoint_store = state.get_checkpoint_store().clone();
+        let reader = RocksDbStore::new(
+            build_execution_cache_from_env(&Registry::new(), &store),
+            state.committee_store().clone(),
+            checkpoint_store.clone(),
+        );
+        assert_eq!(reader.get_lowest_available_checkpoint().unwrap(), 0);
+
+        // Checkpoint 5 holds one transaction whose effects are in the perpetual store.
+        let pruned_checkpoint = 5;
+        let effects = TransactionEffects::default();
+        let tx_digest = *effects.transaction_digest();
+        perpetual_db
+            .effects
+            .insert(&effects.digest(), &effects)
+            .unwrap();
+        perpetual_db
+            .executed_effects
+            .insert(&tx_digest, &effects.digest())
+            .unwrap();
+        let contents =
+            CheckpointContents::new_with_digests_only_for_tests([ExecutionDigests::new(
+                tx_digest,
+                effects.digest(),
+            )]);
+
+        let (perpetual_batch, checkpoints_batch) = AuthorityStorePruner::checkpoint_prune_batches(
+            &perpetual_db,
+            &checkpoint_store,
+            pruned_checkpoint,
+            vec![CheckpointDigest::random()],
+            vec![contents],
+            &vec![(pruned_checkpoint, effects.clone())],
+        )
+        .unwrap();
+
+        perpetual_batch.write().unwrap();
+        assert!(
+            perpetual_db
+                .effects
+                .get(&effects.digest())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            perpetual_db
+                .executed_effects
+                .get(&tx_digest)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            checkpoint_store
+                .get_highest_pruned_checkpoint_seq_number()
+                .unwrap(),
+            None,
+        );
+        assert_eq!(
+            reader.get_lowest_available_checkpoint().unwrap(),
+            pruned_checkpoint + 1,
+        );
+
+        // A crash here restarts the pruner from `HighestPruned`. A re-run that
+        // stops below the checkpoint the lost run reached must not lower the
+        // watermark, because that run's deletes are durable.
+        let (rerun_perpetual_batch, _) = AuthorityStorePruner::checkpoint_prune_batches(
+            &perpetual_db,
+            &checkpoint_store,
+            pruned_checkpoint - 2,
+            vec![],
+            vec![],
+            &vec![],
+        )
+        .unwrap();
+        rerun_perpetual_batch.write().unwrap();
+        assert_eq!(
+            reader.get_lowest_available_checkpoint().unwrap(),
+            pruned_checkpoint + 1,
+        );
+
+        checkpoints_batch.write().unwrap();
+        assert_eq!(
+            checkpoint_store
+                .get_highest_pruned_checkpoint_seq_number()
+                .unwrap(),
+            Some(pruned_checkpoint),
+        );
+        assert_eq!(
+            reader.get_lowest_available_checkpoint().unwrap(),
+            pruned_checkpoint + 1,
+        );
     }
 }

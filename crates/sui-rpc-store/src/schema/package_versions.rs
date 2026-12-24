@@ -10,10 +10,15 @@
 //! as of a given checkpoint — see
 //! [`get_package_at_checkpoint`](super::RpcStoreSchema::get_package_at_checkpoint).
 //!
-//! Rows written by the live-set restore at the anchor checkpoint
-//! leave the publish checkpoint unset (a restore floor): those
-//! versions predate the available window, so a checkpoint-bounded
-//! read treats them as having always existed.
+//! Rows written by the live-set restore at the anchor checkpoint, and
+//! by the backfill for a version it first sees as an in-place upgrade's
+//! input, leave the publish checkpoint unset (a restore floor). Once the
+//! backfill has reached the anchor, every such version was published
+//! before the history this store holds, so a checkpoint-bounded read at
+//! or above where that history begins treats it as having always
+//! existed. Until then, versions published in the part of the window the
+//! backfill has not reached are unset too, and checkpoint-bounded reads
+//! must not be served.
 
 use bytes::Buf;
 use bytes::BufMut;
@@ -92,11 +97,12 @@ pub fn store(
     )
 }
 
-/// Like [`store`], but for rows written by the live-set restore at
-/// the anchor checkpoint: the publish checkpoint is left unset (a
-/// restore floor), marking a version that was published before the
-/// available window. A checkpoint-bounded read treats such a version
-/// as having always existed.
+/// Like [`store`], but for a version whose publish checkpoint this
+/// store does not know: one loaded by the live-set restore at the
+/// anchor checkpoint, or one the backfill first saw as an in-place
+/// upgrade's input. The publish checkpoint is left unset (a restore
+/// floor); see the module docs for when a checkpoint-bounded read may
+/// treat such a version as having always existed.
 pub fn store_restored(original_id: ObjectID, version: u64, storage_id: ObjectID) -> (Key, Value) {
     (
         Key {
@@ -125,7 +131,7 @@ impl Encode for OriginalIdPrefix {
 
 /// Decode a `storage_id` field (the 32 raw `ObjectID` bytes) from a
 /// stored `PackageVersionInfo`.
-fn decode_storage_id(bytes: &[u8]) -> Result<ObjectID, DecodeError> {
+pub(super) fn decode_storage_id(bytes: &[u8]) -> Result<ObjectID, DecodeError> {
     let array: [u8; ObjectID::LENGTH] = bytes.try_into().map_err(|_| {
         DecodeError::msg(format!(
             "expected {} bytes for storage_id, got {}",
@@ -168,12 +174,17 @@ impl<R: Reader> super::RpcStoreSchema<R> {
     /// published at `original_id` that existed as of `checkpoint`,
     /// returning its `(version, storage_id)`.
     ///
-    /// Walks every recorded version of the package — cheap, since
-    /// even the most-upgraded mainnet packages have on the order of
-    /// a hundred versions — and keeps the highest version whose
-    /// publish checkpoint is at or before `checkpoint`. Restore-floor
-    /// rows (no recorded publish checkpoint) count as having always
-    /// existed, since they predate the available window.
+    /// Versions are walked from highest to lowest, and the first
+    /// version whose publish checkpoint is at or before `checkpoint`
+    /// wins. Publish checkpoints are non-decreasing in version,
+    /// because every writer stamps the checkpoint being indexed, so
+    /// the scan's cost is bounded by the number of versions published
+    /// after `checkpoint`, not by the package's lineage length.
+    /// Restore-floor rows (no recorded publish checkpoint) count as
+    /// having always existed, which is exact only for a `checkpoint` at
+    /// or above where this store's history begins, once any
+    /// post-restore backfill has reached its anchor (see the module
+    /// docs). The caller must check both.
     ///
     /// Returns `Ok(None)` when no version of the package existed as
     /// of `checkpoint` (it was first published later, or the package
@@ -183,24 +194,20 @@ impl<R: Reader> super::RpcStoreSchema<R> {
         original_id: ObjectID,
         checkpoint: u64,
     ) -> Result<Option<(u64, ObjectID)>, Error> {
-        let mut latest: Option<(u64, ObjectID)> = None;
-        for row in self.iter_package_versions(original_id)? {
+        for row in self
+            .package_versions
+            .iter_rev_prefix(&OriginalIdPrefix(original_id))?
+        {
             let (key, value) = row?;
             let info = value.into_inner();
-            let existed = match info.checkpoint {
-                // Restore floor: published before the available
-                // window, so it existed as of any queried checkpoint.
-                None => true,
-                Some(published) => published <= checkpoint,
-            };
-            if !existed {
-                continue;
+            if info
+                .checkpoint
+                .is_none_or(|published| published <= checkpoint)
+            {
+                return Ok(Some((key.version, decode_storage_id(&info.storage_id)?)));
             }
-            // `iter_package_versions` yields ascending versions, so
-            // any qualifying row supersedes the prior candidate.
-            latest = Some((key.version, decode_storage_id(&info.storage_id)?));
         }
-        Ok(latest)
+        Ok(None)
     }
 }
 

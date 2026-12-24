@@ -11,17 +11,16 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use async_graphql::connection::CursorType;
 use async_graphql::connection::Edge;
 use async_graphql::connection::EmptyFields;
-use sui_indexer_alt_reader::alpha_ledger_grpc_reader::AlphaLedgerGrpcReader;
-use sui_indexer_alt_reader::alpha_ledger_grpc_reader::StreamPage;
+use sui_indexer_alt_reader::ledger_grpc_reader::LedgerGrpcReader;
 use sui_rpc::proto::sui::rpc::v2;
-use sui_rpc_cursor::CursorToken;
 
 use crate::api::types::checkpoint::CCheckpoint;
 use crate::api::types::checkpoint::Checkpoint;
 use crate::api::types::checkpoint::CheckpointToken;
+use crate::api::types::ledger_cursor::scan::LedgerItem;
+use crate::api::types::ledger_cursor::scan::LedgerPage;
 use crate::error::RpcError;
 use crate::pagination::Page;
 use crate::scope::Scope;
@@ -35,21 +34,47 @@ use super::scan_then_live::Subscribable;
 impl Subscribable for Checkpoint {
     type Item = Self;
     type Cursor = CCheckpoint;
+    /// The first checkpoint not yet delivered.
+    type Position = u64;
     /// Checkpoints are delivered unfiltered.
     type Filter = ();
     type ScanItem = v2::Checkpoint;
+    type Output = Edge<String, Checkpoint, EmptyFields>;
 
     fn subscription_type() -> &'static str {
         "checkpoints"
     }
 
+    /// The checkpoints subscription never opts into progress, so `output` only ever receives a node;
+    /// every checkpoint is itself a match, so there is no match-less stretch to signal anyway.
+    fn output(cursor: String, node: Option<Checkpoint>) -> Edge<String, Checkpoint, EmptyFields> {
+        Edge::new(
+            cursor,
+            node.expect("checkpoint subscription never opts into progress"),
+        )
+    }
+
     fn scan<'a>(
-        reader: &'a AlphaLedgerGrpcReader,
+        reader: &'a LedgerGrpcReader,
         cp_bounds: RangeInclusive<u64>,
         page: &'a Page<CCheckpoint>,
         _filter: &'a (),
-    ) -> impl Future<Output = Result<StreamPage<v2::Checkpoint>, RpcError>> + Send + 'a {
+    ) -> impl Future<Output = Result<LedgerPage<v2::Checkpoint, CCheckpoint>, RpcError>> + Send + 'a
+    {
         list_checkpoints_page(reader, cp_bounds, page)
+    }
+
+    /// A checkpoint cursor names the last checkpoint delivered.
+    fn resume_from(cursor: &CCheckpoint) -> Option<u64> {
+        Some(cursor.sequence_number())
+    }
+
+    fn resume_position(cursor: &CCheckpoint) -> u64 {
+        cursor.sequence_number().saturating_add(1)
+    }
+
+    fn checkpoint_start(checkpoint: u64) -> u64 {
+        checkpoint
     }
 
     /// Fully process the scanned checkpoint and carry it on the node, resolving against it in memory.
@@ -58,6 +83,7 @@ impl Subscribable for Checkpoint {
     fn build_node(
         caches: &Arc<StreamedCaches>,
         resolver_limits: &sui_package_resolver::Limits,
+        _checkpoint: u64,
         payload: &v2::Checkpoint,
     ) -> Result<Self, RpcError> {
         let processed = Arc::new(process_checkpoint(payload.clone())?);
@@ -74,59 +100,86 @@ impl Subscribable for Checkpoint {
     }
 
     /// A live checkpoint is delivered whole, as a single edge carrying its processed data.
-    fn matching_edges(
+    fn matching_items(
         checkpoint: &Arc<ProcessedCheckpoint>,
         caches: &Arc<StreamedCaches>,
         resolver_limits: &sui_package_resolver::Limits,
         _filter: &(),
-    ) -> Result<Vec<Edge<String, Self, EmptyFields>>, RpcError> {
+    ) -> Result<Vec<(CCheckpoint, Self)>, RpcError> {
         let scope = Scope::for_streamed_checkpoint(
             caches.clone(),
             resolver_limits.clone(),
             checkpoint.clone(),
         );
         let sequence_number = checkpoint.summary.sequence_number;
-        let cursor = CheckpointToken::cursor(sequence_number).encode_cursor();
+        let cursor = CheckpointToken::cursor(sequence_number);
         let node = Checkpoint {
             sequence_number,
             scope,
             streamed_data: Some(checkpoint.clone()),
         };
-        Ok(vec![Edge::new(cursor, node)])
+        Ok(vec![(cursor, node)])
     }
 }
 
-/// Scan one page of checkpoints over `cp_bounds`, resuming after `page`'s cursor. Unfiltered, so the
-/// server does one sequential scan rather than an inverted-index lookup.
+/// Scan one page of checkpoints over `cp_bounds`, starting after `page`'s cursor. Unfiltered, so the
+/// server does one sequential scan rather than an inverted-index lookup. Checkpoint cursors are
+/// never sent to the ledger service: the scan starts at the first checkpoint the cursor admits.
 async fn list_checkpoints_page(
-    reader: &AlphaLedgerGrpcReader,
+    reader: &LedgerGrpcReader,
     cp_bounds: RangeInclusive<u64>,
     page: &Page<CCheckpoint>,
-) -> Result<StreamPage<v2::Checkpoint>, RpcError> {
-    let after = page.after().map(|c| CursorToken::from(&c.token()).encode());
-    let before = page
-        .before()
-        .map(|c| CursorToken::from(&c.token()).encode());
+) -> Result<LedgerPage<v2::Checkpoint, CCheckpoint>, RpcError> {
+    let start = page.after().map_or(*cp_bounds.start(), |c| {
+        c.sequence_number()
+            .saturating_add(1)
+            .max(*cp_bounds.start())
+    });
 
     let mut options = v2::QueryOptions::default();
     options.limit = Some(page.limit() as u32);
-    options.after = after;
-    options.before = before;
-    options.ordering = Some(if page.is_from_front() {
-        v2::Ordering::Ascending as i32
-    } else {
-        v2::Ordering::Descending as i32
-    });
+    options.ordering = Some(v2::Ordering::Ascending as i32);
 
     let mut request = v2::ListCheckpointsRequest::default();
     request.read_mask = Some(checkpoint_field_mask());
-    request.start_checkpoint = Some(*cp_bounds.start());
+    request.start_checkpoint = Some(start);
     request.end_checkpoint = Some(cp_bounds.end().saturating_add(1));
     request.filter = None;
     request.options = Some(options);
 
-    Ok(reader
+    let stream = reader
         .list_checkpoints(request)
         .await
-        .context("Failed to list checkpoints")?)
+        .context("Failed to list checkpoints")?;
+
+    let covered_checkpoint = stream.covered_checkpoint();
+    let end_reason = stream.end_reason;
+    let mut items = Vec::with_capacity(stream.items.len());
+    for item in stream.items {
+        let checkpoint = item
+            .payload
+            .sequence_number
+            .context("ListCheckpoints item missing sequence_number")?;
+
+        items.push(LedgerItem {
+            payload: item.payload,
+            cursor: CheckpointToken::cursor(checkpoint),
+            checkpoint,
+        });
+    }
+
+    // The next page starts after the last checkpoint returned or covered.
+    let last_cursor = items
+        .last()
+        .map(|item| item.checkpoint)
+        .max(covered_checkpoint)
+        .map(CheckpointToken::cursor);
+
+    Ok(LedgerPage {
+        items,
+        first_cursor: None,
+        last_cursor,
+        covered_checkpoint,
+        end_reason,
+    })
 }

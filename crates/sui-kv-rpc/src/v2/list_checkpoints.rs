@@ -13,7 +13,6 @@ use futures::stream::BoxStream;
 use prost::Message;
 use sui_inverted_index::ScanDirection;
 use sui_inverted_index::ScanStop;
-use sui_kvstore::BitmapIndexSpec;
 use sui_kvstore::CheckpointData;
 use sui_kvstore::tables;
 use sui_rpc::field::FieldMask;
@@ -27,18 +26,20 @@ use sui_rpc::proto::sui::rpc::v2::QueryEndReason;
 use sui_rpc::proto::sui::rpc::v2::Watermark;
 use sui_rpc_api::ErrorReason;
 use sui_rpc_api::RpcError;
+use sui_rpc_api::ledger_history::cursor::Position;
+use sui_rpc_api::ledger_history::query_options::LedgerWindow;
 use sui_rpc_api::ledger_history::query_options::QueryOptions;
-use sui_rpc_api::ledger_history::query_options::RangeExhaustion;
 use sui_rpc_api::ledger_history::query_options::ResolvedCheckpointRange;
 use sui_rpc_api::ledger_history::query_options::ResolvedScan;
+use sui_rpc_api::ledger_history::query_options::ScanWindow;
 use sui_rpc_api::ledger_history::query_options::validate_checkpoint_bounds;
+use sui_rpc_api::ledger_history::watermark::RangeEnd;
 use sui_rpc_api::ledger_history::watermark::ScanTerminal;
 use sui_rpc_api::ledger_history::watermark::advance_covered_bound_before_checkpoint;
 use sui_rpc_api::ledger_history::watermark::boundary_cursor_cp;
 use sui_rpc_api::ledger_history::watermark::boundary_watermark;
 use sui_rpc_api::ledger_history::watermark::item_watermark;
 use sui_rpc_api::proto::google::rpc::bad_request::FieldViolation;
-use sui_rpc_cursor::Position;
 use tracing::Instrument;
 use tracing::debug_span;
 use tracing::info;
@@ -51,6 +52,7 @@ use crate::pipeline::InputOrderEmitter;
 use crate::pipeline::RenderAheadError;
 use crate::pipeline::ResolvedScanStop;
 use crate::pipeline::ResolvedWatermarked;
+use crate::pipeline::SeekUnit;
 use crate::pipeline::Watermarked;
 use crate::pipeline::dedup_consecutive;
 use crate::pipeline::pipelined_chunks;
@@ -59,7 +61,7 @@ use crate::pipeline::resolve_scan_watermarks;
 use crate::pipeline::take_items;
 use crate::render::render_full_checkpoint;
 use crate::resolve;
-use crate::resolve::list_checkpoint_columns;
+use crate::resolve::checkpoint_columns;
 use crate::resolve::needs_transactions_or_objects;
 
 const READ_MASK_DEFAULT: &str = sui_rpc_api::read_mask_defaults::CHECKPOINT;
@@ -100,7 +102,7 @@ pub(crate) async fn list_checkpoints(
     let checkpoints_stage = ctx.stage(PipelineStage::Checkpoints);
     let transactions_stage = ctx.stage(PipelineStage::Transactions);
     let objects_stage = ctx.stage(PipelineStage::Objects);
-    let tx_seq_digest_stage = ctx.stage(PipelineStage::TxSeqDigest);
+    let tx_cp_resolve_stage = ctx.stage(PipelineStage::TxCpResolve);
 
     validate_checkpoint_bounds(request.start_checkpoint, request.end_checkpoint)?;
     let read_mask = {
@@ -122,6 +124,13 @@ pub(crate) async fn list_checkpoints(
         endpoint.default_limit_items,
         endpoint.max_limit_items,
     )?;
+    // Compiled before the range resolves, so an invalid filter is `InvalidArgument` even for a
+    // request that leaves nothing to scan.
+    let filter_query = request
+        .filter
+        .as_ref()
+        .map(|filter| ctx.transaction_filter_query(filter))
+        .transpose()?;
     let checkpoint_range = ResolvedCheckpointRange::from_request(
         request.start_checkpoint,
         request.end_checkpoint,
@@ -132,16 +141,13 @@ pub(crate) async fn list_checkpoints(
     let ordering = options.ordering;
     let direction = options.scan_direction();
 
-    let cp_range = async { Ok::<_, RpcError>(resolve_cp_range(checkpoint_range, &options)) }
-        .instrument(debug_span!("resolve_cp_range"))
-        .await?;
+    let (start_checkpoint, end_checkpoint) = (request.start_checkpoint, request.end_checkpoint);
+    let (cp_range, range_end) =
+        async { resolve_cp_range(checkpoint_range, start_checkpoint, end_checkpoint, &options) }
+            .instrument(debug_span!("resolve_cp_range"))
+            .await?;
     let exhaustion = cp_range.exhaustion;
-    let range_end_position = cp_range.end_position;
-    let entry_checkpoint = if direction.is_ascending() {
-        cp_range.range().start
-    } else {
-        cp_range.range().end.saturating_sub(1)
-    };
+    let entry_checkpoint = cp_range.entry_checkpoint;
     let cp_range = cp_range.range();
 
     if cp_range.is_empty() {
@@ -153,18 +159,10 @@ pub(crate) async fn list_checkpoints(
             elapsed_ms = started.elapsed().as_millis(),
             "list_checkpoints: empty range"
         );
-        // Empty resolved ranges still surface their terminal cursor, but
-        // natural completion claims no checkpoint coverage.
-        let response = range_end_response(
-            &options,
-            exhaustion,
-            Position::Checkpoints {
-                checkpoint: range_end_position,
-            },
-            None,
-            true,
-        )
-        .0;
+        // An empty scan still surfaces its terminal cursor. Its natural end claims the window's
+        // edge, which the cursor that left nothing to scan vouches for, unless the window itself
+        // is empty.
+        let response = range_end_response(range_end, None)?.0;
         return Ok(async_stream::try_stream! {
             ctx.inc_stream_watermark_frames();
             ctx.observe_stream_first_frame_latency(resolution, started.elapsed());
@@ -175,24 +173,25 @@ pub(crate) async fn list_checkpoints(
         .boxed());
     }
 
-    let cp_columns: Arc<[&'static str]> = list_checkpoint_columns(&read_mask, needs_full).into();
+    let cp_columns: Arc<[&'static str]> = checkpoint_columns(&read_mask, needs_full).into();
 
     // Stage A: discover checkpoint rows for the requested response. Filtered
     // requests use sparse bitmap-eval over transactions and then fetch the
     // deduped checkpoint rows. Unfiltered requests scan the dense checkpoint
     // keyspace directly, bounded by limit_items.
     let cp_data_stream: BoxStream<'static, Result<Watermarked<(u64, CheckpointData)>, ScanStop>> =
-        if let Some(filter) = &request.filter {
-            let scan_budget = ctx.scan_budget(BitmapIndexSpec::tx());
+        if let Some(query) = filter_query {
+            let spec = ctx.tx_bitmap_spec();
+            let scan_budget = ctx.ledger_history().bitmap_bucket_budget_tx();
             let tx_range = client.checkpoint_to_tx_range(cp_range.clone()).await?;
-            let query = ctx.transaction_filter_query(filter)?;
             let tx_seq_stream = client.eval_bitmap_query_stream(
                 query,
                 tx_range,
-                BitmapIndexSpec::tx(),
+                spec,
                 direction,
                 scan_budget,
                 ctx.bitmap_skip_policy(),
+                ctx.watermark_pacing(exhaustion),
                 ctx.bitmap_scan_observer(),
             );
             // Stage A2: resolve tx_seq -> cp_seq, streaming each cp as soon as the
@@ -202,8 +201,16 @@ pub(crate) async fn list_checkpoints(
             // boundaries.
             let cp_seq_stream = pipelined_chunks(
                 tx_seq_stream,
-                tx_seq_digest_stage.chunk_size,
-                tx_seq_digest_stage.concurrency,
+                tx_cp_resolve_stage.max_seeks_per_read,
+                tx_cp_resolve_stage.concurrency,
+                tx_cp_resolve_stage.min_seeks_per_split_read,
+                SeekUnit::BucketRun {
+                    group: |tx_seq: &u64| tables::tx_seq_digest::forward_bucket_id(*tx_seq),
+                    key: |tx_seq: &u64| *tx_seq,
+                    max_keys_per_read: tx_cp_resolve_stage
+                        .max_keys_per_read
+                        .expect("tx-cp-resolve reads have a key cap"),
+                },
                 {
                     let client = client.clone();
                     move |tx_seqs| {
@@ -221,8 +228,10 @@ pub(crate) async fn list_checkpoints(
             // Stage A3: fetch checkpoint rows for the deduped cp_seqs.
             pipelined_chunks(
                 cp_seq_stream,
-                checkpoints_stage.chunk_size,
+                checkpoints_stage.max_seeks_per_read,
                 checkpoints_stage.concurrency,
+                checkpoints_stage.min_seeks_per_split_read,
+                SeekUnit::Item,
                 {
                     let client = client.clone();
                     let columns = cp_columns.clone();
@@ -262,8 +271,17 @@ pub(crate) async fn list_checkpoints(
             .map_ok(|marked| marked.map_item(CheckpointListItem::Full))
             .boxed()
         } else {
-            // Fast path: render directly from CheckpointData without transaction or
-            // object lookups.
+            // Summary path: no transaction or object lookups, except the transactions'
+            // signatures that contents are rebuilt from.
+            let cp_data_stream = if read_mask.contains(Checkpoint::CONTENTS_FIELD) {
+                resolve::resolve_checkpoint_contents(
+                    client.clone(),
+                    transactions_stage,
+                    cp_data_stream,
+                )
+            } else {
+                cp_data_stream
+            };
             cp_data_stream
                 .map_ok(|marked| {
                     marked.map_item(|(seq, data)| CheckpointListItem::Summary(seq, data))
@@ -305,8 +323,7 @@ pub(crate) async fn list_checkpoints(
         rendered_stream,
         resolution,
         options,
-        exhaustion,
-        range_end_position,
+        range_end,
         entry_checkpoint,
         direction,
         filtered,
@@ -319,8 +336,7 @@ fn drive_rendered_checkpoints(
     mut rendered_stream: RenderedCheckpointStream,
     resolution: &'static str,
     options: QueryOptions,
-    exhaustion: RangeExhaustion,
-    range_end_position: u64,
+    range_end: RangeEnd,
     entry_checkpoint: u64,
     direction: ScanDirection,
     filtered: bool,
@@ -334,15 +350,7 @@ fn drive_rendered_checkpoints(
         let mut covered_checkpoint_bound: Option<u64> = None;
         let terminal_reason = loop {
             let Some(item) = ctx.next_response_item(resolution, &mut rendered_stream).await else {
-                let (response, reason) = range_end_response(
-                    &options,
-                    exhaustion,
-                    Position::Checkpoints {
-                        checkpoint: range_end_position,
-                    },
-                    covered_checkpoint_bound,
-                    false,
-                );
+                let (response, reason) = range_end_response(range_end, covered_checkpoint_bound)?;
                 ctx.inc_stream_watermark_frames();
                 if !first_frame_emitted {
                     ctx.observe_stream_first_frame_latency(resolution, started.elapsed());
@@ -365,6 +373,7 @@ fn drive_rendered_checkpoints(
                         Position::Checkpoints {
                             checkpoint: item_checkpoint,
                         },
+                        direction,
                         covered_checkpoint_bound,
                     );
                     ctx.observe_response_render(resolution, render_duration);
@@ -390,12 +399,11 @@ fn drive_rendered_checkpoints(
                 }
                 Ok(ResolvedWatermarked::Watermark {
                     position: _,
-                    cp: checkpoint_at_frontier,
+                    frontier,
                 }) => {
                     let watermark = checkpoint_frontier_watermark(
-                        checkpoint_at_frontier,
+                        frontier.checkpoint,
                         entry_checkpoint,
-                        direction,
                         &options,
                         &mut covered_checkpoint_bound,
                     );
@@ -413,7 +421,6 @@ fn drive_rendered_checkpoints(
                     let response = terminal_response_from_scan_stop(
                         stop,
                         &options,
-                        direction,
                         entry_checkpoint,
                         &mut covered_checkpoint_bound,
                     )?;
@@ -443,17 +450,17 @@ fn drive_rendered_checkpoints(
 }
 
 /// Convert the checkpoint containing a transaction-space scan frontier into a
-/// safe checkpoint-space resume cursor. The containing checkpoint is not fully
-/// covered. A coverage candidate before the interval's entry checkpoint proves
-/// nothing and is suppressed, so the wire checkpoint stays unset until the
-/// scan's first checkpoint is fully covered.
+/// safe checkpoint-space resume cursor, whose checkpoint is its own ledger
+/// point. The containing checkpoint is not fully covered. A coverage candidate
+/// before the window's entry checkpoint lies outside the window and is
+/// suppressed.
 fn checkpoint_frontier_watermark(
     checkpoint_at_frontier: u64,
     entry_checkpoint: u64,
-    direction: ScanDirection,
     options: &QueryOptions,
     covered_checkpoint_bound: &mut Option<u64>,
 ) -> Watermark {
+    let direction = options.scan_direction();
     let resume_checkpoint = boundary_cursor_cp(checkpoint_at_frontier, direction);
     let resume_checkpoint = clamp_cp_frontier_past_last(
         Some(resume_checkpoint),
@@ -478,37 +485,21 @@ fn checkpoint_frontier_watermark(
 fn terminal_response_from_scan_stop(
     stop: ResolvedScanStop<u64>,
     options: &QueryOptions,
-    direction: ScanDirection,
     entry_checkpoint: u64,
     covered_checkpoint_bound: &mut Option<u64>,
 ) -> Result<ListCheckpointsResponse, RpcError> {
-    let (position, checkpoint) = stop.into_scan_limit()?;
-    let checkpoint_at_frontier = checkpoint
-        .or_else(|| {
-            ((direction.is_ascending() && position == 0)
-                || (!direction.is_ascending() && position == u64::MAX))
-                .then_some(position)
-        })
-        .ok_or_else(|| {
-            RpcError::new(
-                tonic::Code::Internal,
-                format!(
-                    "checkpoint scan frontier transaction {position} has no checkpoint mapping"
-                ),
-            )
-        })?;
+    let (_, frontier) = stop.into_scan_limit()?;
     let terminal = ScanTerminal::ScanLimit {
         watermark: checkpoint_frontier_watermark(
-            checkpoint_at_frontier,
+            frontier.checkpoint,
             entry_checkpoint,
-            direction,
             options,
             covered_checkpoint_bound,
         ),
     };
-    let reason = terminal.reason();
+    let reason = terminal.reason()?;
     Ok(end_response(
-        terminal.into_watermark(options, *covered_checkpoint_bound),
+        terminal.into_watermark(*covered_checkpoint_bound),
         reason,
     ))
 }
@@ -633,38 +624,44 @@ fn end_response(watermark: Watermark, reason: QueryEndReason) -> ListCheckpoints
     response
 }
 
-/// Trailing terminal frame for range exhaustion. Reason and watermark derive
-/// from one `ScanTerminal`, so they cannot disagree; natural completion of an
-/// empty interval retains its cursor but claims no checkpoint coverage.
+/// Trailing terminal frame for range exhaustion at `range_end`. Reason and
+/// watermark derive from one `ScanTerminal`, so they cannot disagree. Natural
+/// completion claims the range end's natural end claim, which is `None` when
+/// the window has no checkpoint; the cursor is retained either way. Fails only
+/// for a terminal that ends with no `QueryEnd` (a serving floor), which this
+/// backend never resolves.
 fn range_end_response(
-    options: &QueryOptions,
-    exhaustion: RangeExhaustion,
-    position: Position,
+    range_end: RangeEnd,
     covered_checkpoint_bound: Option<u64>,
-    interval_empty: bool,
-) -> (ListCheckpointsResponse, QueryEndReason) {
-    let terminal = ScanTerminal::from_range_exhaustion(exhaustion, position, interval_empty);
-    let reason = terminal.reason();
-    (
-        end_response(
-            terminal.into_watermark(options, covered_checkpoint_bound),
-            reason,
-        ),
+) -> Result<(ListCheckpointsResponse, QueryEndReason), RpcError> {
+    let terminal = range_end.terminal();
+    let reason = terminal.reason()?;
+    Ok((
+        end_response(terminal.into_watermark(covered_checkpoint_bound), reason),
         reason,
-    )
+    ))
 }
 
 /// Determine the checkpoint_sequence_number scan window from the logical
-/// checkpoint bounds, indexed history, and cursor bounds. Filtered scans
-/// are additionally bounded at runtime by the per-request bitmap bucket
-/// budget; that limit surfaces as SCAN_LIMIT, not as an up-front cp-range
-/// clamp.
+/// checkpoint bounds, indexed history, and cursor bounds, along with where
+/// the scan ends (see [`ResolvedScan::range_end`]), placed in the window the
+/// request's `start_checkpoint` and `end_checkpoint` name. Filtered scans are
+/// additionally bounded at runtime by the per-request bitmap bucket budget;
+/// that limit surfaces as SCAN_LIMIT, not as an up-front cp-range clamp.
 fn resolve_cp_range(
     cp_range: ResolvedCheckpointRange,
+    start_checkpoint: Option<u64>,
+    end_checkpoint: Option<u64>,
     options: &QueryOptions,
-) -> ResolvedScan<u64> {
+) -> Result<(ResolvedScan<u64>, RangeEnd), RpcError> {
     let range = cp_range.range.clone();
-    ResolvedScan::<u64>::resolve(cp_range, range, options)
+    let ledger = LedgerWindow::checkpoints(&range, start_checkpoint, end_checkpoint);
+    let window = ScanWindow::whole_checkpoints(range, ledger);
+    let resolved = ResolvedScan::<u64>::resolve(cp_range, window.clone(), options)?;
+    let range_end = resolved.range_end(&window, options, |checkpoint, _| Position::Checkpoints {
+        checkpoint,
+    });
+    Ok((resolved, range_end))
 }
 
 fn decode_checkpoint_row_key(key: &Bytes) -> Result<u64, RpcError> {
@@ -705,12 +702,211 @@ fn clamp_cp_frontier_past_last(
 mod tests {
     use super::*;
     use mysten_common::ZipDebugEqIteratorExt;
-    use sui_rpc_cursor::CursorToken;
+    use sui_kvstore::tables::checkpoints::col;
+    use sui_kvstore::testing::MockBigtableServer;
+    use sui_kvstore::testing::insert_checkpoint_rows;
+    use sui_kvstore::testing::insert_checkpoint_rows_with;
+    use sui_rpc_api::ledger_history::cursor::CursorToken;
+    use sui_rpc_api::ledger_history::cursor::LedgerPoint;
+    use sui_rpc_api::ledger_history::query_options::RangeExhaustion;
+    use sui_types::messages_checkpoint::CheckpointContents;
+    use sui_types::test_checkpoint_data_builder::TestCheckpointBuilder;
 
+    use crate::AlphaFeatures;
+    use crate::StageConfig;
+    use crate::StagesConfig;
+    use crate::served_height::ServedHeight;
     use crate::v2::test_utils::{
-        LIST_PIPELINE_METRICS, ascending_options, assert_list_metric_absent, list_counter,
-        list_histogram, query_context, query_context_with_registry,
+        LIST_PIPELINE_METRICS, ascending_options, assert_list_metric_absent,
+        checkpoints_with_user_signatures, list_counter, list_histogram, query_context,
+        query_context_with_registry, start_kv_rpc, start_kv_rpc_with_request_concurrency,
+        unparseable_transaction_filter,
     };
+
+    /// A listing of contents rebuilds each row's contents from its contents column and its
+    /// transactions' signatures: checkpoint 0's row, with two transactions, has only `cs`, and
+    /// checkpoint 1's only `c`.
+    #[tokio::test]
+    async fn listed_contents_are_rebuilt_from_each_rows_contents_column() {
+        const OPERATION: &str = "list_checkpoints";
+        let mock = MockBigtableServer::new();
+        let (addr, mock_server) = mock.start().await.expect("start mock BigTable");
+        let checkpoints = checkpoints_with_user_signatures();
+        insert_checkpoint_rows_with(&mock, &checkpoints[0], |column| column != col::CONTENTS).await;
+        insert_checkpoint_rows_with(&mock, &checkpoints[1], |column| {
+            column != col::CONTENTS_WITHOUT_SIGNATURES
+        })
+        .await;
+        let kv_rpc = start_kv_rpc(addr, StagesConfig::default(), AlphaFeatures::default()).await;
+        let ctx = kv_rpc
+            .query_context(
+                OPERATION,
+                kv_rpc.limited_client(OPERATION),
+                ServedHeight {
+                    checkpoint: 1,
+                    epoch: 0,
+                },
+            )
+            .unwrap();
+        let mut request = ListCheckpointsRequest::default();
+        request.start_checkpoint = Some(0);
+        request.end_checkpoint = Some(2);
+        request.read_mask = Some(FieldMask::from_paths(["sequence_number", "contents"]));
+        request.options = Some(ascending_options());
+
+        let responses: Vec<_> = list_checkpoints(ctx, request)
+            .await
+            .expect("construct ListCheckpoints stream")
+            .try_collect()
+            .await
+            .expect("collect ListCheckpoints stream");
+
+        let listed: Vec<_> = responses
+            .into_iter()
+            .filter_map(|response| response.checkpoint)
+            .map(|checkpoint| {
+                let contents: CheckpointContents = checkpoint
+                    .contents
+                    .and_then(|contents| contents.bcs)
+                    .expect("contents requested")
+                    .deserialize()
+                    .expect("contents BCS decodes");
+                (checkpoint.sequence_number, *contents.digest())
+            })
+            .collect();
+        let expected: Vec<_> = checkpoints
+            .iter()
+            .map(|checkpoint| {
+                (
+                    Some(checkpoint.summary.sequence_number),
+                    checkpoint.summary.content_digest,
+                )
+            })
+            .collect();
+        assert_eq!(listed, expected);
+        mock_server.abort();
+    }
+
+    /// With one BigTable permit per request, an unfiltered listing that reads transactions
+    /// still completes when the dense `checkpoints` scan feeds more transaction reads than the
+    /// `transactions` stage runs at once: the scan's permit is released when its response ends,
+    /// not when the stage that waits on later reads gets around to taking the scan's end.
+    #[tokio::test]
+    async fn unfiltered_listing_with_transactions_completes_with_one_permit() {
+        const OPERATION: &str = "list_checkpoints";
+        let mock = MockBigtableServer::new();
+        let (addr, mock_server) = mock.start().await.expect("start mock BigTable");
+        let mut builder = TestCheckpointBuilder::new(0);
+        for sender in 1..=4 {
+            builder = builder.start_transaction(sender).finish_transaction();
+        }
+        let checkpoint = builder.build_checkpoint();
+        insert_checkpoint_rows(&mock, &checkpoint).await;
+        // One transaction per read and one read at a time, so the checkpoint's transactions
+        // outnumber the reads the stage takes before it waits for the first to be consumed.
+        let stages = StagesConfig {
+            transactions: Some(StageConfig {
+                max_seeks_per_read: Some(1),
+                concurrency: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let kv_rpc =
+            start_kv_rpc_with_request_concurrency(addr, stages, AlphaFeatures::default(), 1).await;
+        let ctx = kv_rpc
+            .query_context(
+                OPERATION,
+                kv_rpc.limited_client(OPERATION),
+                ServedHeight {
+                    checkpoint: 0,
+                    epoch: 0,
+                },
+            )
+            .unwrap();
+        let mut request = ListCheckpointsRequest::default();
+        request.start_checkpoint = Some(0);
+        request.end_checkpoint = Some(1);
+        request.read_mask = Some(FieldMask::from_paths([
+            "sequence_number",
+            "transactions.digest",
+        ]));
+        request.options = Some(ascending_options());
+
+        let responses: Vec<_> = tokio::time::timeout(Duration::from_secs(5), async {
+            list_checkpoints(ctx, request)
+                .await
+                .expect("construct ListCheckpoints stream")
+                .try_collect()
+                .await
+                .expect("collect ListCheckpoints stream")
+        })
+        .await
+        .expect("ListCheckpoints hung with one permit");
+
+        let listed: Vec<_> = responses
+            .into_iter()
+            .filter_map(|response| response.checkpoint)
+            .collect();
+        let [listed] = listed.as_slice() else {
+            panic!("expected one checkpoint, got {listed:?}");
+        };
+        assert_eq!(listed.sequence_number, Some(0));
+        let listed_digests = listed
+            .transactions
+            .iter()
+            .map(|transaction| transaction.digest.clone().expect("digest requested"));
+        let expected_digests = checkpoint
+            .transactions
+            .iter()
+            .map(|transaction| transaction.transaction.digest().to_string());
+        assert!(listed_digests.eq(expected_digests));
+        let reads = |stage_label, outcome| {
+            kv_rpc
+                .metrics
+                .bigtable_limiter
+                .reads_finished
+                .with_label_values(&[OPERATION, stage_label, outcome])
+                .get()
+        };
+        assert_eq!(
+            (
+                reads(stage::CHECKPOINTS, "completed"),
+                reads(stage::CHECKPOINTS, "cancelled"),
+                reads(stage::TRANSACTIONS, "completed"),
+            ),
+            (1, 0, checkpoint.transactions.len() as u64),
+        );
+        mock_server.abort();
+    }
+
+    /// A filter that does not compile is `InvalidArgument` even when the request leaves nothing
+    /// to scan: a window starting past the tip, or an `after` cursor past it.
+    #[tokio::test]
+    async fn unparseable_filter_is_invalid_with_nothing_to_scan() {
+        let (ctx, server) = query_context("list_checkpoints", 10).await;
+        let after_past_tip =
+            CursorToken::boundary(Position::Checkpoints { checkpoint: 1_000 }).encode();
+        for (start_checkpoint, after) in [(Some(1_000), None), (None, Some(after_past_tip))] {
+            let mut options = ascending_options();
+            options.after = after;
+            let mut request = ListCheckpointsRequest::default();
+            request.read_mask = Some(FieldMask::from_paths(["sequence_number"]));
+            request.start_checkpoint = start_checkpoint;
+            request.options = Some(options);
+            request.filter = Some(unparseable_transaction_filter());
+            let status = match list_checkpoints(ctx.clone(), request).await {
+                Ok(_) => panic!("accepted with start_checkpoint {start_checkpoint:?}"),
+                Err(error) => tonic::Status::from(error),
+            };
+            assert_eq!(
+                status.code(),
+                tonic::Code::InvalidArgument,
+                "start_checkpoint {start_checkpoint:?}: {status:?}"
+            );
+        }
+        server.abort();
+    }
 
     #[test]
     fn resolution_uses_validated_read_mask_predicates() {
@@ -755,8 +951,12 @@ mod tests {
             rendered_stream,
             checkpoint_resolution(true, true),
             options,
-            RangeExhaustion::CheckpointBound,
-            10,
+            RangeEnd {
+                exhaustion: RangeExhaustion::CheckpointBound,
+                position: Position::Checkpoints { checkpoint: 10 },
+                cursor_position: LedgerPoint::checkpoint_start(10),
+                natural_end_claim: Some(9),
+            },
             7,
             ScanDirection::Ascending,
             false,
@@ -784,6 +984,14 @@ mod tests {
                 Some(&CursorToken::item(Position::Checkpoints { checkpoint }).encode())
             );
             assert_eq!(watermark.checkpoint, Some(checkpoint));
+            // Ascending, an item frame resumes right after its checkpoint.
+            assert_eq!(
+                watermark.cursor_position,
+                Some(
+                    LedgerPoint::checkpoint_start(checkpoint + 1)
+                        .to_ledger_position(&Position::Checkpoints { checkpoint })
+                )
+            );
             if index < 2 {
                 assert!(response.end.is_none(), "response {index} is not terminal");
             } else {
@@ -854,6 +1062,12 @@ mod tests {
             CursorToken::boundary(Position::Checkpoints { checkpoint: 0 }).encode();
         assert_eq!(watermark.cursor.as_ref(), Some(&expected_cursor));
         assert_eq!(watermark.checkpoint, None);
+        // The empty window echoes the request's start.
+        let start = Position::Checkpoints { checkpoint: 0 };
+        assert_eq!(
+            watermark.cursor_position,
+            Some(LedgerPoint::checkpoint_start(0).to_ledger_position(&start))
+        );
         let families = registry.gather();
         for name in LIST_PIPELINE_METRICS {
             match name {
@@ -910,6 +1124,12 @@ mod tests {
             watermark.checkpoint, None,
             "cursor truncation must not claim natural checkpoint completion"
         );
+        // The bound at the window's start places the terminal there, without a read.
+        let start = Position::Checkpoints { checkpoint: 0 };
+        assert_eq!(
+            watermark.cursor_position,
+            Some(LedgerPoint::checkpoint_start(0).to_ledger_position(&start))
+        );
         assert_eq!(
             response.end.as_ref().and_then(|end| end.reason),
             Some(QueryEndReason::CursorBound as i32),
@@ -918,32 +1138,30 @@ mod tests {
 
     #[test]
     fn scan_limit_terminal_frames_use_checkpoint_domain_in_both_directions() {
+        // Frontiers are transaction-lane points; the checkpoint cursor reads only their checkpoint.
+        let placed_in = |checkpoint| LedgerPoint::transaction(checkpoint, 7);
         for (
             direction,
             entry_checkpoint,
-            position,
-            checkpoint,
+            frontier,
             initial_proof,
             expected_cursor,
             expected_proof,
         ) in [
-            (ScanDirection::Ascending, 0, 0, None, None, 0, None),
-            (
-                ScanDirection::Descending,
-                u64::MAX,
-                u64::MAX,
-                None,
-                None,
-                u64::MAX,
-                None,
-            ),
-            (ScanDirection::Ascending, 10, 50, Some(10), None, 10, None),
-            (ScanDirection::Descending, 10, 50, Some(10), None, 11, None),
             (
                 ScanDirection::Ascending,
                 0,
-                50,
-                Some(10),
+                LedgerPoint::GENESIS,
+                None,
+                0,
+                None,
+            ),
+            (ScanDirection::Ascending, 10, placed_in(10), None, 10, None),
+            (ScanDirection::Descending, 10, placed_in(10), None, 11, None),
+            (
+                ScanDirection::Ascending,
+                0,
+                placed_in(10),
                 Some(5),
                 10,
                 Some(9),
@@ -951,8 +1169,7 @@ mod tests {
             (
                 ScanDirection::Descending,
                 u64::MAX,
-                50,
-                Some(10),
+                placed_in(10),
                 Some(20),
                 11,
                 Some(11),
@@ -960,8 +1177,7 @@ mod tests {
             (
                 ScanDirection::Ascending,
                 0,
-                50,
-                Some(10),
+                placed_in(10),
                 Some(15),
                 16,
                 Some(15),
@@ -969,8 +1185,7 @@ mod tests {
             (
                 ScanDirection::Descending,
                 u64::MAX,
-                50,
-                Some(10),
+                placed_in(10),
                 Some(5),
                 5,
                 Some(5),
@@ -985,12 +1200,12 @@ mod tests {
                 QueryOptions::checkpoints_from_proto(Some(&proto_options), 10, 100).unwrap();
             let mut covered = initial_proof;
             let response = terminal_response_from_scan_stop(
+                // A checkpoint terminal takes its cursor from the frontier's checkpoint alone.
                 ResolvedScanStop::ScanLimit {
-                    position,
-                    checkpoint,
+                    position: 0,
+                    frontier,
                 },
                 &options,
-                direction,
                 entry_checkpoint,
                 &mut covered,
             )
@@ -1002,11 +1217,17 @@ mod tests {
                 Some(QueryEndReason::ScanLimit)
             );
             let watermark = response.watermark.expect("terminal watermark");
+            let cursor = Position::Checkpoints {
+                checkpoint: expected_cursor,
+            };
             assert_eq!(
                 CursorToken::decode(watermark.cursor.as_deref().expect("cursor")).unwrap(),
-                CursorToken::boundary(Position::Checkpoints {
-                    checkpoint: expected_cursor,
-                })
+                CursorToken::boundary(cursor)
+            );
+            assert_eq!(
+                watermark.cursor_position,
+                Some(LedgerPoint::checkpoint_start(expected_cursor).to_ledger_position(&cursor)),
+                "a checkpoint cursor's coordinate is its own ledger point"
             );
             assert_eq!(
                 watermark.checkpoint, expected_proof,
@@ -1016,41 +1237,6 @@ mod tests {
                 covered, expected_proof,
                 "accumulated checkpoint proof must match the emitted watermark"
             );
-        }
-    }
-
-    #[test]
-    fn scan_limit_terminal_rejects_missing_non_edge_checkpoint_mapping() {
-        for (direction, position) in [
-            (ScanDirection::Ascending, 1),
-            (ScanDirection::Descending, u64::MAX - 1),
-        ] {
-            let mut proto_options = ascending_options();
-            if !direction.is_ascending() {
-                proto_options.ordering =
-                    Some(sui_rpc::proto::sui::rpc::v2::Ordering::Descending as i32);
-            }
-            let options =
-                QueryOptions::checkpoints_from_proto(Some(&proto_options), 10, 100).unwrap();
-            let mut covered = None;
-            let entry_checkpoint = if direction.is_ascending() {
-                0
-            } else {
-                u64::MAX
-            };
-            let error = terminal_response_from_scan_stop(
-                ResolvedScanStop::ScanLimit {
-                    position,
-                    checkpoint: None,
-                },
-                &options,
-                direction,
-                entry_checkpoint,
-                &mut covered,
-            )
-            .expect_err("only numeric-edge frontiers may omit a checkpoint mapping");
-
-            assert_eq!(error.into_status_proto().code, tonic::Code::Internal as i32);
         }
     }
 
@@ -1067,14 +1253,9 @@ mod tests {
         ] {
             let mut covered = None;
             let entry_checkpoint = 0;
-            let error = terminal_response_from_scan_stop(
-                stop,
-                &options,
-                ScanDirection::Ascending,
-                entry_checkpoint,
-                &mut covered,
-            )
-            .expect_err("fault/cancellation must not produce a QueryEnd response");
+            let error =
+                terminal_response_from_scan_stop(stop, &options, entry_checkpoint, &mut covered)
+                    .expect_err("fault/cancellation must not produce a QueryEnd response");
             assert_eq!(error.into_status_proto().code, expected_code as i32);
         }
     }

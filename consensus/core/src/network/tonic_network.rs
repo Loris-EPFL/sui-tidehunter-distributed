@@ -379,7 +379,7 @@ impl ValidatorNetworkClient for TonicValidatorClient {
         Ok((response.highest_received, response.highest_accepted))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(msim)))]
     async fn send_block(
         &self,
         peer: AuthorityIndex,
@@ -522,9 +522,11 @@ impl ChannelPool {
             .http2_keep_alive_interval(config.keepalive_interval)
             // tcp keepalive is probably unnecessary and is unsupported by msim.
             .user_agent("mysticeti")
-            .unwrap()
+            .map_err(|e| ConsensusError::NetworkConfig(format!("invalid user agent: {e}")))?
             .tls_config(client_tls_config)
-            .unwrap();
+            .map_err(|e| {
+                ConsensusError::NetworkConfig(format!("invalid TLS config for '{address}': {e}"))
+            })?;
 
         let deadline = tokio::time::Instant::now() + timeout;
         let channel = loop {
@@ -1097,7 +1099,7 @@ impl TonicManager {
 
         // Use the pre-calculated own address and override with observer port
         let observer_address = SocketAddr::new(self.own_address.ip(), observer_port);
-        let observer_service_proxy = ObserverServiceProxy::new(service);
+        let observer_service_proxy = ObserverServiceProxy::new(self.context.clone(), service);
 
         let observer_service_server = ObserverServiceServer::new(observer_service_proxy)
             .max_encoding_message_size(tonic_config.message_size_limit)

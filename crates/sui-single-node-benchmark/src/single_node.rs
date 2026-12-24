@@ -7,9 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use sui_core::authority::authority_per_epoch_store::AuthorityPerEpochStore;
 use sui_core::authority::authority_store_tables::LiveObject;
-use sui_core::authority::shared_object_version_manager::{
-    AssignedTxAndVersions, AssignedVersions, Schedulable,
-};
+use sui_core::authority::shared_object_version_manager::{AssignedTxAndVersions, AssignedVersions};
 use sui_core::authority::test_authority_builder::TestAuthorityBuilder;
 use sui_core::authority::{AuthorityState, ExecutionEnv};
 use sui_core::authority_server::{ValidatorService, ValidatorServiceMetrics};
@@ -40,7 +38,6 @@ pub struct SingleValidator {
 impl SingleValidator {
     pub(crate) async fn new(genesis_objects: &[Object], component: Component) -> Self {
         let validator = TestAuthorityBuilder::new()
-            .disable_indexer()
             .with_starting_objects(genesis_objects)
             // This is needed to properly run checkpoint executor.
             .insert_genesis_checkpoint()
@@ -199,11 +196,12 @@ impl SingleValidator {
             .read_objects_for_execution(&executable.key(), assigned_versions, &input_objects)
             .unwrap();
 
-        let (gas_status, input_objects) = sui_transaction_checks::check_certificate_input(
+        let input_objects = sui_transaction_checks::check_certificate_input(
             &executable,
             objects,
             self.epoch_store.protocol_config(),
             self.epoch_store.reference_gas_price(),
+            self.epoch_store.epoch(),
         )
         .unwrap();
         let (kind, signer, gas_data) = executable.transaction_data().execution_parts();
@@ -222,7 +220,7 @@ impl SingleValidator {
                 // funds, so there are no unsettled withdrawals to account for.
                 &sui_types::accumulator_root::EmptyUnsettledObjectFunds,
                 gas_data,
-                gas_status,
+                self.epoch_store.reference_gas_price(),
                 kind,
                 None, // compat_args
                 signer,
@@ -296,11 +294,13 @@ impl SingleValidator {
             .iter()
             .map(|tx| self.create_executable(tx.clone()))
             .collect();
-        let assignables: Vec<_> = executables.iter().map(Schedulable::Transaction).collect();
+        // The benchmark runs no settlements, so it must not claim an accumulator root
+        // version: transactions are enqueued one at a time, and a version group is only
+        // enqueued once (see `execution_scheduler::causal_admission`).
         self.epoch_store
-            .assign_shared_object_versions_idempotent(
+            .assign_shared_object_versions_for_tests(
                 self.get_validator().get_object_cache_reader().as_ref(),
-                assignables.iter(),
+                &executables,
             )
             .unwrap()
     }

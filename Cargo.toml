@@ -2,81 +2,82 @@
 resolver = "2"
 
 exclude = [
-  "examples/tic-tac-toe/cli",
-  "examples/regulated-coin/rust-client",
-  "examples/custom-indexer/rust",
-  "examples/rust/basic-sui-indexer",
-  "examples/rust/clickhouse-sui-indexer",
-  "examples/rust/walrus-attributes-indexer",
-  "external-crates/move/crates/jsonrpc",
-  "external-crates/move/crates/bytecode-interpreter-crypto",
-  "external-crates/move/crates/bytecode-verifier-libfuzzer",
-  "external-crates/move/crates/bytecode-verifier-tests",
-  "external-crates/move/crates/bytecode-verifier-prop-tests",
-  "external-crates/move/crates/bytecode-verifier-transactional-tests",
-  "external-crates/move/crates/enum-compat-util",
-  "external-crates/move/crates/invalid-mutations",
-  "external-crates/move/crates/language-benchmarks",
-  "external-crates/move/crates/module-generation",
-  "external-crates/move/crates/move-abstract-interpreter",
-  "external-crates/move/crates/move-abstract-stack",
-  "external-crates/move/crates/move-analyzer",
-  "external-crates/move/crates/move-binary-format",
-  "external-crates/move/crates/move-borrow-graph",
-  "external-crates/move/crates/move-bytecode-source-map",
-  "external-crates/move/crates/move-bytecode-utils",
-  "external-crates/move/crates/move-bytecode-verifier",
-  "external-crates/move/crates/move-bytecode-verifier-meter",
-  "external-crates/move/crates/move-bytecode-viewer",
-  "external-crates/move/crates/move-cli",
-  "external-crates/move/crates/move-command-line-common",
-  "external-crates/move/crates/move-compiler",
-  "external-crates/move/crates/move-compiler-transactional-tests",
-  "external-crates/move/crates/move-core-types",
-  "external-crates/move/crates/move-coverage",
-  "external-crates/move/crates/move-disassembler",
-  "external-crates/move/crates/move-docgen",
-  "external-crates/move/crates/move-ir-compiler",
-  "external-crates/move/crates/move-ir-compiler-transactional-tests",
-  "external-crates/move/crates/move-ir-to-bytecode",
-  "external-crates/move/crates/move-ir-to-bytecode-syntax",
-  "external-crates/move/crates/move-ir-types",
-  "external-crates/move/crates/move-model-2",
-  "external-crates/move/crates/move-package",
-  "external-crates/move/crates/move-package-alt",
-  "external-crates/move/crates/move-package-alt-compilation",
-  "external-crates/move/crates/move-proc-macros",
-  "external-crates/move/crates/move-regex-borrow-graph",
-  "external-crates/move/crates/move-stackless-bytecode-2",
-  "external-crates/move/crates/move-stdlib",
-  "external-crates/move/crates/move-symbol-pool",
-  "external-crates/move/crates/move-transactional-test-runner",
-  "external-crates/move/crates/move-trace-format",
-  "external-crates/move/crates/move-unit-test",
-  "external-crates/move/crates/move-vm-config",
-  "external-crates/move/crates/move-vm-profiler",
-  "external-crates/move/crates/move-vm-runtime",
-  "external-crates/move/crates/move-vm-transactional-tests",
-  "external-crates/move/crates/serializer-tests",
-  "external-crates/move/crates/test-generation",
-  "external-crates/move/historical-versions/v0/crates/move-bytecode-verifier",
-  "external-crates/move/historical-versions/v0/crates/move-stdlib-natives",
-  "external-crates/move/historical-versions/v0/crates/move-vm-runtime",
-  "external-crates/move/historical-versions/v0/crates/move-vm-types",
-  "external-crates/move/historical-versions/v1/crates/move-bytecode-verifier",
-  "external-crates/move/historical-versions/v1/crates/move-stdlib-natives",
-  "external-crates/move/historical-versions/v1/crates/move-vm-runtime",
-  "external-crates/move/historical-versions/v1/crates/move-vm-types",
-  "external-crates/move/historical-versions/v2/crates/move-abstract-interpreter",
-  "external-crates/move/historical-versions/v2/crates/move-bytecode-verifier",
-  "external-crates/move/historical-versions/v2/crates/move-stdlib-natives",
-  "external-crates/move/historical-versions/v2/crates/move-vm-runtime",
-  "external-crates/move/historical-versions/v2/crates/move-vm-types",
-  "external-crates/move/historical-versions/v3/crates/move-abstract-interpreter",
-  "external-crates/move/historical-versions/v3/crates/move-bytecode-verifier",
-  "external-crates/move/historical-versions/v3/crates/move-stdlib-natives",
-  "external-crates/move/historical-versions/v3/crates/move-vm-runtime",
-  "external-crates/move/historical-versions/v3/crates/move-vm-types",
+    "examples/custom-indexer/rust",
+    "examples/rust/basic-sui-indexer",
+    "examples/rust/clickhouse-sui-indexer",
+    "examples/rust/walrus-attributes-indexer",
+    "external-crates/move/crates/bytecode-interpreter-crypto",
+    "external-crates/move/crates/bytecode-verifier-libfuzzer",
+    "external-crates/move/crates/bytecode-verifier-prop-tests",
+    "external-crates/move/crates/bytecode-verifier-tests",
+    "external-crates/move/crates/bytecode-verifier-transactional-tests",
+    "external-crates/move/crates/enum-compat-util",
+    "external-crates/move/crates/invalid-mutations",
+    "external-crates/move/crates/jsonrpc",
+    "external-crates/move/crates/language-benchmarks",
+    "external-crates/move/crates/module-generation",
+    "external-crates/move/crates/move-abstract-interpreter",
+    "external-crates/move/crates/move-abstract-stack",
+    "external-crates/move/crates/move-analyzer",
+    "external-crates/move/crates/move-binary-format",
+    "external-crates/move/crates/move-borrow-graph",
+    "external-crates/move/crates/move-bytecode-source-map",
+    "external-crates/move/crates/move-bytecode-utils",
+    "external-crates/move/crates/move-bytecode-verifier",
+    "external-crates/move/crates/move-bytecode-verifier-meter",
+    "external-crates/move/crates/move-bytecode-viewer",
+    "external-crates/move/crates/move-cli",
+    "external-crates/move/crates/move-command-line-common",
+    "external-crates/move/crates/move-compiler",
+    "external-crates/move/crates/move-compiler-transactional-tests",
+    "external-crates/move/crates/move-core-types",
+    "external-crates/move/crates/move-coverage",
+    "external-crates/move/crates/move-disassembler",
+    "external-crates/move/crates/move-docgen",
+    "external-crates/move/crates/move-ir-compiler",
+    "external-crates/move/crates/move-ir-compiler-transactional-tests",
+    "external-crates/move/crates/move-ir-to-bytecode",
+    "external-crates/move/crates/move-ir-to-bytecode-syntax",
+    "external-crates/move/crates/move-ir-types",
+    "external-crates/move/crates/move-model-2",
+    "external-crates/move/crates/move-package",
+    "external-crates/move/crates/move-package-compilation",
+    "external-crates/move/crates/move-proc-macros",
+    "external-crates/move/crates/move-regex-borrow-graph",
+    "external-crates/move/crates/move-stackless-bytecode-2",
+    "external-crates/move/crates/move-stdlib",
+    "external-crates/move/crates/move-symbol-pool",
+    "external-crates/move/crates/move-trace-format",
+    "external-crates/move/crates/move-transactional-test-runner",
+    "external-crates/move/crates/move-unit-test",
+    "external-crates/move/crates/move-vm-config",
+    "external-crates/move/crates/move-vm-profiler",
+    "external-crates/move/crates/move-vm-runtime",
+    "external-crates/move/crates/move-vm-transactional-tests",
+    "external-crates/move/crates/serializer-tests",
+    "external-crates/move/crates/test-generation",
+    "external-crates/move/historical-versions/v0/crates/move-bytecode-verifier",
+    "external-crates/move/historical-versions/v0/crates/move-stdlib-natives",
+    "external-crates/move/historical-versions/v0/crates/move-vm-runtime",
+    "external-crates/move/historical-versions/v0/crates/move-vm-types",
+    "external-crates/move/historical-versions/v1/crates/move-bytecode-verifier",
+    "external-crates/move/historical-versions/v1/crates/move-stdlib-natives",
+    "external-crates/move/historical-versions/v1/crates/move-vm-runtime",
+    "external-crates/move/historical-versions/v1/crates/move-vm-types",
+    "external-crates/move/historical-versions/v2/crates/move-abstract-interpreter",
+    "external-crates/move/historical-versions/v2/crates/move-bytecode-verifier",
+    "external-crates/move/historical-versions/v2/crates/move-stdlib-natives",
+    "external-crates/move/historical-versions/v2/crates/move-vm-runtime",
+    "external-crates/move/historical-versions/v2/crates/move-vm-types",
+    "external-crates/move/historical-versions/v3/crates/move-abstract-interpreter",
+    "external-crates/move/historical-versions/v3/crates/move-bytecode-verifier",
+    "external-crates/move/historical-versions/v3/crates/move-stdlib-natives",
+    "external-crates/move/historical-versions/v3/crates/move-vm-runtime",
+    "external-crates/move/historical-versions/v3/crates/move-vm-types",
+    "external-crates/move/historical-versions/v4/crates/bytecode-verifier-tests",
+    "external-crates/move/historical-versions/v4/crates/move-abstract-interpreter",
+    "external-crates/move/historical-versions/v4/crates/move-bytecode-verifier",
+    "external-crates/move/historical-versions/v4/crates/move-vm-runtime",
 ]
 
 members = [
@@ -120,6 +121,7 @@ members = [
     "crates/sui-field-count",
     "crates/sui-field-count-derive",
     "crates/sui-fork",
+    "crates/sui-fork-e2e-tests",
     "crates/sui-framework",
     "crates/sui-framework-snapshot",
     "crates/sui-framework-tests",
@@ -132,16 +134,12 @@ members = [
     "crates/sui-indexer-alt-framework",
     "crates/sui-indexer-alt-framework-store-traits",
     "crates/sui-indexer-alt-graphql",
-    "crates/sui-indexer-alt-jsonrpc",
     "crates/sui-indexer-alt-metrics",
     "crates/sui-indexer-alt-object-store",
     "crates/sui-indexer-alt-reader",
     "crates/sui-indexer-alt-schema",
     "crates/sui-inverted-index",
     "crates/sui-json",
-    "crates/sui-json-rpc",
-    "crates/sui-json-rpc-api",
-    "crates/sui-json-rpc-tests",
     "crates/sui-json-rpc-types",
     "crates/sui-keys",
     "crates/sui-kv-rpc",
@@ -156,8 +154,6 @@ members = [
     "crates/sui-name-service",
     "crates/sui-network",
     "crates/sui-node",
-    "crates/sui-open-rpc",
-    "crates/sui-open-rpc-macros",
     "crates/sui-oracle",
     "crates/sui-package-alt",
     "crates/sui-package-dump",
@@ -169,13 +165,10 @@ members = [
     "crates/sui-protocol-config",
     "crates/sui-protocol-config-macros",
     "crates/sui-proxy",
-    "crates/sui-replay",
     "crates/sui-replay-2",
     "crates/sui-rosetta",
     "crates/sui-rpc-api",
     "crates/sui-rpc-benchmark",
-    "crates/sui-rpc-cursor",
-    "crates/sui-rpc-loadgen",
     "crates/sui-rpc-resolver",
     "crates/sui-rpc-store",
     "crates/sui-sdk",
@@ -222,6 +215,9 @@ members = [
     "sui-execution/historical-versions/v3/sui-adapter",
     "sui-execution/historical-versions/v3/sui-move-natives",
     "sui-execution/historical-versions/v3/sui-verifier",
+    "sui-execution/historical-versions/v4/sui-adapter",
+    "sui-execution/historical-versions/v4/sui-move-natives",
+    "sui-execution/historical-versions/v4/sui-verifier",
     "sui-execution/latest/sui-adapter",
     "sui-execution/latest/sui-move-natives",
     "sui-execution/latest/sui-verifier",
@@ -229,7 +225,7 @@ members = [
 
 [workspace.package]
 # This version string will be inherited by sui-core, sui-faucet, sui-node, sui-tools, sui-sdk, sui-move-build, and sui crates.
-version = "1.80.0"
+version = "1.86.1"
 
 [profile.release]
 # debug = 1 means line charts only, which is minimum needed for good stack traces
@@ -270,13 +266,98 @@ strip = 'none'
 # (recursive) stack frames by up to 10x, avoiding stack overflows.
 opt-level = 2
 
+# Tests spend most of their time compiling, verifying and running Move code, and doing
+# zkLogin and other cryptography. Unoptimized, these crates make test runs several times slower.
+[profile.test.package.move-symbol-pool]
+opt-level = 2
+
+[profile.test.package.move-core-types]
+opt-level = 2
+
+[profile.test.package.move-binary-format]
+opt-level = 2
+
+[profile.test.package.move-bytecode-verifier]
+opt-level = 2
+
+[profile.test.package.move-bytecode-verifier-meter]
+opt-level = 2
+
+[profile.test.package.move-borrow-graph]
+opt-level = 2
+
+[profile.test.package.move-regex-borrow-graph]
+opt-level = 2
+
+[profile.test.package.move-abstract-interpreter]
+opt-level = 2
+
+[profile.test.package.move-abstract-stack]
+opt-level = 2
+
+[profile.test.package.move-vm-runtime]
+opt-level = 2
+
+[profile.test.package.move-vm-config]
+opt-level = 2
+
+[profile.test.package.move-unit-test]
+opt-level = 2
+
+[profile.test.package.move-ir-types]
+opt-level = 2
+
+[profile.test.package.move-command-line-common]
+opt-level = 2
+
+[profile.test.package.move-bytecode-source-map]
+opt-level = 2
+
+[profile.test.package.ark-bn254]
+opt-level = 2
+
+[profile.test.package.ark-ec]
+opt-level = 2
+
+[profile.test.package.ark-ff]
+opt-level = 2
+
+[profile.test.package.ark-groth16]
+opt-level = 2
+
+[profile.test.package.ark-poly]
+opt-level = 2
+
+[profile.test.package.ark-serialize]
+opt-level = 2
+
+[profile.test.package.ark-std]
+opt-level = 2
+
+[profile.test.package.fastcrypto]
+opt-level = 2
+
+[profile.test.package.fastcrypto-zkp]
+opt-level = 2
+
+[profile.test.package.fastcrypto-vdf]
+opt-level = 2
+
+[profile.test.package.sui-move-natives-latest]
+opt-level = 2
+
 [profile.simulator]
 inherits = "test"
-debug = true
 debug-assertions = true
 overflow-checks = true
 # opt-level 1 gives >5x speedup for simulator tests without slowing down build times very much.
 opt-level = 1
+
+# sui-core's unit-test build is the last unit to finish in a simtest build, running nearly alone.
+# Non-incremental builds such as CI's default to 16 codegen units; more let it use the idle cores.
+# This also applies to the sui-core library; simtest runtime did not measurably change.
+[profile.simulator.package.sui-core]
+codegen-units = 256
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
@@ -299,6 +380,7 @@ anyhow = "1.0.71"
 arrow = "57.3"
 arrow-array = "57.3"
 arc-swap = { version = "1.5.1", features = ["serde"] }
+argon2 = { version = "0.6.0", default-features = false }
 assert_cmd = "2.0.6"
 async-graphql = "=7.0.1"
 async-graphql-axum = "=7.0.1"
@@ -385,7 +467,7 @@ futures-core = "0.3.21"
 git-version = "0.3.5"
 governor = "0.6.0"
 gcp_auth = "0.12.6"
-h2 = "0.4.19"
+h2 = "0.4.20"
 hdrhistogram = "7.5.1"
 headers = "0.4.0"
 hex = "0.4.3"
@@ -413,18 +495,12 @@ integer-encoding = "3.0.1"
 iso8601 = "0.6.3"
 itertools = "0.13.0"
 tikv-jemalloc-ctl = "^0.5"
+tikv-jemalloc-sys = "^0.5"
 tikv-jemallocator = { version = "^0.5", features = [
   "profiling",
   "disable_initial_exec_tls",
 ] }
-jsonrpsee = { version = "0.24.9", features = [
-  "server",
-  "macros",
-  "ws-client",
-  "http-client",
-  "jsonrpsee-core",
-] }
-json_to_table = { git = "https://github.com/zhiburt/tabled/", rev = "e449317a1c02eb6b29e409ad6617e5d9eb7b3bd4" }
+json_to_table ={ git = "https://github.com/zhiburt/tabled/", rev = "e449317a1c02eb6b29e409ad6617e5d9eb7b3bd4" }
 leb128 = "0.2.5"
 lru = "0.18.2"
 miette = { version = "7", features = ["fancy"] }
@@ -435,8 +511,8 @@ moka = { version = "0.12", default-features = false, features = [
   "atomic64",
 ] }
 more-asserts = "0.3.1"
-msim = { git = "https://github.com/MystenLabs/mysten-sim.git", rev = "6b8e1e8cdce408e73d46538773fc85a56c082db7", package = "msim" }
-msim-macros = { git = "https://github.com/MystenLabs/mysten-sim.git", rev = "6b8e1e8cdce408e73d46538773fc85a56c082db7", package = "msim-macros" }
+msim = { git = "https://github.com/MystenLabs/mysten-sim.git", rev = "e8545529dffab9388ffa5624fa1baf5be9b8a3e9", package = "msim" }
+msim-macros = { git = "https://github.com/MystenLabs/mysten-sim.git", rev = "e8545529dffab9388ffa5624fa1baf5be9b8a3e9", package = "msim-macros" }
 multiaddr = "0.18.2"
 nexlint = { git = "https://github.com/nextest-rs/nexlint.git", rev = "7ce56bd591242a57660ed05f14ca2483c37d895b" }
 nexlint-lints = { git = "https://github.com/nextest-rs/nexlint.git", rev = "7ce56bd591242a57660ed05f14ca2483c37d895b" }
@@ -530,7 +606,7 @@ tempfile = "3.20.0"
 test-fuzz = "3.0.4"
 thiserror = "1.0.40"
 tiny-bip39 = "1.0.0"
-tokio = "=1.52.1"
+tokio = "=1.54.1"
 tokio-rustls = { version = "0.26", default-features = false, features = [
   "tls12",
   "ring",
@@ -540,17 +616,17 @@ tokio-tungstenite = { version = "0.26.2", features = ["connect"] }
 tokio-util = "0.7.18"
 toml = { version = "0.7.4", features = ["preserve_order"] }
 toml_edit = { version = "0.19.10" }
-tonic = { version = "0.14.6", features = [
+tonic = { version = "0.14.9", features = [
   "zstd",
   "transport",
   "tls-webpki-roots",
 ] }
-tonic-build = "0.14.6"
-tonic-prost = "0.14.6"
-tonic-prost-build = "0.14.6"
-tonic-health = "0.14.6"
-tonic-reflection = "0.14.6"
-tonic-web = "0.14.6"
+tonic-build = "0.14.9"
+tonic-prost = "0.14.9"
+tonic-prost-build = "0.14.9"
+tonic-health = "0.14.9"
+tonic-reflection = "0.14.9"
+tonic-web = "0.14.9"
 tonic-rustls = "0.3.0"
 tower = { version = "0.5", features = [
   "full",
@@ -597,7 +673,6 @@ winnow = "0.7"
 wiremock = "0.6"
 x509-parser = { version = "0.17.0", features = ["verify"] }
 zstd = "0.13.2"
-versions = "4.1.0"
 shlex = "1.3.0"
 starlark = "0.13.0"
 
@@ -612,8 +687,7 @@ move-compiler = { path = "external-crates/move/crates/move-compiler" }
 move-core-types = { path = "external-crates/move/crates/move-core-types" }
 move-disassembler = { path = "external-crates/move/crates/move-disassembler" }
 move-package = { path = "external-crates/move/crates/move-package" }
-move-package-alt = { path = "external-crates/move/crates/move-package-alt" }
-move-package-alt-compilation = { path = "external-crates/move/crates/move-package-alt-compilation" }
+move-package-compilation = { path = "external-crates/move/crates/move-package-compilation" }
 move-unit-test = { path = "external-crates/move/crates/move-unit-test" }
 move-vm-config = { path = "external-crates/move/crates/move-vm-config" }
 move-vm-profiler = { path = "external-crates/move/crates/move-vm-profiler" }
@@ -627,12 +701,13 @@ move-abstract-stack = { path = "external-crates/move/crates/move-abstract-stack"
 move-analyzer = { path = "external-crates/move/crates/move-analyzer" }
 move-trace-format = { path = "external-crates/move/crates/move-trace-format" }
 
-fastcrypto = { git = "https://github.com/MystenLabs/fastcrypto", rev = "076bf5ad8cea140dc7cf5c5861c24a36acdf64ce" }
-fastcrypto-tbls = { git = "https://github.com/MystenLabs/fastcrypto", rev = "076bf5ad8cea140dc7cf5c5861c24a36acdf64ce" }
-fastcrypto-zkp = { git = "https://github.com/MystenLabs/fastcrypto", rev = "076bf5ad8cea140dc7cf5c5861c24a36acdf64ce", package = "fastcrypto-zkp" }
-fastcrypto-vdf = { git = "https://github.com/MystenLabs/fastcrypto", rev = "076bf5ad8cea140dc7cf5c5861c24a36acdf64ce", features = [
+fastcrypto = { git = "https://github.com/MystenLabs/fastcrypto", rev = "d79dac236671980f20308b621b15264a4fa2ec16" }
+fastcrypto-threshold = { git = "https://github.com/MystenLabs/fastcrypto", rev = "d79dac236671980f20308b621b15264a4fa2ec16" }
+fastcrypto-zkp = { git = "https://github.com/MystenLabs/fastcrypto", rev = "d79dac236671980f20308b621b15264a4fa2ec16", package = "fastcrypto-zkp" }
+fastcrypto-vdf = { git = "https://github.com/MystenLabs/fastcrypto", rev = "d79dac236671980f20308b621b15264a4fa2ec16", features = [
   "experimental",
 ] }
+fastcrypto-pq = { git = "https://github.com/MystenLabs/fastcrypto", rev = "d79dac236671980f20308b621b15264a4fa2ec16" }
 passkey-types = { version = "0.4.0" }
 passkey-client = { version = "0.4.0" }
 passkey-authenticator = { version = "0.4.0" }
@@ -645,17 +720,18 @@ p384 = { version = "0.13.0", default-features = false, features = [
   "sha384",
 ] }
 ciborium = "0.2"
+ciborium-ll = "0.2"
 
 # anemo dependencies
-anemo = { git = "https://github.com/mystenlabs/anemo.git", rev = "68adc31d4ea1f4573f08c2c75317fcb205b823de" }
-anemo-build = { git = "https://github.com/mystenlabs/anemo.git", rev = "68adc31d4ea1f4573f08c2c75317fcb205b823de" }
-anemo-cli = { git = "https://github.com/mystenlabs/anemo.git", rev = "68adc31d4ea1f4573f08c2c75317fcb205b823de" }
-anemo-tower = { git = "https://github.com/mystenlabs/anemo.git", rev = "68adc31d4ea1f4573f08c2c75317fcb205b823de" }
+anemo = { git = "https://github.com/mystenlabs/anemo.git", rev = "845a9b5aab1f8b78fb67c0e8e1998cb2e6a4d72e" }
+anemo-build = { git = "https://github.com/mystenlabs/anemo.git", rev = "845a9b5aab1f8b78fb67c0e8e1998cb2e6a4d72e" }
+anemo-cli = { git = "https://github.com/mystenlabs/anemo.git", rev = "845a9b5aab1f8b78fb67c0e8e1998cb2e6a4d72e" }
+anemo-tower = { git = "https://github.com/mystenlabs/anemo.git", rev = "845a9b5aab1f8b78fb67c0e8e1998cb2e6a4d72e" }
 
 # core-types from the new sdk for use in gRPC
-sui-sdk-types = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "618b6c8484a2394f73d9b5e21cce0ac228b2cf31", features = [ "hash", "serde" ] }
-sui-crypto = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "618b6c8484a2394f73d9b5e21cce0ac228b2cf31", features = [ "ed25519", "secp256r1", "secp256k1", "passkey", "zklogin" ] }
-sui-rpc = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "618b6c8484a2394f73d9b5e21cce0ac228b2cf31", features = [ "unstable" ] }
+sui-sdk-types = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "e0130f12015041c2ae15cd57443fbee141d789e9", features = [ "hash", "serde" ] }
+sui-crypto = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "e0130f12015041c2ae15cd57443fbee141d789e9", features = [ "ed25519", "secp256r1", "secp256k1", "passkey", "zklogin", "mldsa65" ] }
+sui-rpc = { git = "https://github.com/MystenLabs/sui-rust-sdk.git", rev = "e0130f12015041c2ae15cd57443fbee141d789e9", features = [ "unstable" ] }
 
 ### Workspace Members ###
 anemo-benchmark = { path = "crates/anemo-benchmark" }
@@ -700,14 +776,11 @@ sui-indexer-alt-consistent-store = { path = "crates/sui-indexer-alt-consistent-s
 sui-indexer-alt-framework = { path = "crates/sui-indexer-alt-framework", default-features = false }
 sui-indexer-alt-framework-store-traits = { path = "crates/sui-indexer-alt-framework-store-traits" }
 sui-indexer-alt-graphql = { path = "crates/sui-indexer-alt-graphql" }
-sui-indexer-alt-jsonrpc = { path = "crates/sui-indexer-alt-jsonrpc" }
-sui-indexer-alt-metrics = { path = "crates/sui-indexer-alt-metrics" }
+sui-indexer-alt-metrics = { path = "crates/sui-indexer-alt-metrics", default-features = false }
 sui-indexer-alt-reader = { path = "crates/sui-indexer-alt-reader" }
 sui-indexer-alt-schema = { path = "crates/sui-indexer-alt-schema" }
 sui-indexer-alt-object-store = { path = "crates/sui-indexer-alt-object-store" }
 sui-json = { path = "crates/sui-json" }
-sui-json-rpc = { path = "crates/sui-json-rpc" }
-sui-json-rpc-api = { path = "crates/sui-json-rpc-api" }
 sui-json-rpc-types = { path = "crates/sui-json-rpc-types" }
 sui-keys = { path = "crates/sui-keys" }
 sui-inverted-index = { path = "crates/sui-inverted-index" }
@@ -723,8 +796,6 @@ sui-move-lsp = { path = "crates/sui-move-lsp" }
 sui-name-service = { path = "crates/sui-name-service" }
 sui-network = { path = "crates/sui-network" }
 sui-node = { path = "crates/sui-node" }
-sui-open-rpc = { path = "crates/sui-open-rpc" }
-sui-open-rpc-macros = { path = "crates/sui-open-rpc-macros" }
 sui-package-dump = { path = "crates/sui-package-dump" }
 sui-package-alt = { path = "crates/sui-package-alt" }
 sui-package-management = { path = "crates/sui-package-management" }
@@ -735,10 +806,8 @@ sui-prompt = { path = "crates/sui-prompt" }
 sui-protocol-config = { path = "crates/sui-protocol-config" }
 sui-protocol-config-macros = { path = "crates/sui-protocol-config-macros" }
 sui-proxy = { path = "crates/sui-proxy" }
-sui-replay = { path = "crates/sui-replay" }
 sui-replay-2 = { path = "crates/sui-replay-2" }
 sui-rosetta = { path = "crates/sui-rosetta" }
-sui-rpc-loadgen = { path = "crates/sui-rpc-loadgen" }
 sui-sdk = { path = "crates/sui-sdk" }
 sui-simulator = { path = "crates/sui-simulator" }
 sui-snapshot = { path = "crates/sui-snapshot" }
@@ -754,7 +823,6 @@ sui-test-transaction-builder = { path = "crates/sui-test-transaction-builder" }
 sui-test-validator = { path = "crates/sui-test-validator" }
 sui-tls = { path = "crates/sui-tls" }
 sui-rpc-api = { path = "crates/sui-rpc-api" }
-sui-rpc-cursor = { path = "crates/sui-rpc-cursor" }
 sui-rpc-resolver = { path = "crates/sui-rpc-resolver" }
 sui-rpc-store = { path = "crates/sui-rpc-store" }
 sui-tool = { path = "crates/sui-tool" }

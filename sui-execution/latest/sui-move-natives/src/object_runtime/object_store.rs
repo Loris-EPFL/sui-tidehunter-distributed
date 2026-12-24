@@ -1,12 +1,18 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::object_runtime::{fingerprint::ObjectFingerprint, get_all_uids};
-use move_binary_format::errors::{PartialVMError, PartialVMResult};
-use move_core_types::{annotated_value as A, runtime_value as R, vm_status::StatusCode};
-use move_vm_runtime::execution::values::{GlobalValue, StructRef, Value};
+use crate::object_runtime::{
+    BalancesBefore, TrackedContents, fingerprint::ObjectFingerprint, object_contents,
+};
+use move_binary_format::errors::PartialVMResult;
+use move_binary_format::partial_vm_error;
+use move_core_types::{annotated_value as A, runtime_value as R};
+use move_vm_runtime::{
+    execution::values::{GlobalValue, StructRef, Value},
+    shared::views::{SizeConfig, ValueView},
+};
 use std::{
-    collections::{BTreeMap, btree_map},
+    collections::{BTreeMap, BTreeSet, btree_map},
     sync::Arc,
 };
 use sui_protocol_config::{LimitThresholdCrossed, ProtocolConfig, check_limit_by_meter};
@@ -79,6 +85,8 @@ struct Inner<'a> {
     // cached objects from the resolver. An object might be in this map but not in the store
     // if it's existence was queried, but the value was not used.
     cached_objects: BTreeMap<ObjectID, Option<Object>>,
+    // Total initial abstract size of child values loaded from storage.
+    loaded_child_value_size: u64,
     // whether or not this TX is gas metered
     is_metered: bool,
     // Protocol config used to enforce limits
@@ -87,6 +95,10 @@ struct Inner<'a> {
     metrics: Arc<ExecutionMetrics>,
     // Epoch ID for the current transaction. Used for receiving objects.
     current_epoch_id: EpochId,
+    // Set only when balances are tracked.
+    balances_before: Option<BalancesBefore>,
+    // Set once a test scenario ends a transaction, after which an object can be received again.
+    test_scenario_reset: bool,
 }
 
 // maintains the runtime GlobalValues for child objects and manages the fetching of objects
@@ -113,34 +125,23 @@ pub(crate) enum ObjectResult<V> {
 type LoadedWithMetadataResult<V> = Option<(V, DynamicallyLoadedObjectMetadata)>;
 
 macro_rules! fetch_child_object_unbounded {
-    ($inner:ident, $parent:ident, $child:ident, $parents_root_version:expr, $had_parent_root_version:expr) => {{
+    ($inner:ident, $parent:ident, $child:ident, $parents_root_version:expr) => {{
         let child_opt = $inner
             .resolver
             .read_child_object(&$parent, &$child, $parents_root_version)
-            .map_err(|msg| {
-                PartialVMError::new(StatusCode::STORAGE_ERROR).with_message(format!("{msg}"))
-            })?;
+            .map_err(|msg| partial_vm_error!(STORAGE_ERROR, "{msg}"))?;
         if let Some(object) = child_opt {
-            // if there was no root version, guard against reading a child object. A newly
-            // created parent should not have a child in storage
-            if !$had_parent_root_version {
-                return Err(
-                    PartialVMError::new(StatusCode::STORAGE_ERROR).with_message(format!(
-                        "A new parent {} should not have a child object {}.",
-                        $parent, $child
-                    )),
-                );
-            }
             // guard against bugs in `read_child_object`: if it returns a child object such that
             // C.parent != parent, we raise an invariant violation
             match &object.owner {
                 Owner::ObjectOwner(id) => {
                     if ObjectID::from(*id) != $parent {
-                        return Err(PartialVMError::new(StatusCode::STORAGE_ERROR).with_message(
-                            format!(
-                                "Bad owner for {}. Expected owner {} but found owner {}",
-                                $child, $parent, id
-                            ),
+                        return Err(partial_vm_error!(
+                            STORAGE_ERROR,
+                            "Bad owner for {}. Expected owner {} but found owner {}",
+                            $child,
+                            $parent,
+                            id
                         ));
                     }
                 }
@@ -149,24 +150,23 @@ macro_rules! fetch_child_object_unbounded {
                 | Owner::Shared { .. }
                 | Owner::ConsensusAddressOwner { .. }
                 | Owner::Party { .. } => {
-                    return Err(PartialVMError::new(StatusCode::STORAGE_ERROR).with_message(
-                        format!(
-                            "Bad owner for {}. \
+                    return Err(partial_vm_error!(
+                        STORAGE_ERROR,
+                        "Bad owner for {}. \
                             Expected an id owner {} but found an address, \
                             immutable, or shared owner",
-                            $child, $parent
-                        ),
+                        $child,
+                        $parent
                     ));
                 }
             };
             match &object.data {
                 Data::Package(_) => {
-                    return Err(PartialVMError::new(StatusCode::STORAGE_ERROR).with_message(
-                        format!(
-                            "Mismatched object type for {}. \
+                    return Err(partial_vm_error!(
+                        STORAGE_ERROR,
+                        "Mismatched object type for {}. \
                             Expected a Move object but found a Move package",
-                            $child
-                        ),
+                        $child
                     ));
                 }
                 Data::Move(_) => Some(object),
@@ -178,6 +178,62 @@ macro_rules! fetch_child_object_unbounded {
 }
 
 impl Inner<'_> {
+    /// Returns the contained UIDs, keeping the contents if balances are tracked.
+    fn record_contents(
+        &mut self,
+        id: ObjectID,
+        contents: TrackedContents,
+    ) -> PartialVMResult<BTreeSet<ObjectID>> {
+        match &mut self.balances_before {
+            Some(before) => {
+                let uids = contents.uids.clone();
+                before.record(id, contents)?;
+                Ok(uids)
+            }
+            None => Ok(contents.uids),
+        }
+    }
+
+    /// Records `version` as the root version of `object` and of every UID it contains, failing if
+    /// a contained UID is already recorded in another object.
+    fn record_root_version(
+        &mut self,
+        object: ObjectID,
+        contained_uids: BTreeSet<ObjectID>,
+        version: SequenceNumber,
+    ) -> PartialVMResult<()> {
+        if !contained_uids.contains(&object) {
+            return Err(partial_vm_error!(
+                UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                "Object {object} does not contain its own UID"
+            ));
+        }
+        for id in contained_uids {
+            let prev = self.root_version.insert(id, version);
+            if let Some(prev) = prev
+                && !self.test_scenario_reset
+            {
+                return Err(partial_vm_error!(
+                    UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                    "UID {id} in {object} already has root version {prev}"
+                ));
+            }
+            if id == object {
+                continue;
+            }
+            let prev = self.wrapped_object_containers.insert(id, object);
+            if let Some(prev) = prev
+                && prev != object
+            {
+                return Err(partial_vm_error!(
+                    UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                    "UID {id} found in both {prev} and {object}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn receive_object_from_store(
         &self,
         owner: ObjectID,
@@ -187,21 +243,18 @@ impl Inner<'_> {
         let child_opt = self
             .resolver
             .get_object_received_at_version(&owner, &child, version, self.current_epoch_id)
-            .map_err(|msg| {
-                PartialVMError::new(StatusCode::STORAGE_ERROR).with_message(format!("{msg}"))
-            })?;
+            .map_err(|msg| partial_vm_error!(STORAGE_ERROR, "{msg}"))?;
         let (cache_info, obj_opt) = if let Some(object) = child_opt {
             // guard against bugs in `receive_object_at_version`: if it returns a child object such that
             // C.parent != parent, we raise an invariant violation since that should be checked by
             // `receive_object_at_version`.
             if object.owner != Owner::AddressOwner(owner.into()) {
-                return Err(
-                    PartialVMError::new(StatusCode::STORAGE_ERROR).with_message(format!(
-                        "Bad owner for {child}. \
+                return Err(partial_vm_error!(
+                    STORAGE_ERROR,
+                    "Bad owner for {child}. \
                         Expected owner {owner} but found owner {}",
-                        object.owner
-                    )),
-                );
+                    object.owner
+                ));
             }
             let loaded_metadata = DynamicallyLoadedObjectMetadata {
                 version,
@@ -216,21 +269,19 @@ impl Inner<'_> {
             // should raise an invariant violation since it should be checked by
             // `receive_object_at_version`.
             if object.version() != version {
-                return Err(
-                    PartialVMError::new(StatusCode::STORAGE_ERROR).with_message(format!(
-                        "Bad version for {child}. \
+                return Err(partial_vm_error!(
+                    STORAGE_ERROR,
+                    "Bad version for {child}. \
                         Expected version {version} but found version {}",
-                        object.version()
-                    )),
-                );
+                    object.version()
+                ));
             }
             match object.into_inner().data {
                 Data::Package(_) => {
-                    return Err(PartialVMError::new(StatusCode::STORAGE_ERROR).with_message(
-                        format!(
-                            "Mismatched object type for {child}. \
+                    return Err(partial_vm_error!(
+                        STORAGE_ERROR,
+                        "Mismatched object type for {child}. \
                                 Expected a Move object but found a Move package"
-                        ),
                     ));
                 }
                 Data::Move(mo @ MoveObject { .. }) => (
@@ -252,18 +303,13 @@ impl Inner<'_> {
     ) -> PartialVMResult<CacheMetadata<Option<&MoveObject>>> {
         let cached_objects_count = self.cached_objects.len() as u64;
         let parents_root_version = self.root_version.get(&parent).copied();
-        let had_parent_root_version = parents_root_version.is_some();
-        // if not found, it must be new so it won't have any child objects, thus
-        // we can return SequenceNumber(0) as no child object will be found
-        let parents_root_version = parents_root_version.unwrap_or(SequenceNumber::new());
         let cache_info = if let btree_map::Entry::Vacant(e) = self.cached_objects.entry(child) {
-            let obj_opt = fetch_child_object_unbounded!(
-                self,
-                parent,
-                child,
-                parents_root_version,
-                had_parent_root_version
-            );
+            // A parent without a root version descends from a UID created in this transaction, so
+            // it has no children in storage.
+            let obj_opt = match parents_root_version {
+                Some(v) => fetch_child_object_unbounded!(self, parent, child, v),
+                None => None,
+            };
 
             if let LimitThresholdCrossed::Hard(_, lim) = check_limit_by_meter!(
                 self.is_metered,
@@ -275,15 +321,14 @@ impl Inner<'_> {
                     .limits_metrics
                     .excessive_object_runtime_cached_objects
             ) {
-                return Err(PartialVMError::new(StatusCode::MEMORY_LIMIT_EXCEEDED)
-                    .with_message(format!(
-                        "Object runtime cached objects limit ({} entries) reached",
-                        lim
-                    ))
-                    .with_sub_status(
-                        VMMemoryLimitExceededSubStatusCode::OBJECT_RUNTIME_CACHE_LIMIT_EXCEEDED
-                            as u64,
-                    ));
+                return Err(partial_vm_error!(
+                    MEMORY_LIMIT_EXCEEDED,
+                    "Object runtime cached objects limit ({} entries) reached",
+                    lim
+                )
+                .with_sub_status(
+                    VMMemoryLimitExceededSubStatusCode::OBJECT_RUNTIME_CACHE_LIMIT_EXCEEDED as u64,
+                ));
             };
             let num_bytes_opt = match &obj_opt {
                 Some(obj) => {
@@ -319,6 +364,14 @@ impl Inner<'_> {
     ) -> PartialVMResult<
         ObjectResult<CacheMetadata<(MoveObjectType, GlobalValue, ObjectFingerprint)>>,
     > {
+        let track_balances = self.balances_before.is_some();
+        let size_limit = if self.is_metered {
+            self.protocol_config
+                .object_runtime_max_loaded_child_value_size_as_option()
+        } else {
+            None
+        };
+        let previous_size = self.loaded_child_value_size;
         // retrieve the object from storage if it exists
         let (cache_info, obj_opt) = self.get_or_fetch_object_from_store(parent, child)?;
         let Some(obj) = obj_opt else {
@@ -339,51 +392,81 @@ impl Inner<'_> {
         let obj_contents = obj.contents();
         let v = match Value::simple_deserialize(obj_contents, child_ty_layout) {
             Some(v) => v,
-            None => return Err(
-                PartialVMError::new(StatusCode::FAILED_TO_DESERIALIZE_RESOURCE).with_message(
-                    format!("Failed to deserialize object {child} with type {child_move_type}",),
-                ),
-            ),
+            None => {
+                return Err(partial_vm_error!(
+                    FAILED_TO_DESERIALIZE_RESOURCE,
+                    "Failed to deserialize object {child} with type {child_move_type}",
+                ));
+            }
+        };
+        let loaded_size = if let Some(limit) = size_limit {
+            let size = u64::from(v.abstract_memory_size(&SizeConfig {
+                include_vector_size: true,
+                traverse_references: true,
+            })?);
+            let total = previous_size.saturating_add(size);
+            if total > limit {
+                return Err(partial_vm_error!(
+                    MEMORY_LIMIT_EXCEEDED,
+                    "Object runtime loaded child value size limit ({limit} abstract units) exceeded"
+                )
+                .with_sub_status(
+                    VMMemoryLimitExceededSubStatusCode::OBJECT_RUNTIME_LOADED_VALUE_SIZE_LIMIT_EXCEEDED
+                        as u64,
+                ));
+            }
+            total
+        } else {
+            previous_size
         };
         // save a fingerprint
         let fingerprint =
             ObjectFingerprint::preexisting(&parent, child_move_type, &v).map_err(|e| {
-                PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR).with_message(
-                    format!("Failed to fingerprint value for object {child}. Error: {e}"),
+                partial_vm_error!(
+                    UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                    "Failed to fingerprint value for object {child}. Error: {e}"
                 )
             })?;
         // generate a global value
-        let global_value =
-            match GlobalValue::create(v) {
-                Ok(gv) => gv,
-                Err(e) => {
-                    return Err(PartialVMError::new(StatusCode::STORAGE_ERROR).with_message(
-                        format!("Object {child} did not deserialize to a struct Value. Error: {e}"),
-                    ));
-                }
-            };
+        let global_value = match GlobalValue::create(v) {
+            Ok(gv) => gv,
+            Err(e) => {
+                return Err(partial_vm_error!(
+                    STORAGE_ERROR,
+                    "Object {child} did not deserialize to a struct Value. Error: {e}"
+                ));
+            }
+        };
         // Find all UIDs inside of the value and update the object parent maps
-        let contained_uids =
-            get_all_uids(child_ty_fully_annotated_layout, obj_contents).map_err(|e| {
-                PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
-                    .with_message(format!("Failed to find UIDs. ERROR: {e}"))
-            })?;
+        let contents = walk_object_contents(obj, child_ty_fully_annotated_layout, track_balances)
+            .map_err(|e| {
+            partial_vm_error!(
+                UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                "Failed to find UIDs. ERROR: {e}"
+            )
+        })?;
+        let contained_uids = self.record_contents(child, contents)?;
+        self.loaded_child_value_size = loaded_size;
         let parents_root_version = self.root_version.get(&parent).copied();
         if let Some(v) = parents_root_version {
-            debug_assert!(contained_uids.contains(&child));
-            for id in contained_uids {
-                self.root_version.insert(id, v);
-                if id != child {
-                    let prev = self.wrapped_object_containers.insert(id, child);
-                    debug_assert!(prev.is_none())
-                }
-            }
+            self.record_root_version(child, contained_uids, v)?;
         }
         Ok(ObjectResult::Loaded((
             cache_info,
             (child_move_type.clone(), global_value, fingerprint),
         )))
     }
+}
+
+fn walk_object_contents(
+    obj: &MoveObject,
+    fully_annotated_layout: &A::MoveTypeLayout,
+    track_balances: bool,
+) -> Result<TrackedContents, String> {
+    let Ok(contents) = object_contents(obj, track_balances, || {
+        Ok::<_, std::convert::Infallible>(Some(fully_annotated_layout))
+    });
+    contents
 }
 
 fn deserialize_move_object(
@@ -399,11 +482,10 @@ fn deserialize_move_object(
     let value = match Value::simple_deserialize(obj.contents(), child_ty_layout) {
         Some(v) => v,
         None => {
-            return Err(
-                PartialVMError::new(StatusCode::FAILED_TO_DESERIALIZE_RESOURCE).with_message(
-                    format!("Failed to deserialize object {child_id} with type {child_move_type}",),
-                ),
-            );
+            return Err(partial_vm_error!(
+                FAILED_TO_DESERIALIZE_RESOURCE,
+                "Failed to deserialize object {child_id} with type {child_move_type}",
+            ));
         }
     };
     Ok(ObjectResult::Loaded((child_move_type, value)))
@@ -418,6 +500,7 @@ impl<'a> ChildObjectStore<'a> {
         protocol_config: &'a ProtocolConfig,
         metrics: Arc<ExecutionMetrics>,
         current_epoch_id: EpochId,
+        balances_before: Option<BalancesBefore>,
     ) -> Self {
         Self {
             inner: Inner {
@@ -425,10 +508,13 @@ impl<'a> ChildObjectStore<'a> {
                 root_version,
                 wrapped_object_containers,
                 cached_objects: BTreeMap::new(),
+                loaded_child_value_size: 0,
                 is_metered,
                 protocol_config,
                 metrics,
                 current_epoch_id,
+                balances_before,
+                test_scenario_reset: false,
             },
             store: BTreeMap::new(),
             config_setting_cache: BTreeMap::new(),
@@ -436,28 +522,38 @@ impl<'a> ChildObjectStore<'a> {
         }
     }
 
-    /// When `parent` has a tracked root version, record the same root version for `id`.
-    /// Note that this is not observable at this time, but will be if we either allow for the
-    /// re-creation of derived objects, or if we grant access to the `id: UID` of a dynamic field.
+    /// When `parent` has a tracked root version and `id` does not, record the parent's root version
+    /// for `id`. An existing root version for `id` is kept, since it already bounds the dynamic
+    /// fields of `id`.
     pub(super) fn inherit_root_version_from_parent(
         &mut self,
         parent: ObjectID,
         id: ObjectID,
     ) -> PartialVMResult<()> {
         if let Some(v) = self.inner.root_version.get(&parent).copied() {
-            let prev_v_opt = self.inner.root_version.insert(id, v);
-            if let Some(prev_v) = prev_v_opt
-                && prev_v != v
-            {
-                return Err(
-                    PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
-                        .with_message(format!(
-                            "Root version for {parent} changed from {prev_v} to {v}"
-                        )),
-                );
-            }
+            self.inner.root_version.entry(id).or_insert(v);
         }
         Ok(())
+    }
+
+    /// WARNING! Only for values built from bytes. Recording a UID exempts it from the parent check,
+    /// and its dynamic fields are read at `version`.
+    pub(super) fn record_synthetic_uids_for_arbitrary_values(
+        &mut self,
+        ids: impl IntoIterator<Item = ObjectID>,
+        version: SequenceNumber,
+    ) {
+        for id in ids {
+            self.inner.root_version.entry(id).or_insert(version);
+        }
+    }
+
+    pub(super) fn mark_test_scenario_reset(&mut self) {
+        self.inner.test_scenario_reset = true;
+    }
+
+    pub(super) fn has_root_version(&self, id: &ObjectID) -> bool {
+        self.inner.root_version.contains_key(id)
     }
 
     pub(super) fn receive_object(
@@ -483,20 +579,18 @@ impl<'a> ChildObjectStore<'a> {
                     // Find all UIDs inside of the value and update the object parent maps with the contained
                     // UIDs in the received value. They should all have an upper bound version as the receiving object.
                     // Only do this if we successfully load the object though.
-                    let contained_uids = get_all_uids(child_fully_annotated_layout, obj.contents())
-                        .map_err(|e| {
-                            PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
-                                .with_message(format!(
+                    let track_balances = self.inner.balances_before.is_some();
+                    let contents =
+                        walk_object_contents(&obj, child_fully_annotated_layout, track_balances)
+                            .map_err(|e| {
+                                partial_vm_error!(
+                                    UNKNOWN_INVARIANT_VIOLATION_ERROR,
                                     "Failed to find UIDs for receiving object. ERROR: {e}"
-                                ))
-                        })?;
-                    for id in contained_uids {
-                        self.inner.root_version.insert(id, child_version);
-                        if id != child {
-                            let prev = self.inner.wrapped_object_containers.insert(id, child);
-                            debug_assert!(prev.is_none())
-                        }
-                    }
+                                )
+                            })?;
+                    let contained_uids = self.inner.record_contents(child, contents)?;
+                    self.inner
+                        .record_root_version(child, contained_uids, child_version)?;
                     (ObjectResult::Loaded((cache_info, v)), obj_meta)
                 }
             },
@@ -574,15 +668,15 @@ impl<'a> ChildObjectStore<'a> {
                         .limits_metrics
                         .excessive_object_runtime_store_entries
                 ) {
-                    return Err(PartialVMError::new(StatusCode::MEMORY_LIMIT_EXCEEDED)
-                        .with_message(format!(
-                            "Object runtime store limit ({} entries) reached",
-                            lim
-                        ))
-                        .with_sub_status(
-                            VMMemoryLimitExceededSubStatusCode::OBJECT_RUNTIME_STORE_LIMIT_EXCEEDED
-                                as u64,
-                        ));
+                    return Err(partial_vm_error!(
+                        MEMORY_LIMIT_EXCEEDED,
+                        "Object runtime store limit ({} entries) reached",
+                        lim
+                    )
+                    .with_sub_status(
+                        VMMemoryLimitExceededSubStatusCode::OBJECT_RUNTIME_STORE_LIMIT_EXCEEDED
+                            as u64,
+                    ));
                 };
 
                 debug_assert_eq!(
@@ -632,14 +726,14 @@ impl<'a> ChildObjectStore<'a> {
                 .limits_metrics
                 .excessive_object_runtime_store_entries
         ) {
-            return Err(PartialVMError::new(StatusCode::MEMORY_LIMIT_EXCEEDED)
-                .with_message(format!(
-                    "Object runtime store limit ({} entries) reached",
-                    lim
-                ))
-                .with_sub_status(
-                    VMMemoryLimitExceededSubStatusCode::OBJECT_RUNTIME_STORE_LIMIT_EXCEEDED as u64,
-                ));
+            return Err(partial_vm_error!(
+                MEMORY_LIMIT_EXCEEDED,
+                "Object runtime store limit ({} entries) reached",
+                lim
+            )
+            .with_sub_status(
+                VMMemoryLimitExceededSubStatusCode::OBJECT_RUNTIME_STORE_LIMIT_EXCEEDED as u64,
+            ));
         };
 
         let (mut value, fingerprint) = if let Some(ChildObject {
@@ -647,16 +741,13 @@ impl<'a> ChildObjectStore<'a> {
         }) = self.store.remove(&child)
         {
             if value.exists()? {
-                return Err(
-                    PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
-                        .with_message(
-                            "Duplicate addition of a child object. \
+                return Err(partial_vm_error!(
+                    UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                    "Duplicate addition of a child object. \
                             The previous value cannot be dropped. Indicates possible duplication \
                             of objects as an object was fetched more than once from two different \
                             parents, yet was not removed from one first"
-                                .to_string(),
-                        ),
-                );
+                ));
             }
             (value, fingerprint)
         } else {
@@ -664,11 +755,10 @@ impl<'a> ChildObjectStore<'a> {
             (GlobalValue::empty(), fingerprint)
         };
         if let Err((e, _)) = value.move_to(child_value) {
-            return Err(
-                PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR).with_message(
-                    format!("Unable to set value for child {child}, with error {e}",),
-                ),
-            );
+            return Err(partial_vm_error!(
+                UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                "Unable to set value for child {child}, with error {e}",
+            ));
         }
         let child_object = ChildObject {
             owner: parent,
@@ -695,7 +785,7 @@ impl<'a> ChildObjectStore<'a> {
                 let child_move_type = field_setting_object_type;
                 let inner = &self.inner;
                 let obj_opt =
-                    fetch_child_object_unbounded!(inner, parent, child, SequenceNumber::MAX, true);
+                    fetch_child_object_unbounded!(inner, parent, child, SequenceNumber::MAX);
                 let Some(move_obj) = obj_opt.as_ref().map(|obj| obj.data.try_as_move().unwrap())
                 else {
                     return Ok(ObjectResult::Loaded(None));
@@ -703,12 +793,10 @@ impl<'a> ChildObjectStore<'a> {
                 let Some(value) =
                     Value::simple_deserialize(move_obj.contents(), field_setting_layout)
                 else {
-                    return Err(
-                        PartialVMError::new(StatusCode::FAILED_TO_DESERIALIZE_RESOURCE)
-                            .with_message(format!(
-                            "Failed to deserialize object {child} with type {field_setting_layout}",
-                        )),
-                    );
+                    return Err(partial_vm_error!(
+                        FAILED_TO_DESERIALIZE_RESOURCE,
+                        "Failed to deserialize object {child} with type {field_setting_layout}",
+                    ));
                 };
                 e.insert(ConfigSetting {
                     config: parent,
@@ -722,16 +810,14 @@ impl<'a> ChildObjectStore<'a> {
                     return Ok(ObjectResult::MismatchedType);
                 }
                 if setting.config != parent {
-                    return Err(
-                        PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
-                            .with_message(format!(
-                                "Parent for config setting changed. Potential hash collision?
+                    return Err(partial_vm_error!(
+                        UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                        "Parent for config setting changed. Potential hash collision?
                                 parent: {parent},
                                 child: {child},
                                 setting_value_object_type: {field_setting_object_type},
                                 setting: {setting:#?}"
-                            )),
-                    );
+                    ));
                 }
                 setting
             }
@@ -781,6 +867,10 @@ impl<'a> ChildObjectStore<'a> {
 
     pub(super) fn wrapped_object_containers(&self) -> &BTreeMap<ObjectID, ObjectID> {
         &self.inner.wrapped_object_containers
+    }
+
+    pub(super) fn take_balances_before(&mut self) -> Option<BalancesBefore> {
+        self.inner.balances_before.take()
     }
 
     // retrieve the effects for the child objects

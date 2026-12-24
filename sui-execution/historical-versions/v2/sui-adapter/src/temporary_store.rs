@@ -564,6 +564,10 @@ impl<'backing> TemporaryStore<'backing> {
                 self.execution_results.written_objects.len(),
                 self.execution_results.modified_objects.len(),
                 self.input_objects.len(),
+                0,
+                0,
+                &[],
+                false,
             )
         } else {
             let num_deletes = self.execution_results.deleted_object_ids.len()
@@ -754,7 +758,7 @@ impl TemporaryStore<'_> {
                         Failed to load object {to_authenticate:?}. \n\
                         If it cannot be loaded, \
                         we would expect it to be in the wrapped object map: {:?}",
-                        &self.wrapped_object_containers
+                        self.wrapped_object_containers
                     )
                 };
                 match &old_obj.owner {

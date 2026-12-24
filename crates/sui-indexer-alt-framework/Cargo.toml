@@ -59,6 +59,7 @@ wiremock.workspace = true
 dashmap.workspace = true
 
 sui-indexer-alt-framework-store-traits = { workspace = true, features = ["testing"] }
+sui-indexer-alt-object-store.workspace = true
 sui-synthetic-ingestion.workspace = true
 
 [features]
@@ -66,6 +67,7 @@ default = ["cluster"]
 cluster = ["dep:tracing-subscriber", "postgres"]
 postgres = [
     "dep:sui-pg-db",
+    "sui-indexer-alt-metrics/postgres",
     "dep:diesel",
     "dep:diesel-async",
     "dep:diesel_migrations",

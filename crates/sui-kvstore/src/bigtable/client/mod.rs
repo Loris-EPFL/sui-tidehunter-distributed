@@ -5,12 +5,18 @@ mod auth_channel;
 pub mod bitmap_query;
 mod channel_pool;
 mod flow_control;
+#[cfg(test)]
+mod raw_h2_server;
+mod read_rows_retry;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::ops::Bound;
 use std::ops::Range;
+use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -20,17 +26,21 @@ use anyhow::bail;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
+use futures::TryStreamExt;
+use futures::stream::BoxStream;
 use gcp_auth::TokenProvider;
 use prometheus::Registry;
 use sui_futures::task::TaskGuard;
 use sui_inverted_index::ScanDirection;
 use sui_types::base_types::EpochId;
 use sui_types::base_types::ObjectID;
+use sui_types::base_types::SequenceNumber;
 use sui_types::base_types::TransactionDigest;
 use sui_types::digests::CheckpointDigest;
 use sui_types::messages_checkpoint::CheckpointSequenceNumber;
 use sui_types::object::Object;
 use sui_types::storage::ObjectKey;
+use sui_types::storage::PackagePublishKey;
 use tonic::Code;
 use tonic::transport::Certificate;
 use tonic::transport::Channel;
@@ -38,19 +48,26 @@ use tonic::transport::ClientTlsConfig;
 
 use auth_channel::AuthChannel;
 use auth_channel::bigtable_features_header;
+pub use channel_pool::ChannelHealthConfig;
 use channel_pool::ChannelPool;
 use channel_pool::ChannelPrimer;
 pub use channel_pool::PoolConfig;
+use channel_pool::is_quarantine_cancellation;
 use flow_control::BatchWriteFlowController;
+use flow_control::WriteAdmission;
 use flow_control::is_overload_error;
+pub use read_rows_retry::ReadRowsRetryConfig;
+use read_rows_retry::ResumableReadRows;
 
 use crate::CheckpointData;
 use crate::EpochData;
 use crate::KeyValueStoreReader;
 use crate::PackageData;
 use crate::ProtocolConfigData;
+use crate::ProtocolConfigV2Data;
 use crate::TransactionData;
 use crate::TransactionEventsData;
+use crate::TxCheckpointPosition;
 use crate::TxSeqDigestData;
 use crate::WatermarkV0;
 use crate::WatermarkV1;
@@ -64,6 +81,7 @@ use crate::bigtable::proto::bigtable::v2::RequestStats;
 use crate::bigtable::proto::bigtable::v2::RowFilter;
 use crate::bigtable::proto::bigtable::v2::RowRange;
 use crate::bigtable::proto::bigtable::v2::RowSet;
+use crate::bigtable::proto::bigtable::v2::TimestampRange;
 use crate::bigtable::proto::bigtable::v2::ValueRange;
 use crate::bigtable::proto::bigtable::v2::bigtable_client::BigtableClient as BigtableInternalClient;
 use crate::bigtable::proto::bigtable::v2::mutate_rows_request::Entry;
@@ -72,11 +90,17 @@ use crate::bigtable::proto::bigtable::v2::mutation::SetCell;
 use crate::bigtable::proto::bigtable::v2::read_rows_response::cell_chunk::RowStatus;
 use crate::bigtable::proto::bigtable::v2::request_stats::StatsView;
 use crate::bigtable::proto::bigtable::v2::row_filter::Chain;
+use crate::bigtable::proto::bigtable::v2::row_filter::Condition;
 use crate::bigtable::proto::bigtable::v2::row_filter::Filter;
+use crate::bigtable::proto::bigtable::v2::row_filter::Interleave;
 use crate::bigtable::proto::bigtable::v2::row_range::EndKey;
 use crate::bigtable::proto::bigtable::v2::row_range::StartKey;
 use crate::bigtable::proto::bigtable::v2::value_range;
+use crate::object_status::ObjectStatus;
 use crate::tables;
+use crate::tables::objects::ObjectRow;
+use crate::tables::objects::ObjectVersionRow;
+use crate::tables::objects_v2::ObjectsV2Row;
 use crate::tables::tx_seq_digest;
 
 const DEFAULT_MAX_DECODING_MESSAGE_SIZE: usize = 32 * 1024 * 1024;
@@ -93,6 +117,9 @@ const DEFAULT_CHANNEL_TIMEOUT: Duration = Duration::from_secs(60);
 /// keeps comfortable headroom. This is a backend-owned invariant, not a
 /// user-tunable knob.
 pub(crate) const MAX_TX_DIGESTS_PER_REQUEST: usize = 10_000;
+
+/// A row read with the timestamp, in microseconds, of its newest cell.
+type TimestampedRow = (Bytes, Vec<(Bytes, Bytes)>, i64);
 
 /// Inclusive checkpoints that produced the records in an emitted batch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,7 +152,7 @@ impl CheckpointSpan {
         self.include(other.checkpoint_hi_inclusive);
     }
 
-    fn lower_bound(self) -> u64 {
+    pub(crate) fn lower_bound(self) -> u64 {
         self.checkpoint_lo_inclusive
     }
 }
@@ -172,17 +199,27 @@ impl ChannelPrimer for BigtablePrimer {
             Ok(())
         })
     }
+
+    fn fetch_credentials<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(token_provider) = &self.token_provider {
+                token_provider.token(&[self.policy.as_str()]).await?;
+            }
+            Ok(())
+        })
+    }
 }
 
 #[derive(Clone)]
 pub struct BigTableClient {
     table_prefix: String,
     client: BigtableInternalClient<AuthChannel<ChannelPool>>,
-    batch_write_flow_control: BatchWriteFlowControl,
+    batch_write_flow_control: Arc<Mutex<BatchWriteFlowControl>>,
     client_name: String,
     metrics: Option<Arc<KvMetrics>>,
     flow_controller: Option<Arc<BatchWriteFlowController>>,
     app_profile_id: Option<String>,
+    read_rows_retry: ReadRowsRetryConfig,
 }
 
 impl BigTableClient {
@@ -201,6 +238,21 @@ impl BigTableClient {
         let endpoint = Channel::from_shared(format!("http://{host}"))?;
         let pool =
             ChannelPool::new_connected(endpoint, PoolConfig::singleton(), None, None).await?;
+        Ok(Self::for_local_pool(
+            pool,
+            &instance_id,
+            client_name,
+            batch_write_flow_control,
+        ))
+    }
+
+    /// Client over a connected pool, addressing tables of an emulator-style instance.
+    fn for_local_pool(
+        pool: ChannelPool,
+        instance_id: &str,
+        client_name: &str,
+        batch_write_flow_control: bool,
+    ) -> Self {
         let auth_channel = AuthChannel::new(
             pool,
             "https://www.googleapis.com/auth/bigtable.data".to_string(),
@@ -210,15 +262,16 @@ impl BigTableClient {
         let client_name = client_name.to_string();
         let flow_controller = batch_write_flow_control
             .then(|| BatchWriteFlowController::new(client_name.clone(), None));
-        Ok(Self {
+        Self {
             table_prefix: format!("projects/emulator/instances/{}/tables/", instance_id),
             client: BigtableInternalClient::new(auth_channel),
-            batch_write_flow_control: BatchWriteFlowControl::Disabled,
+            batch_write_flow_control: Arc::new(Mutex::new(BatchWriteFlowControl::Disabled)),
             client_name,
             metrics: None,
             flow_controller,
             app_profile_id: None,
-        })
+            read_rows_retry: ReadRowsRetryConfig::default(),
+        }
     }
 
     pub async fn new_remote(
@@ -310,19 +363,43 @@ impl BigTableClient {
         Ok(Self {
             table_prefix,
             client,
-            batch_write_flow_control: BatchWriteFlowControl::Disabled,
+            batch_write_flow_control: Arc::new(Mutex::new(BatchWriteFlowControl::Disabled)),
             client_name,
             metrics,
             flow_controller,
             app_profile_id,
+            read_rows_retry: ReadRowsRetryConfig::default(),
         })
+    }
+
+    /// Override the gap timeout and attempt budget of ReadRows calls.
+    pub fn with_read_rows_retry(mut self, config: ReadRowsRetryConfig) -> Self {
+        self.read_rows_retry = config;
+        self
     }
 
     pub(crate) fn with_backfill_through(mut self, checkpoint: u64) -> Self {
         if self.flow_controller.is_some() {
-            self.batch_write_flow_control = BatchWriteFlowControl::BackfillThrough(checkpoint);
+            self.batch_write_flow_control = Arc::new(Mutex::new(
+                BatchWriteFlowControl::BackfillThrough(checkpoint),
+            ));
         }
         self
+    }
+
+    /// Update the backfill checkpoint cutoff across this client and all clones sharing its
+    /// flow-control policy. Passing `None` disables flow control for all checkpoints.
+    pub(crate) fn set_backfill_through(&self, checkpoint: Option<u64>) {
+        if self.flow_controller.is_none() {
+            return;
+        }
+        *self
+            .batch_write_flow_control
+            .lock()
+            .expect("batch write flow-control policy mutex poisoned") = match checkpoint {
+            Some(boundary) => BatchWriteFlowControl::BackfillThrough(boundary),
+            None => BatchWriteFlowControl::Disabled,
+        };
     }
 
     /// Fetch transactions with an optional column filter for partial reads.
@@ -397,8 +474,8 @@ impl BigTableClient {
         match self
             .range_scan(
                 tables::epochs::NAME,
-                None,
-                Some(upper_limit),
+                Bound::Unbounded,
+                Bound::Included(upper_limit),
                 1,
                 true,
                 filter,
@@ -460,8 +537,8 @@ impl BigTableClient {
         let rows = self
             .range_scan_stream(
                 tables::checkpoints::NAME,
-                Some(Bytes::from(start_key)),
-                Some(Bytes::from(end_key)),
+                Bound::Included(Bytes::from(start_key)),
+                Bound::Included(Bytes::from(end_key)),
                 rows_limit,
                 !direction.is_ascending(),
                 filter,
@@ -700,6 +777,39 @@ impl BigTableClient {
         Ok(None)
     }
 
+    /// Read the v1 watermark row of every pipeline in `pipelines` with one batched read,
+    /// keyed by pipeline name. Pipelines whose row is missing or lacks the v1 schema are
+    /// absent from the map. Hidden rows (`checkpoint_hi_inclusive == None` or below
+    /// `reader_lo`) are returned as-is so callers decide how to treat them.
+    pub async fn get_pipeline_watermarks(
+        &mut self,
+        pipelines: &[&str],
+    ) -> Result<HashMap<String, WatermarkV1>> {
+        if pipelines.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let pipeline_by_key: HashMap<Vec<u8>, &str> = pipelines
+            .iter()
+            .map(|name| (tables::watermarks::encode_key(name), *name))
+            .collect();
+        let keys: Vec<Vec<u8>> = pipeline_by_key.keys().cloned().collect();
+
+        let rows = self.multi_get(tables::watermarks::NAME, keys, None).await?;
+
+        let mut watermarks = HashMap::with_capacity(rows.len());
+        for (key, row) in rows {
+            let Some(pipeline) = pipeline_by_key.get(&key[..]) else {
+                continue;
+            };
+            if let Some(watermark) = tables::watermarks::decode_v1(&row)? {
+                watermarks.insert(pipeline.to_string(), watermark);
+            }
+        }
+
+        Ok(watermarks)
+    }
+
     /// Write pre-built entries to BigTable.
     ///
     /// On partial failure (some entries succeed, some fail), returns a `PartialWriteError`
@@ -715,7 +825,11 @@ impl BigTableClient {
         if entries.is_empty() {
             return Ok(());
         }
-        let flow_controller = match self.batch_write_flow_control {
+        let policy = *self
+            .batch_write_flow_control
+            .lock()
+            .expect("batch write flow-control policy mutex poisoned");
+        let flow_controller = match policy {
             BatchWriteFlowControl::BackfillThrough(boundary)
                 if checkpoints.lower_bound() <= boundary =>
             {
@@ -741,9 +855,7 @@ impl BigTableClient {
         let mut response = match self.client.clone().mutate_rows(request).await {
             Ok(response) => response.into_inner(),
             Err(status) => {
-                if let Some(write_admission) = write_admission {
-                    write_admission.fail(status.code());
-                }
+                report_write_failure(write_admission, &status);
                 return Err(status.into());
             }
         };
@@ -779,9 +891,7 @@ impl BigTableClient {
                 }
                 Ok(None) => break,
                 Err(status) => {
-                    if let Some(write_admission) = write_admission {
-                        write_admission.fail(status.code());
-                    }
+                    report_write_failure(write_admission, &status);
                     return Err(status.into());
                 }
             }
@@ -822,11 +932,29 @@ impl BigTableClient {
 
     /// Streaming variant of `read_rows`. Returns rows as they arrive from the
     /// underlying gRPC stream rather than collecting into a Vec.
+    ///
+    /// Each attempt is bounded by the client's [`ReadRowsRetryConfig`] gap timeout
+    /// (except the final attempt). An attempt that times out, is cancelled by a channel
+    /// quarantine, fails with `Unavailable`, is refused by a GOAWAY from BigTable, is cut off by
+    /// its connection failing, or is never sent because its connection closed is retried on
+    /// another channel, resuming after the last row this stream yielded.
     pub async fn read_rows_stream(
+        &mut self,
+        request: ReadRowsRequest,
+        table_name: &str,
+    ) -> Result<impl futures::Stream<Item = Result<(Bytes, Vec<(Bytes, Bytes)>)>> + use<>> {
+        Ok(self
+            .timestamped_read_rows_stream(request, table_name)
+            .await?
+            .map_ok(|(key, cells, _)| (key, cells)))
+    }
+
+    /// [`Self::read_rows_stream`], with each row's newest cell timestamp.
+    async fn timestamped_read_rows_stream(
         &mut self,
         mut request: ReadRowsRequest,
         table_name: &str,
-    ) -> Result<impl futures::Stream<Item = Result<(Bytes, Vec<(Bytes, Bytes)>)>> + use<>> {
+    ) -> Result<impl futures::Stream<Item = Result<TimestampedRow>> + use<>> {
         if let Some(ref app_profile_id) = self.app_profile_id {
             request.app_profile_id = app_profile_id.clone();
         }
@@ -837,10 +965,15 @@ impl BigTableClient {
                 .with_label_values(&labels)
                 .inc();
         }
-        let response = self.client.clone().read_rows(request).await?.into_inner();
-        let metrics = self.metrics.clone();
-        let client_name = self.client_name.clone();
-        let table_name = table_name.to_owned();
+        let mut read = ResumableReadRows::new(
+            self.client.clone(),
+            request,
+            self.read_rows_retry,
+            self.metrics.clone(),
+            self.client_name.clone(),
+            table_name.to_owned(),
+        );
+        let response = read.open().await?;
 
         Ok(async_stream::try_stream! {
             // Zero-copy accumulator for cell values. BigTable streams cell data
@@ -886,53 +1019,70 @@ impl BigTableClient {
             }
 
             let mut response = response;
-            let mut row_key: Option<Bytes> = None;
-            let mut row = vec![];
-            let mut cell_value = CellValue::Empty;
-            let mut cell_name: Option<Bytes> = None;
-            let mut timestamp = 0i64;
+            // Each pass reads one attempt. A failed attempt is replaced by one that resumes
+            // after the last yielded row, discarding any partially assembled row.
+            while let Some(mut attempt) = response.take() {
+                let mut row_key: Option<Bytes> = None;
+                let mut row = vec![];
+                let mut cell_value = CellValue::Empty;
+                let mut cell_name: Option<Bytes> = None;
+                let mut timestamp = 0i64;
+                let mut row_timestamp = 0i64;
 
-            while let Some(message) = response.message().await? {
-                if let Some(ref metrics) = metrics {
-                    report_bt_stats_inner(metrics, &client_name, &table_name, &message.request_stats);
-                }
-                for chunk in message.chunks.into_iter() {
-                    if !chunk.row_key.is_empty() {
-                        row_key = Some(chunk.row_key);
-                    }
-                    match chunk.qualifier {
-                        Some(qualifier) => {
-                            if let Some(name) = cell_name.take() {
-                                row.push((name, cell_value.into_bytes()));
-                                cell_value = CellValue::Empty;
-                            }
-                            cell_name = Some(Bytes::from(qualifier));
-                            timestamp = chunk.timestamp_micros;
-                            cell_value.extend(chunk.value);
+                let failure = loop {
+                    let message = match read.next_message(&mut attempt).await {
+                        Ok(Some(message)) => message,
+                        Ok(None) => break None,
+                        Err(failure) => break Some(failure),
+                    };
+                    read.report_stats(&message.request_stats);
+                    for chunk in message.chunks.into_iter() {
+                        if !chunk.row_key.is_empty() {
+                            row_key = Some(chunk.row_key);
                         }
-                        None => {
-                            if chunk.timestamp_micros == 0 {
-                                cell_value.extend(chunk.value);
-                            } else if chunk.timestamp_micros >= timestamp {
+                        match chunk.qualifier {
+                            Some(qualifier) => {
+                                if let Some(name) = cell_name.take() {
+                                    row.push((name, cell_value.into_bytes()));
+                                    row_timestamp = row_timestamp.max(timestamp);
+                                    cell_value = CellValue::Empty;
+                                }
+                                cell_name = Some(Bytes::from(qualifier));
                                 timestamp = chunk.timestamp_micros;
-                                cell_value.replace(chunk.value);
+                                cell_value.extend(chunk.value);
+                            }
+                            None => {
+                                if chunk.timestamp_micros == 0 {
+                                    cell_value.extend(chunk.value);
+                                } else if chunk.timestamp_micros >= timestamp {
+                                    timestamp = chunk.timestamp_micros;
+                                    cell_value.replace(chunk.value);
+                                }
                             }
                         }
-                    }
-                    if chunk.row_status.is_some() {
-                        if let Some(RowStatus::CommitRow(_)) = chunk.row_status {
-                            if let Some(name) = cell_name.take() {
-                                row.push((name, cell_value.into_bytes()));
+                        if chunk.row_status.is_some() {
+                            if let Some(RowStatus::CommitRow(_)) = chunk.row_status {
+                                if let Some(name) = cell_name.take() {
+                                    row.push((name, cell_value.into_bytes()));
+                                    row_timestamp = row_timestamp.max(timestamp);
+                                }
+                                if let Some(key) = row_key.take() {
+                                    read.record_delivered(&key);
+                                    yield (key, std::mem::take(&mut row), row_timestamp);
+                                }
                             }
-                            if let Some(key) = row_key.take() {
-                                yield (key, std::mem::take(&mut row));
-                            }
+                            row_key = None;
+                            row = vec![];
+                            cell_value = CellValue::Empty;
+                            cell_name = None;
+                            row_timestamp = 0;
                         }
-                        row_key = None;
-                        row = vec![];
-                        cell_value = CellValue::Empty;
-                        cell_name = None;
                     }
+                };
+                // Drop the failed attempt's stream before starting the next attempt.
+                drop(attempt);
+                if let Some(failure) = failure {
+                    response = read.resume(failure).await?;
                 }
             }
         })
@@ -1046,6 +1196,83 @@ impl BigTableClient {
             filter: Some(Filter::ColumnQualifierRegexFilter(pattern.into())),
         }
     }
+
+    /// A `RowFilter` that keeps every cell but empties its value, for reads that need only row
+    /// keys. A filter that dropped the cells instead would drop the rows with them: Bigtable
+    /// leaves a row with no cells out of the response.
+    fn keys_only_filter() -> RowFilter {
+        RowFilter {
+            filter: Some(Filter::StripValueTransformer(true)),
+        }
+    }
+
+    /// Keeps the `objects` columns, emptying the values of live-object cells only, so live rows
+    /// come back as keys and tombstone rows whole.
+    fn object_contents_stripped_filter() -> RowFilter {
+        let live_keys = RowFilter {
+            filter: Some(Filter::Chain(Chain {
+                filters: vec![
+                    Self::column_filter(&[tables::objects::col::OBJECT]),
+                    Self::keys_only_filter(),
+                ],
+            })),
+        };
+        let tombstones = Self::column_filter(&[
+            tables::objects::col::STATUS,
+            tables::objects::col::TRANSACTION,
+        ]);
+        RowFilter {
+            filter: Some(Filter::Interleave(Interleave {
+                filters: vec![live_keys, tombstones],
+            })),
+        }
+    }
+
+    /// Stream up to `limit` versions of `object_id` whose version is in `versions`, live or
+    /// removed, in ascending version order or descending if `descending`, each with its row: the
+    /// object, or how it was removed. Without `with_contents`, live rows are read as keys alone
+    /// and list no object. Deletions and wraps are only recorded where the alpha
+    /// [`crate::OBJECT_TOMBSTONES_PIPELINE`] has run.
+    pub async fn object_versions_stream(
+        &mut self,
+        object_id: ObjectID,
+        versions: RangeInclusive<SequenceNumber>,
+        limit: usize,
+        descending: bool,
+        with_contents: bool,
+    ) -> Result<BoxStream<'static, Result<(SequenceNumber, ObjectVersionRow)>>> {
+        // A zero `rows_limit` means no limit to BigTable, so an empty scan is answered locally.
+        if versions.is_empty() || limit == 0 {
+            return Ok(futures::stream::empty().boxed());
+        }
+        let rows_limit = i64::try_from(limit).context("object versions limit exceeds i64")?;
+        let start_key = Bytes::from(Self::raw_object_key(&ObjectKey(
+            object_id,
+            *versions.start(),
+        )));
+        let end_key = Bytes::from(Self::raw_object_key(&ObjectKey(object_id, *versions.end())));
+        let filter = (!with_contents).then(Self::object_contents_stripped_filter);
+        let rows = self
+            .range_scan_stream(
+                tables::objects::NAME,
+                Bound::Included(start_key),
+                Bound::Included(end_key),
+                rows_limit,
+                descending,
+                filter,
+            )
+            .await?;
+        Ok(rows
+            .map(move |row| {
+                let (row_key, row) = row?;
+                let version = tables::objects::decode_key(&row_key)?.1;
+                Ok((
+                    version,
+                    tables::objects::decode_version_row(&row, with_contents)?,
+                ))
+            })
+            .boxed())
+    }
 }
 
 struct ActivePollWait {
@@ -1072,10 +1299,12 @@ impl ActivePollWait {
     }
 }
 
+#[cfg(test)]
 type MultiGetRowStream = futures::stream::BoxStream<'static, Result<(Bytes, Vec<(Bytes, Bytes)>)>>;
 
-struct MultiGetStreamPollWait {
-    inner: MultiGetRowStream,
+/// A multi-get's rows, each recording into `metrics` how long its consumer waited on the backend.
+struct MultiGetStreamPollWait<Row = (Bytes, Vec<(Bytes, Bytes)>)> {
+    inner: futures::stream::BoxStream<'static, Result<Row>>,
     active_poll_wait: ActivePollWait,
     metrics: Arc<KvMetrics>,
     client_name: String,
@@ -1085,9 +1314,9 @@ struct MultiGetStreamPollWait {
     finished: bool,
 }
 
-impl MultiGetStreamPollWait {
+impl<Row> MultiGetStreamPollWait<Row> {
     fn new(
-        inner: MultiGetRowStream,
+        inner: futures::stream::BoxStream<'static, Result<Row>>,
         open_wait: Duration,
         metrics: Arc<KvMetrics>,
         client_name: String,
@@ -1107,8 +1336,8 @@ impl MultiGetStreamPollWait {
     }
 }
 
-impl futures::Stream for MultiGetStreamPollWait {
-    type Item = Result<(Bytes, Vec<(Bytes, Bytes)>)>;
+impl<Row> futures::Stream for MultiGetStreamPollWait<Row> {
+    type Item = Result<Row>;
 
     fn poll_next(
         self: Pin<&mut Self>,
@@ -1156,15 +1385,29 @@ impl futures::Stream for MultiGetStreamPollWait {
 impl BigTableClient {
     /// Streaming variant of `multi_get`. Rows arrive on the stream as soon as
     /// BigTable writes them on the wire, so downstream stages in a pipeline
-    /// can start work before the full batch completes. Emits rows in arrival
-    /// order, which is not necessarily key order — callers that need stable
-    /// ordering should sort at the end.
+    /// can start work before the full batch completes. Emits rows in the order
+    /// BigTable returns them, which is row-key order rather than the order of
+    /// `keys` — callers that need request order should reorder at the end.
     pub async fn multi_get_stream(
         &mut self,
         table_name: &str,
         keys: Vec<Vec<u8>>,
         filter: Option<RowFilter>,
     ) -> Result<futures::stream::BoxStream<'static, Result<(Bytes, Vec<(Bytes, Bytes)>)>>> {
+        Ok(self
+            .timestamped_multi_get_stream(table_name, keys, filter)
+            .await?
+            .map_ok(|(key, cells, _)| (key, cells))
+            .boxed())
+    }
+
+    /// [`Self::multi_get_stream`], with each row's newest cell timestamp.
+    async fn timestamped_multi_get_stream(
+        &mut self,
+        table_name: &str,
+        keys: Vec<Vec<u8>>,
+        filter: Option<RowFilter>,
+    ) -> Result<futures::stream::BoxStream<'static, Result<TimestampedRow>>> {
         // See `multi_get_internal`: an empty key set would be read as a
         // full-table scan, so emit an empty stream instead of building a
         // request.
@@ -1175,7 +1418,9 @@ impl BigTableClient {
         let request = self.build_multi_get_request(table_name, keys, filter);
         if let Some(metrics) = self.metrics.clone() {
             let open_started_at = Instant::now();
-            let stream = self.read_rows_stream(request, table_name).await?;
+            let stream = self
+                .timestamped_read_rows_stream(request, table_name)
+                .await?;
             let open_wait = open_started_at.elapsed();
             return Ok(MultiGetStreamPollWait::new(
                 stream.boxed(),
@@ -1188,18 +1433,20 @@ impl BigTableClient {
             .boxed());
         }
 
-        let stream = self.read_rows_stream(request, table_name).await?;
+        let stream = self
+            .timestamped_read_rows_stream(request, table_name)
+            .await?;
         Ok(stream.boxed())
     }
 
-    /// Scan a range of rows with optional start/end keys, limit, and direction.
-    /// Applies `CellsPerColumnLimitFilter(1)` like `multi_get_internal`.
+    /// Scan a range of rows between start/end keys, each included, excluded, or open, with a
+    /// limit and direction. Applies `CellsPerColumnLimitFilter(1)` like `multi_get_internal`.
     /// An optional column filter can be provided to restrict which columns are fetched.
     pub(crate) async fn range_scan(
         &mut self,
         table_name: &str,
-        start_key: Option<Bytes>,
-        end_key: Option<Bytes>,
+        start_key: Bound<Bytes>,
+        end_key: Bound<Bytes>,
         limit: i64,
         reversed: bool,
         filter: Option<RowFilter>,
@@ -1235,40 +1482,16 @@ impl BigTableClient {
     async fn range_scan_internal(
         &mut self,
         table_name: &str,
-        start_key: Option<Bytes>,
-        end_key: Option<Bytes>,
+        start_key: Bound<Bytes>,
+        end_key: Bound<Bytes>,
         limit: i64,
         reversed: bool,
         filter: Option<RowFilter>,
     ) -> Result<Vec<(Bytes, Vec<(Bytes, Bytes)>)>> {
-        let range = RowRange {
-            start_key: start_key.map(StartKey::StartKeyClosed),
-            end_key: end_key.map(EndKey::EndKeyClosed),
-        };
-        let version_filter = RowFilter {
-            filter: Some(Filter::CellsPerColumnLimitFilter(1)),
-        };
-        let filter = Some(match filter {
-            Some(filter) => RowFilter {
-                filter: Some(Filter::Chain(Chain {
-                    filters: vec![filter, version_filter],
-                })),
-            },
-            None => version_filter,
-        });
-        let request = ReadRowsRequest {
-            table_name: format!("{}{}", self.table_prefix, table_name),
-            rows_limit: limit,
-            rows: Some(RowSet {
-                row_keys: vec![],
-                row_ranges: vec![range],
-            }),
-            filter,
-            reversed,
-            request_stats_view: 2,
-            ..ReadRowsRequest::default()
-        };
-        self.read_rows(request, table_name).await
+        self.range_scan_stream(table_name, start_key, end_key, limit, reversed, filter)
+            .await?
+            .try_collect()
+            .await
     }
 
     /// Streaming variant of `range_scan`. Returns rows as they arrive from the
@@ -1276,16 +1499,28 @@ impl BigTableClient {
     async fn range_scan_stream(
         &mut self,
         table_name: &str,
-        start_key: Option<Bytes>,
-        end_key: Option<Bytes>,
+        start_key: Bound<Bytes>,
+        end_key: Bound<Bytes>,
         limit: i64,
         reversed: bool,
         filter: Option<RowFilter>,
     ) -> Result<impl futures::Stream<Item = Result<(Bytes, Vec<(Bytes, Bytes)>)>> + use<>> {
-        let range = RowRange {
-            start_key: start_key.map(StartKey::StartKeyClosed),
-            end_key: end_key.map(EndKey::EndKeyClosed),
-        };
+        let request =
+            self.range_scan_request(table_name, start_key, end_key, limit, reversed, filter);
+        self.read_rows_stream(request, table_name).await
+    }
+
+    /// The request of a [`Self::range_scan_stream`].
+    fn range_scan_request(
+        &self,
+        table_name: &str,
+        start_key: Bound<Bytes>,
+        end_key: Bound<Bytes>,
+        limit: i64,
+        reversed: bool,
+        filter: Option<RowFilter>,
+    ) -> ReadRowsRequest {
+        let range = row_range(start_key, end_key);
         let version_filter = RowFilter {
             filter: Some(Filter::CellsPerColumnLimitFilter(1)),
         };
@@ -1297,7 +1532,7 @@ impl BigTableClient {
             },
             None => version_filter,
         });
-        let request = ReadRowsRequest {
+        ReadRowsRequest {
             table_name: format!("{}{}", self.table_prefix, table_name),
             rows_limit: limit,
             rows: Some(RowSet {
@@ -1308,8 +1543,7 @@ impl BigTableClient {
             reversed,
             request_stats_view: 2,
             ..ReadRowsRequest::default()
-        };
-        self.read_rows_stream(request, table_name).await
+        }
     }
 
     /// Resolve tx_sequence_numbers to tx digest mapping rows
@@ -1352,6 +1586,35 @@ impl BigTableClient {
             .iter()
             .map(|s| by_seq.get(s).copied())
             .collect())
+    }
+
+    /// Resolve one tx_sequence_number to its checkpoint and offset within
+    /// that checkpoint, reading only the `tx_offset` and checkpoint-number
+    /// columns of `tx_seq_digest`. `None` when the transaction has no row
+    /// (e.g. not yet indexed).
+    pub async fn resolve_tx_checkpoint_position(
+        &mut self,
+        tx_sequence_number: u64,
+    ) -> Result<Option<TxCheckpointPosition>> {
+        let filter = Some(Self::column_filter(&[
+            tx_seq_digest::col::TX_OFFSET,
+            tx_seq_digest::col::CHECKPOINT_NUMBER,
+        ]));
+        let rows = self
+            .multi_get(
+                tx_seq_digest::NAME,
+                vec![tx_seq_digest::encode_key(tx_sequence_number)],
+                filter,
+            )
+            .await?;
+        let Some((_, cells)) = rows.first() else {
+            return Ok(None);
+        };
+        let (tx_offset, checkpoint_number) = tx_seq_digest::decode_checkpoint_position(cells)?;
+        Ok(Some(TxCheckpointPosition {
+            checkpoint_number,
+            tx_offset,
+        }))
     }
 
     /// Streaming variant of `resolve_tx_digests`. Emits each resolved row as
@@ -1449,29 +1712,11 @@ impl BigTableClient {
         .boxed())
     }
 
-    /// Resolve tx_sequence_numbers to their containing checkpoint numbers.
-    /// Reads only the checkpoint-number column from `tx_seq_digest`.
-    pub async fn resolve_tx_checkpoints(
-        &mut self,
-        tx_sequence_numbers: &[u64],
-    ) -> Result<Vec<(u64, CheckpointSequenceNumber)>> {
-        if tx_sequence_numbers.is_empty() {
-            return Ok(Vec::new());
-        }
-        let rows = self
-            .resolve_tx_checkpoints_stream(tx_sequence_numbers.to_vec())
-            .await?;
-        futures::pin_mut!(rows);
-        let mut result = Vec::with_capacity(tx_sequence_numbers.len());
-        while let Some(row) = rows.next().await {
-            result.push(row?);
-        }
-        Ok(result)
-    }
-
-    /// Streaming variant of `resolve_tx_checkpoints`. Yields
-    /// `(tx_sequence_number, checkpoint_number)` per row as it arrives (arrival
-    /// order, not key order — callers needing a stable order must reorder).
+    /// Resolve tx_sequence_numbers to their containing checkpoint numbers, reading only the
+    /// checkpoint-number column from `tx_seq_digest`. Yields
+    /// `(tx_sequence_number, checkpoint_number)` per row as it arrives (row-key
+    /// order, not the order of `tx_sequence_numbers` — callers needing that
+    /// order must reorder).
     pub async fn resolve_tx_checkpoints_stream(
         &mut self,
         tx_sequence_numbers: Vec<u64>,
@@ -1539,7 +1784,8 @@ impl BigTableClient {
         })
     }
 
-    /// Streaming variant of `get_objects`. Yields each `Object` as it arrives.
+    /// Streaming variant of `get_objects`. Yields each live `Object` as it arrives; keys with no
+    /// row or a tombstone row yield nothing.
     pub async fn get_objects_stream(
         &mut self,
         object_keys: Vec<ObjectKey>,
@@ -1553,9 +1799,123 @@ impl BigTableClient {
             futures::pin_mut!(rows);
             while let Some(row) = rows.next().await {
                 let (_key, cells) = row?;
-                yield tables::objects::decode(&cells)?;
+                if let Some(object) = tables::objects::decode(&cells)?.into_live() {
+                    yield object;
+                }
             }
         })
+    }
+
+    /// Multi-get `object_keys` from the `objects` table, live or removed, each with its row: the
+    /// object, or how it was removed. Without `with_contents`, live rows are read as keys alone
+    /// and list no object, as in [`Self::object_versions_stream`]. Keys with no row yield nothing.
+    pub async fn get_object_rows_stream(
+        &mut self,
+        object_keys: Vec<ObjectKey>,
+        with_contents: bool,
+    ) -> Result<impl futures::Stream<Item = Result<(ObjectKey, ObjectVersionRow)>> + use<>> {
+        let keys: Vec<Vec<u8>> = object_keys.iter().map(Self::raw_object_key).collect();
+        let filter = (!with_contents).then(Self::object_contents_stripped_filter);
+        let rows = self
+            .multi_get_stream(tables::objects::NAME, keys, filter)
+            .await?;
+        Ok(rows.map(move |row| {
+            let (row_key, row) = row?;
+            let key = tables::objects::decode_key(&row_key)?;
+            Ok((
+                key,
+                tables::objects::decode_version_row(&row, with_contents)?,
+            ))
+        }))
+    }
+
+    /// Multi-get `object_keys` from the `objects_v2` table, live or removed, each with its row and
+    /// the checkpoint that wrote it. With `written_by`, BigTable leaves out every row written above
+    /// that checkpoint, as if it did not exist. Without `with_contents`, live rows are read as
+    /// keys alone and list no object. Keys with no row yield nothing. One `ReadRows`.
+    pub async fn get_objects_v2_rows_stream(
+        &mut self,
+        object_keys: Vec<ObjectKey>,
+        written_by: Option<CheckpointSequenceNumber>,
+        with_contents: bool,
+    ) -> Result<impl futures::Stream<Item = Result<(ObjectKey, ObjectsV2Row)>> + use<>> {
+        let keys = object_keys
+            .iter()
+            .map(tables::objects_v2::encode_key)
+            .collect();
+        let filter = Self::objects_v2_filter(written_by, with_contents);
+        let rows = self
+            .timestamped_multi_get_stream(tables::objects_v2::NAME, keys, filter)
+            .await?;
+        Ok(rows.map(move |row| {
+            let (row_key, cells, timestamp_micros) = row?;
+            Ok((
+                tables::objects_v2::decode_key(&row_key)?,
+                tables::objects_v2::decode(&cells, timestamp_micros, with_contents)?,
+            ))
+        }))
+    }
+
+    /// The newest row of `object_id` in the `objects_v2` table at or below `max_version`, live or
+    /// removed, with its version and the checkpoint that wrote it. With `written_by`, only rows
+    /// written at or below that checkpoint count, so the row is the object's newest version at or
+    /// below `max_version` as of the end of that checkpoint. Without `with_contents`, a live row
+    /// is read as its key alone and lists no object.
+    ///
+    /// One forward scan from `(object_id, max_version)` down to the object's first version,
+    /// limited to one row. BigTable reads and drops the rows it skips, the versions at or below
+    /// `max_version` written above `written_by`, so the read costs one row only when few such
+    /// versions exist, as for a `written_by` near the indexer's progress.
+    pub async fn get_newest_object_v2(
+        &mut self,
+        object_id: ObjectID,
+        max_version: SequenceNumber,
+        written_by: Option<CheckpointSequenceNumber>,
+        with_contents: bool,
+    ) -> Result<Option<(SequenceNumber, ObjectsV2Row)>> {
+        let start_key = tables::objects_v2::encode_key(&ObjectKey(object_id, max_version));
+        let end_key = tables::objects_v2::encode_key(&ObjectKey::min_for_id(&object_id));
+        let request = self.range_scan_request(
+            tables::objects_v2::NAME,
+            Bound::Included(start_key.into()),
+            Bound::Included(end_key.into()),
+            1,
+            false,
+            Self::objects_v2_filter(written_by, with_contents),
+        );
+        // The scan runs to its end, so it finishes as completed rather than cut off.
+        let rows: Vec<TimestampedRow> = self
+            .timestamped_read_rows_stream(request, tables::objects_v2::NAME)
+            .await?
+            .try_collect()
+            .await?;
+        let Some((row_key, cells, timestamp_micros)) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        Ok(Some((
+            tables::objects_v2::decode_key(&row_key)?.1,
+            tables::objects_v2::decode(&cells, timestamp_micros, with_contents)?,
+        )))
+    }
+
+    /// The filter of an `objects_v2` read: only the rows written at or below `written_by`, if set,
+    /// with live objects' contents emptied unless `with_contents`.
+    fn objects_v2_filter(written_by: Option<u64>, with_contents: bool) -> Option<RowFilter> {
+        let written_by = written_by.map(|checkpoint| RowFilter {
+            filter: Some(Filter::TimestampRangeFilter(TimestampRange {
+                start_timestamp_micros: 0,
+                end_timestamp_micros: tables::checkpoint_cell_timestamps_end_micros(checkpoint),
+            })),
+        });
+        let contents_stripped = (!with_contents).then(Self::object_contents_stripped_filter);
+        match (written_by, contents_stripped) {
+            (Some(written_by), Some(contents_stripped)) => Some(RowFilter {
+                filter: Some(Filter::Chain(Chain {
+                    filters: vec![written_by, contents_stripped],
+                })),
+            }),
+            (written_by, contents_stripped) => written_by.or(contents_stripped),
+        }
     }
 
     /// Resolve a half-open checkpoint range to the tx_sequence_number range it spans. Checkpoint 0
@@ -1565,35 +1925,52 @@ impl BigTableClient {
         &mut self,
         checkpoint_range: Range<u64>,
     ) -> Result<Range<u64>> {
-        use crate::tables::checkpoints;
+        let boundaries = self
+            .checkpoint_tx_boundaries(&[checkpoint_range.start, checkpoint_range.end])
+            .await?;
+        Ok(boundaries[&checkpoint_range.start]..boundaries[&checkpoint_range.end])
+    }
 
-        let mut keys: Vec<u64> = [checkpoint_range.start, checkpoint_range.end]
-            .into_iter()
-            .filter(|&cp| cp > 0)
+    /// Resolve each of `checkpoints` to the tx_sequence_number of its first transaction, one past
+    /// the last transaction of the checkpoint before it, in one read. Checkpoint 0 resolves to
+    /// tx_sequence_number 0.
+    pub async fn checkpoint_tx_boundaries(
+        &mut self,
+        checkpoints: &[u64],
+    ) -> Result<HashMap<u64, u64>> {
+        let mut keys: Vec<u64> = checkpoints
+            .iter()
+            .filter(|&&cp| cp > 0)
             .map(|cp| cp - 1)
             .collect();
+        keys.sort_unstable();
         keys.dedup();
 
         let rows = if keys.is_empty() {
             vec![]
         } else {
-            self.get_checkpoints_filtered(&keys, Some(&[checkpoints::col::SUMMARY]))
+            self.get_checkpoints_filtered(&keys, Some(&[tables::checkpoints::col::SUMMARY]))
                 .await?
         };
+        let network_totals: HashMap<u64, u64> = rows
+            .iter()
+            .filter_map(|row| row.summary.as_ref())
+            .map(|summary| (summary.sequence_number, summary.network_total_transactions))
+            .collect();
 
-        let boundary = |cp: u64| -> Result<u64> {
-            if cp == 0 {
-                return Ok(0);
-            }
-            let lookup_cp = cp - 1;
-            rows.iter()
-                .filter_map(|row| row.summary.as_ref())
-                .find(|summary| summary.sequence_number == lookup_cp)
-                .map(|summary| summary.network_total_transactions)
-                .with_context(|| format!("checkpoint summary {} not found", lookup_cp))
-        };
-
-        Ok(boundary(checkpoint_range.start)?..boundary(checkpoint_range.end)?)
+        checkpoints
+            .iter()
+            .map(|&cp| {
+                if cp == 0 {
+                    return Ok((cp, 0));
+                }
+                let lookup_cp = cp - 1;
+                network_totals
+                    .get(&lookup_cp)
+                    .map(|total| (cp, *total))
+                    .with_context(|| format!("checkpoint summary {} not found", lookup_cp))
+            })
+            .collect()
     }
 
     /// Resolve `tx_sequence_number`s to fully-populated transaction rows in
@@ -1639,6 +2016,22 @@ impl BigTableClient {
 type TxSeqDigestScanStream = futures::stream::BoxStream<'static, Result<TxSeqDigestData>>;
 type TxSeqDigestScanTask = TaskGuard<Result<TxSeqDigestScanStream>>;
 
+/// The Bigtable row range between `start` and `end`, each included, excluded, or open.
+fn row_range(start: Bound<Bytes>, end: Bound<Bytes>) -> RowRange {
+    RowRange {
+        start_key: match start {
+            Bound::Included(key) => Some(StartKey::StartKeyClosed(key)),
+            Bound::Excluded(key) => Some(StartKey::StartKeyOpen(key)),
+            Bound::Unbounded => None,
+        },
+        end_key: match end {
+            Bound::Included(key) => Some(EndKey::EndKeyClosed(key)),
+            Bound::Excluded(key) => Some(EndKey::EndKeyOpen(key)),
+            Bound::Unbounded => None,
+        },
+    }
+}
+
 fn spawn_tx_seq_digest_bucket_scan(
     mut client: BigTableClient,
     bucket_range: Range<u64>,
@@ -1663,8 +2056,8 @@ async fn open_tx_seq_digest_bucket_scan(
     let rows = client
         .range_scan_stream(
             tx_seq_digest::NAME,
-            Some(Bytes::from(start_key)),
-            Some(Bytes::from(end_key)),
+            Bound::Included(Bytes::from(start_key)),
+            Bound::Included(Bytes::from(end_key)),
             rows_limit,
             descending,
             None,
@@ -1781,6 +2174,16 @@ fn decode_tx_seq_digest_scan_row(
     ))
 }
 
+/// Report a failed MutateRows to batch-write flow control. A quarantine cancellation is decided
+/// locally and says nothing about BigTable's load, so it is not reported.
+fn report_write_failure(write_admission: Option<WriteAdmission<'_>>, status: &tonic::Status) {
+    if let Some(write_admission) = write_admission
+        && !is_quarantine_cancellation(status)
+    {
+        write_admission.fail(status.code());
+    }
+}
+
 fn report_bt_stats_inner(
     metrics: &KvMetrics,
     client_name: &str,
@@ -1840,7 +2243,7 @@ impl KeyValueStoreReader for BigTableClient {
         let keys: Vec<Vec<u8>> = object_keys.iter().map(Self::raw_object_key).collect();
         let mut objects = vec![];
         for (_, row) in self.multi_get(tables::objects::NAME, keys, None).await? {
-            objects.push(tables::objects::decode(&row)?);
+            objects.extend(tables::objects::decode(&row)?.into_live());
         }
         Ok(objects)
     }
@@ -1874,25 +2277,19 @@ impl KeyValueStoreReader for BigTableClient {
             bail!("at least one watermark pipeline must be provided");
         }
 
-        let keys: Vec<Vec<u8>> = pipelines
-            .iter()
-            .map(|name| tables::watermarks::encode_key(name))
-            .collect();
+        let watermarks = self.get_pipeline_watermarks(pipelines).await?;
 
-        let rows = self.multi_get(tables::watermarks::NAME, keys, None).await?;
-
-        if rows.len() != pipelines.len() {
+        // A pipeline whose row is missing or lacks the v1 schema is absent from `watermarks`. A
+        // row is hidden if `checkpoint_hi_inclusive == None` or
+        // `checkpoint_hi_inclusive < reader_lo`. If any pipeline is absent or hidden, every
+        // consumer of this method (RPC/graphql) treats the whole result as missing, resulting
+        // in `Ok(None)`.
+        if watermarks.len() != pipelines.len() {
             return Ok(None);
         }
 
-        // A row is hidden if `checkpoint_hi_inclusive == None` or
-        // `checkpoint_hi_inclusive < reader_lo`. If any pipeline is hidden, every consumer
-        // of this method (RPC/graphql) treats the whole result as missing, resulting in `Ok(None)`.
         let mut min_wm: Option<(u64, WatermarkV1)> = None;
-        for (_, row) in &rows {
-            let Some(wm) = tables::watermarks::decode_v1(row)? else {
-                return Ok(None);
-            };
+        for wm in watermarks.into_values() {
             let Some(cp) = wm.checkpoint_hi_inclusive.filter(|cp| *cp >= wm.reader_lo) else {
                 return Ok(None);
             };
@@ -1905,43 +2302,119 @@ impl KeyValueStoreReader for BigTableClient {
     }
 
     async fn get_latest_object(&mut self, object_id: &ObjectID) -> Result<Option<Object>> {
-        let lower_limit = Bytes::from(Self::raw_object_key(&ObjectKey::min_for_id(object_id)));
-        let upper_limit = Bytes::from(Self::raw_object_key(&ObjectKey::max_for_id(object_id)));
+        self.get_object_lt_or_eq_version(*object_id, SequenceNumber::MAX)
+            .await
+    }
 
-        tracing::debug!(
-            ?object_id,
-            "get_latest_object: scanning range from ObjectKey::min_for_id to ObjectKey::max_for_id"
-        );
-
-        if let Some((row_key, row)) = self
+    async fn get_object_lt_or_eq_version(
+        &mut self,
+        object_id: ObjectID,
+        version: SequenceNumber,
+    ) -> Result<Option<Object>> {
+        // The newest row in `[(id, 0), (id, version)]`, live or tombstone, is the object's state
+        // at `version`.
+        let start_key = Bytes::from(Self::raw_object_key(&ObjectKey::min_for_id(&object_id)));
+        let end_key = Bytes::from(Self::raw_object_key(&ObjectKey(object_id, version)));
+        let Some((_, row)) = self
             .range_scan(
                 tables::objects::NAME,
-                Some(lower_limit),
-                Some(upper_limit),
+                Bound::Included(start_key),
+                Bound::Included(end_key),
                 1,
                 true,
                 None,
             )
             .await?
             .pop()
-        {
-            let object = tables::objects::decode(&row)?;
-            let row_key_hex = row_key
-                .iter()
-                .map(|b| format!("{:02x}", b))
-                .collect::<String>();
-            tracing::debug!(
-                ?object_id,
-                found_id = ?object.id(),
-                found_version = %object.version(),
-                row_key = %row_key_hex,
-                "get_latest_object: found object"
-            );
-            return Ok(Some(object));
-        }
+        else {
+            return Ok(None);
+        };
+        Ok(tables::objects::decode(&row)?.into_live())
+    }
 
-        tracing::debug!(?object_id, "get_latest_object: object not found in range");
-        Ok(None)
+    async fn get_live_object_versions(
+        &mut self,
+        object_id: ObjectID,
+        versions: RangeInclusive<SequenceNumber>,
+        limit: usize,
+        descending: bool,
+    ) -> Result<Vec<Object>> {
+        // A zero `rows_limit` means no limit to BigTable, so an empty page is answered locally.
+        if versions.is_empty() || limit == 0 {
+            return Ok(vec![]);
+        }
+        let rows_limit = i64::try_from(limit).context("object versions limit exceeds i64")?;
+        let start_key = Bytes::from(Self::raw_object_key(&ObjectKey(
+            object_id,
+            *versions.start(),
+        )));
+        let end_key = Bytes::from(Self::raw_object_key(&ObjectKey(object_id, *versions.end())));
+        // Keep only the live-object column, so tombstone rows come back empty and BigTable drops
+        // them before applying `rows_limit`.
+        let live_only = Self::column_filter(&[tables::objects::col::OBJECT]);
+        let rows = self
+            .range_scan(
+                tables::objects::NAME,
+                Bound::Included(start_key),
+                Bound::Included(end_key),
+                rows_limit,
+                descending,
+                Some(live_only),
+            )
+            .await?;
+        rows.into_iter()
+            .map(|(_, row)| match tables::objects::decode(&row)? {
+                ObjectRow::Live(object) => Ok(object),
+                ObjectRow::Tombstone(_) => bail!("live-only object scan returned a tombstone"),
+            })
+            .collect()
+    }
+
+    async fn get_object_version_at_checkpoint(
+        &mut self,
+        object_id: ObjectID,
+        checkpoint: CheckpointSequenceNumber,
+    ) -> Result<Option<(SequenceNumber, ObjectStatus)>> {
+        // Rows sort newest checkpoint first, so the first row from `(id, checkpoint)` to
+        // `(id, 0)` is the object's state at `checkpoint`.
+        let start_key = Bytes::from(tables::object_versions_by_checkpoint::encode_key(
+            &object_id, checkpoint,
+        ));
+        let end_key = Bytes::from(tables::object_versions_by_checkpoint::encode_key(
+            &object_id, 0,
+        ));
+        let Some((_, row)) = self
+            .range_scan(
+                tables::object_versions_by_checkpoint::NAME,
+                Bound::Included(start_key),
+                Bound::Included(end_key),
+                1,
+                false,
+                None,
+            )
+            .await?
+            .pop()
+        else {
+            return Ok(None);
+        };
+        Ok(Some(tables::object_versions_by_checkpoint::decode(&row)?))
+    }
+
+    async fn get_object_at_checkpoint(
+        &mut self,
+        object_id: ObjectID,
+        checkpoint: CheckpointSequenceNumber,
+    ) -> Result<Option<Object>> {
+        let Some((version, ObjectStatus::Live)) = self
+            .get_object_version_at_checkpoint(object_id, checkpoint)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .get_objects(&[ObjectKey(object_id, version)])
+            .await?
+            .pop())
     }
 
     async fn get_epoch(&mut self, epoch_id: EpochId) -> Result<Option<EpochData>> {
@@ -1959,6 +2432,21 @@ impl KeyValueStoreReader for BigTableClient {
             .pop()
         {
             Some((_, row)) => Ok(Some(tables::protocol_configs::decode(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn get_protocol_configs_v2(
+        &mut self,
+        protocol_version: u64,
+    ) -> Result<Option<ProtocolConfigV2Data>> {
+        let key = tables::protocol_configs_v2::encode_key(protocol_version);
+        match self
+            .multi_get(tables::protocol_configs_v2::NAME, vec![key], None)
+            .await?
+            .pop()
+        {
+            Some((_, row)) => Ok(Some(tables::protocol_configs_v2::decode(&row)?)),
             None => Ok(None),
         }
     }
@@ -2089,88 +2577,80 @@ impl KeyValueStoreReader for BigTableClient {
             original_id.as_ref(),
         ));
 
-        let rows = self
-            .range_scan_stream(
-                tables::packages::NAME,
-                Some(start_key),
-                Some(end_key),
-                0,
-                true,
-                None,
-            )
-            .await?;
+        let filter = package_published_at_most_filter(cp_bound);
 
-        futures::pin_mut!(rows);
-        while let Some(row) = rows.next().await {
-            let (key, cells) = row?;
-            let pkg = tables::packages::decode(key.as_ref(), &cells)?;
-            if pkg.cp_sequence_number <= cp_bound {
-                return Ok(Some(pkg));
-            }
+        match self
+            .range_scan(
+                tables::packages::NAME,
+                Bound::Included(start_key),
+                Bound::Included(end_key),
+                1,
+                true,
+                Some(filter),
+            )
+            .await?
+            .pop()
+        {
+            Some((key, row)) => Ok(Some(tables::packages::decode(key.as_ref(), &row)?)),
+            None => Ok(None),
         }
-        Ok(None)
     }
 
     async fn get_package_versions(
         &mut self,
         original_id: ObjectID,
         cp_bound: u64,
-        after_version: Option<u64>,
-        before_version: Option<u64>,
+        versions: Range<u64>,
         limit: usize,
         descending: bool,
     ) -> Result<Vec<PackageData>> {
-        let start_version = match after_version {
-            Some(u64::MAX) => return Ok(vec![]),
-            Some(v) => v + 1,
-            None => 0,
-        };
-        let end_version = match before_version {
-            Some(0) => return Ok(vec![]),
-            Some(v) => v - 1,
-            None => u64::MAX,
-        };
-        if start_version > end_version || limit == 0 {
+        if versions.is_empty() || limit == 0 {
             return Ok(vec![]);
         }
 
         let start_key = Bytes::from(tables::packages::encode_key(
             original_id.as_ref(),
-            start_version,
+            versions.start,
         ));
         let end_key = Bytes::from(tables::packages::encode_key(
             original_id.as_ref(),
-            end_version,
+            versions.end - 1,
         ));
 
-        // Every row passes the checkpoint filter when it is unbounded, so the server can stop at
-        // `limit`; otherwise the scan must run past rows above `cp_bound` client-side.
-        let rows_limit = if cp_bound == u64::MAX {
-            limit as i64
-        } else {
-            0
-        };
+        // Versions along one lineage are published in non-decreasing checkpoint order. An
+        // ascending scan therefore passes a prefix of rows and then only rows above `cp_bound`;
+        // the server stops at `limit`, and the client drains the rows after the first one above
+        // `cp_bound` without decoding them, so the read runs to its end rather than being cut
+        // off. A descending scan meets the rows above `cp_bound` first, so it sends the bound as
+        // a server-side filter that drops those rows before `limit` counts them.
+        let filter = descending.then(|| package_published_at_most_filter(cp_bound));
         let rows = self
             .range_scan_stream(
                 tables::packages::NAME,
-                Some(start_key),
-                Some(end_key),
-                rows_limit,
+                Bound::Included(start_key),
+                Bound::Included(end_key),
+                limit as i64,
                 descending,
-                None,
+                filter,
             )
             .await?;
 
         futures::pin_mut!(rows);
         let mut results = Vec::with_capacity(limit.min(1000));
+        let mut past_cp_bound = false;
         while let Some(row) = rows.next().await {
             let (key, cells) = row?;
+            if past_cp_bound {
+                continue;
+            }
             let pkg = tables::packages::decode(key.as_ref(), &cells)?;
             if pkg.cp_sequence_number <= cp_bound {
                 results.push(pkg);
                 if results.len() >= limit {
                     break;
                 }
+            } else if !descending {
+                past_cp_bound = true;
             }
         }
         Ok(results)
@@ -2178,39 +2658,37 @@ impl KeyValueStoreReader for BigTableClient {
 
     async fn get_packages_by_checkpoint_range(
         &mut self,
-        cp_after: Option<u64>,
-        cp_before: Option<u64>,
+        lower: Bound<PackagePublishKey>,
+        upper: Bound<PackagePublishKey>,
         limit: usize,
         descending: bool,
     ) -> Result<Vec<PackageData>> {
-        let start_cp = match cp_after {
-            Some(u64::MAX) => return Ok(vec![]),
-            Some(c) => c + 1,
-            None => 0,
+        // Bigtable rejects a row range that starts past its end, so an empty range is answered
+        // here.
+        let empty = match (&lower, &upper) {
+            (Bound::Included(lower), Bound::Included(upper)) => lower > upper,
+            (
+                Bound::Included(lower) | Bound::Excluded(lower),
+                Bound::Included(upper) | Bound::Excluded(upper),
+            ) => lower >= upper,
+            _ => false,
         };
-        let end_cp = match cp_before {
-            Some(0) => return Ok(vec![]),
-            Some(c) => c - 1,
-            None => u64::MAX,
-        };
-        if start_cp > end_cp || limit == 0 {
+        if empty || limit == 0 {
             return Ok(vec![]);
         }
 
-        let start_key = Bytes::from(tables::packages_by_checkpoint::encode_key(
-            start_cp, &[0u8; 32], 0,
-        ));
-        let end_key = Bytes::from(tables::packages_by_checkpoint::encode_key(
-            end_cp,
-            &[0xff; 32],
-            u64::MAX,
-        ));
-
+        let encode = |key: PackagePublishKey| {
+            Bytes::from(tables::packages_by_checkpoint::encode_key(
+                key.checkpoint,
+                key.original_id.as_ref(),
+                key.version,
+            ))
+        };
         let rows = self
             .range_scan(
                 tables::packages_by_checkpoint::NAME,
-                Some(start_key),
-                Some(end_key),
+                lower.map(encode),
+                upper.map(encode),
                 limit as i64,
                 descending,
                 None,
@@ -2230,64 +2708,44 @@ impl KeyValueStoreReader for BigTableClient {
         let packages = self.get_packages_by_version(&lookup_keys).await?;
         let mut package_map: HashMap<(ObjectID, u64), PackageData> = packages
             .into_iter()
-            .filter_map(|p| {
-                let orig_id = ObjectID::from_bytes(&p.original_id).ok()?;
-                Some(((orig_id, p.package_version), p))
+            .map(|p| {
+                Ok((
+                    (ObjectID::from_bytes(&p.original_id)?, p.package_version),
+                    p,
+                ))
             })
-            .collect();
+            .collect::<Result<_>>()?;
 
-        let results = lookup_keys
+        // A listing that skipped a version would end its page early, which a caller reads as the
+        // end of the listing, so a version indexed without its `packages` row is an error.
+        lookup_keys
             .into_iter()
-            .filter_map(|key| package_map.remove(&key))
-            .collect();
-        Ok(results)
+            .map(|(original_id, version)| {
+                package_map
+                    .remove(&(original_id, version))
+                    .with_context(|| {
+                        format!(
+                            "package {original_id} version {version} is in packages_by_checkpoint \
+                             but has no packages row"
+                        )
+                    })
+            })
+            .collect()
     }
 
-    async fn get_system_packages(
-        &mut self,
-        cp_bound: u64,
-        after_original_id: Option<ObjectID>,
-        limit: usize,
-    ) -> Result<Vec<PackageData>> {
-        if limit == 0 {
-            return Ok(vec![]);
-        }
-
-        let start_key = after_original_id.map(|id| {
-            // Start just after the given original_id by appending a byte.
-            let mut key = tables::system_packages::encode_key(id.as_ref());
-            key.push(0);
-            Bytes::from(key)
-        });
-
-        let rows = self
-            .range_scan_stream(
-                tables::system_packages::NAME,
-                start_key,
-                None,
-                0,
-                false,
-                None,
-            )
-            .await?;
-
-        futures::pin_mut!(rows);
-        let mut results = Vec::with_capacity(limit.min(100));
-        while let Some(row) = rows.next().await {
-            let (key, cells) = row?;
-            let first_cp = tables::system_packages::decode(&cells)?;
-            if first_cp > cp_bound {
-                continue;
-            }
-            let original_id = ObjectID::from_bytes(key.as_ref())?;
-            if let Some(pkg) = self.get_package_latest(original_id, cp_bound).await? {
-                results.push(pkg);
-                if results.len() >= limit {
-                    break;
-                }
-            }
-        }
-        Ok(results)
+    async fn get_system_package_ids(&mut self) -> Result<Vec<ObjectID>> {
+        self.range_scan(
+            tables::system_packages::NAME,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            0,
+            false,
+            Some(Self::keys_only_filter()),
+        )
+        .await?
+        .into_iter()
+        .map(|(key, _)| Ok(ObjectID::from_bytes(key.as_ref())?))
+        .collect()
     }
 }
 
@@ -2341,6 +2799,52 @@ fn column_value_at_least_filter(column: &str, value: Bytes) -> RowFilter {
     }
 }
 
+/// Build a `RowFilter` matching rows whose latest `sui:<column>` cell has a value of at most
+/// `value` (raw-byte comparison; callers pass the u64 BE encoding). Used as a Condition
+/// predicate for upper-bounded reads.
+fn column_value_at_most_filter(column: &str, value: Bytes) -> RowFilter {
+    RowFilter {
+        filter: Some(Filter::Chain(Chain {
+            filters: vec![
+                RowFilter {
+                    filter: Some(Filter::FamilyNameRegexFilter(tables::FAMILY.to_string())),
+                },
+                RowFilter {
+                    filter: Some(Filter::ColumnQualifierRegexFilter(Bytes::from(format!(
+                        "^{}$",
+                        column
+                    )))),
+                },
+                RowFilter {
+                    filter: Some(Filter::CellsPerColumnLimitFilter(1)),
+                },
+                RowFilter {
+                    filter: Some(Filter::ValueRangeFilter(ValueRange {
+                        start_value: None,
+                        end_value: Some(value_range::EndValue::EndValueClosed(value)),
+                    })),
+                },
+            ],
+        })),
+    }
+}
+
+/// Build a `RowFilter` passing only `packages` rows published at or before `cp_bound`.
+fn package_published_at_most_filter(cp_bound: u64) -> RowFilter {
+    RowFilter {
+        filter: Some(Filter::Condition(Box::new(Condition {
+            predicate_filter: Some(Box::new(column_value_at_most_filter(
+                tables::packages::col::CP,
+                u64_be(cp_bound),
+            ))),
+            true_filter: Some(Box::new(RowFilter {
+                filter: Some(Filter::PassAllFilter(true)),
+            })),
+            false_filter: None,
+        }))),
+    }
+}
+
 /// Build a `RowFilter` matching any cell in the `sui:<column>` column. Used as a CAS predicate
 /// for "create-if-absent" paths: if the predicate matches, the cell already exists.
 fn column_exists_filter(column: &str) -> RowFilter {
@@ -2369,6 +2873,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::tables::objects::ObjectTombstone;
 
     fn row(sequence: u64) -> Result<(Bytes, Vec<(Bytes, Bytes)>)> {
         Ok((Bytes::from(sequence.to_be_bytes().to_vec()), Vec::new()))
@@ -2440,7 +2945,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            client.batch_write_flow_control,
+            *client
+                .batch_write_flow_control
+                .lock()
+                .expect("batch write flow-control policy mutex poisoned"),
             BatchWriteFlowControl::Disabled
         );
         assert!(client.flow_controller.is_none());
@@ -2542,6 +3050,96 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(enabled_client_effective_qps(&client), reduced_qps);
+    }
+
+    #[tokio::test]
+    async fn set_backfill_through_updates_cloned_clients() {
+        let mock = MockBigtableServer::new();
+        let (addr, _handle) = mock.start().await.unwrap();
+        let make_entry = || {
+            tables::make_entry(
+                Bytes::from_static(b"flow-control-row"),
+                [("col", Bytes::from_static(b"value"))],
+                None,
+            )
+        };
+        let client = BigTableClient::new_for_host(
+            addr.to_string(),
+            "test".to_string(),
+            "flow-control",
+            true,
+        )
+        .await
+        .unwrap()
+        .with_backfill_through(100);
+        let mut cloned = client.clone();
+        let initial_qps = enabled_client_effective_qps(&cloned);
+
+        mock.set_mutate_rows_rate_limit_info(Some(RateLimitInfo {
+            period: Some(prost_types::Duration {
+                seconds: 1,
+                nanos: 0,
+            }),
+            factor: 0.3,
+        }))
+        .await;
+
+        // Lowering the cutoff on the original client propagates to clones created before
+        // finalization (e.g. Indexer and BitmapCommitter connections).
+        client.set_backfill_through(Some(5));
+        assert_eq!(
+            *cloned
+                .batch_write_flow_control
+                .lock()
+                .expect("batch write flow-control policy mutex poisoned"),
+            BatchWriteFlowControl::BackfillThrough(5)
+        );
+        // Drive writes at checkpoint 10 past the 1s observation window to verify they bypass
+        // flow control rather than merely finishing before the window closes.
+        let exempt_deadline = tokio::time::Instant::now() + Duration::from_millis(1_100);
+        while tokio::time::Instant::now() < exempt_deadline {
+            cloned
+                .write_entries("flow-control", [make_entry()], CheckpointSpan::single(10))
+                .await
+                .unwrap();
+        }
+        assert_eq!(enabled_client_effective_qps(&cloned), initial_qps);
+
+        // Writes at or below the lowered cutoff still use flow control.
+        cloned
+            .write_entries("flow-control", [make_entry()], CheckpointSpan::single(5))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            cloned
+                .write_entries("flow-control", [make_entry()], CheckpointSpan::single(5))
+                .await
+                .unwrap();
+            if enabled_client_effective_qps(&cloned) < initial_qps {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected lowered backfill cutoff to flow-control checkpoint 5"
+            );
+        }
+        let reduced_qps = enabled_client_effective_qps(&cloned);
+
+        // Disabling the cutoff skips flow control even for checkpoint 0.
+        client.set_backfill_through(None);
+        assert_eq!(
+            *cloned
+                .batch_write_flow_control
+                .lock()
+                .expect("batch write flow-control policy mutex poisoned"),
+            BatchWriteFlowControl::Disabled
+        );
+        cloned
+            .write_entries("flow-control", [make_entry()], CheckpointSpan::single(0))
+            .await
+            .unwrap();
+        assert_eq!(enabled_client_effective_qps(&cloned), reduced_qps);
     }
 
     #[tokio::test]
@@ -2704,6 +3302,84 @@ mod tests {
         assert!(rows.next().await.is_none());
         assert!(mock.read_rows_calls().await.is_empty());
         assert_eq!(counts(&registry, [name, "empty-table"]), [0; 2]);
+    }
+
+    #[tokio::test]
+    async fn get_package_latest_bounds_by_publish_checkpoint() {
+        use crate::testing::{
+            BigTableEmulator, INSTANCE_ID, create_tables, require_bigtable_emulator,
+        };
+
+        require_bigtable_emulator();
+        let emulator = tokio::task::spawn_blocking(BigTableEmulator::start)
+            .await
+            .unwrap()
+            .unwrap();
+        create_tables(emulator.host(), INSTANCE_ID).await.unwrap();
+        let mut client = BigTableClient::new_local(emulator.host().to_string(), INSTANCE_ID.into())
+            .await
+            .unwrap();
+
+        // Publish and upgrade 60 versions (just 0.0038% of all packages exceed 50 upgrades on
+        // mainnet) at increments of 10 checkpoints.
+        let original = ObjectID::from_single_byte(0xAA);
+        let storage_id = |version: u64| ObjectID::from_single_byte(version as u8);
+        let entries: Vec<_> = (1..=60u64)
+            .map(|version| {
+                tables::make_entry(
+                    Bytes::from(tables::packages::encode_key(original.as_ref(), version)),
+                    tables::packages::encode(version * 10, storage_id(version).as_ref(), false),
+                    None,
+                )
+            })
+            .collect();
+        let mut written_checkpoints = CheckpointSpan::single(10);
+        written_checkpoints.include(600);
+        client
+            .write_entries(tables::packages::NAME, entries, written_checkpoints)
+            .await
+            .unwrap();
+
+        // Unbounded resolves the newest version.
+        let latest = client
+            .get_package_latest(original, u64::MAX)
+            .await
+            .unwrap()
+            .expect("latest version");
+        assert_eq!(latest.package_version, 60);
+        assert_eq!(latest.package_id, storage_id(60).to_vec());
+
+        // The bound includes a version published exactly at it, and a bound
+        // between two publishes resolves the earlier one.
+        let at_publish = client
+            .get_package_latest(original, 190)
+            .await
+            .unwrap()
+            .expect("version at bound");
+        assert_eq!(at_publish.package_version, 19);
+        let between = client
+            .get_package_latest(original, 195)
+            .await
+            .unwrap()
+            .expect("version below bound");
+        assert_eq!(between.package_version, 19);
+
+        // Retrieve oldest package version.
+        let oldest = client
+            .get_package_latest(original, 10)
+            .await
+            .unwrap()
+            .expect("first version");
+        assert_eq!(oldest.package_version, 1);
+
+        // A bound before the first publish resolves nothing.
+        assert!(
+            client
+                .get_package_latest(original, 9)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -2891,7 +3567,7 @@ mod tests {
         }
 
         let versions = client
-            .get_package_versions(original_id, u64::MAX, None, None, 250, false)
+            .get_package_versions(original_id, u64::MAX, 0..u64::MAX, 250, false)
             .await
             .unwrap();
         assert_eq!(versions.len(), 250);
@@ -2899,11 +3575,10 @@ mod tests {
         assert_eq!(version_numbers, (1..=250).collect::<Vec<_>>());
 
         // Resuming after version 150 with a limit of 100 returns versions 151..=250.
-        // With an unbounded checkpoint filter every row qualifies, so the server-side cap makes
-        // the scan stop at exactly `limit` rows; a bounded filter can reject rows, so the scan
-        // runs unbounded and the client-side break enforces the limit.
+        // An ascending scan passes a prefix of the lineage's rows, so the server-side cap makes
+        // the scan stop at exactly `limit` rows, with or without a checkpoint bound.
         let rows = client
-            .get_package_versions(original_id, u64::MAX, None, None, 100, false)
+            .get_package_versions(original_id, u64::MAX, 0..u64::MAX, 100, false)
             .await
             .unwrap();
         assert_eq!(rows.len(), 100);
@@ -2915,10 +3590,9 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(packages_calls.last().unwrap().row_keys.len(), 100);
 
-        // With a bounded filter every row still qualifies (cp 100 <= 100), so the recorded scan
-        // is not truncated by a server-side cap.
+        // A bound every row satisfies (cp 100 <= 100) still lets the server cap the scan.
         let rows = client
-            .get_package_versions(original_id, 100, None, None, 100, false)
+            .get_package_versions(original_id, 100, 0..u64::MAX, 100, false)
             .await
             .unwrap();
         assert_eq!(rows.len(), 100);
@@ -2928,14 +3602,76 @@ mod tests {
             .into_iter()
             .filter(|c| c.table == tables::packages::NAME)
             .collect::<Vec<_>>();
-        assert_eq!(packages_calls.last().unwrap().row_keys.len(), 250);
+        assert_eq!(packages_calls.last().unwrap().row_keys.len(), 100);
         let next_page = client
-            .get_package_versions(original_id, u64::MAX, Some(150), None, 100, false)
+            .get_package_versions(original_id, u64::MAX, 151..u64::MAX, 100, false)
             .await
             .unwrap();
         assert_eq!(next_page.len(), 100);
         let next_version_numbers: Vec<u64> = next_page.iter().map(|p| p.package_version).collect();
         assert_eq!(next_version_numbers, (151..=250).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn get_package_versions_bounds_by_publish_checkpoint() {
+        let mock = crate::bigtable::mock_server::MockBigtableServer::new();
+        let (addr, _handle) = mock.start().await.unwrap();
+        let mut client =
+            BigTableClient::new_for_host(addr.to_string(), "test".to_string(), "test", false)
+                .await
+                .unwrap();
+
+        // Versions 1..=5 published at checkpoints 10, 20, 30, 40, 50.
+        let original_id = sui_types::base_types::ObjectID::random();
+        for v in 1..=5u64 {
+            let row_key = tables::packages::encode_key(original_id.as_ref(), v);
+            let cells = tables::packages::encode(v * 10, original_id.as_ref(), false);
+            mock.insert_row(tables::packages::NAME, row_key, cells.into_iter())
+                .await;
+        }
+
+        let mut versions = async |cp_bound, start_version, limit, descending| -> Vec<u64> {
+            client
+                .get_package_versions(
+                    original_id,
+                    cp_bound,
+                    start_version..u64::MAX,
+                    limit,
+                    descending,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|p| p.package_version)
+                .collect()
+        };
+
+        // Ascending scans stop at the first version published after the bound.
+        assert_eq!(versions(35, 0, 10, false).await, vec![1, 2, 3]);
+        assert_eq!(versions(30, 0, 10, false).await, vec![1, 2, 3]);
+        assert_eq!(versions(35, 2, 10, false).await, vec![2, 3]);
+        assert_eq!(versions(35, 0, 2, false).await, vec![1, 2]);
+        // With rows above the bound present, the server still caps the ascending scan at `limit`.
+        let packages_calls = mock
+            .read_rows_calls()
+            .await
+            .into_iter()
+            .filter(|c| c.table == tables::packages::NAME)
+            .collect::<Vec<_>>();
+        assert_eq!(packages_calls.last().unwrap().row_keys.len(), 2);
+        assert_eq!(versions(9, 0, 10, false).await, Vec::<u64>::new());
+
+        // Descending scans skip the versions published after the bound. The server drops them
+        // and caps the scan at `limit`, so it reads only the rows returned.
+        assert_eq!(versions(35, 0, 2, true).await, vec![3, 2]);
+        let packages_calls = mock
+            .read_rows_calls()
+            .await
+            .into_iter()
+            .filter(|c| c.table == tables::packages::NAME)
+            .collect::<Vec<_>>();
+        assert_eq!(packages_calls.last().unwrap().row_keys.len(), 2);
+        assert_eq!(versions(9, 0, 10, true).await, Vec::<u64>::new());
     }
 
     #[tokio::test]
@@ -2976,12 +3712,439 @@ mod tests {
         assert_eq!(latest.package_version, 70);
     }
 
+    /// Tombstones are filtered out by the server, so they never take a slot in a page, in either
+    /// direction, and the version-bounded point read stops at them.
     #[tokio::test]
-    async fn get_packages_by_checkpoint_range_preserves_order() {
+    async fn object_version_reads_skip_or_stop_at_tombstones() {
+        let mock = MockBigtableServer::new();
+        let (addr, _handle) = mock.start().await.unwrap();
+        let mut client =
+            BigTableClient::new_for_host(addr.to_string(), "test".to_string(), "test", false)
+                .await
+                .unwrap();
+
+        // Versions 1, 2, 4 and 6 are live; the object is wrapped at 3 and deleted at 5.
+        let id = ObjectID::random();
+        let other = ObjectID::from_bytes([0xff; 32]).unwrap();
+        let v = SequenceNumber::from_u64;
+        for (object_id, version) in [(id, 1), (id, 2), (id, 4), (id, 6), (other, 1)] {
+            let object = Object::with_id_owner_version_for_testing(
+                object_id,
+                v(version),
+                sui_types::object::Owner::AddressOwner(Default::default()),
+            );
+            let key = tables::objects::encode_key(&ObjectKey(object_id, v(version)));
+            mock.insert_row(
+                tables::objects::NAME,
+                key,
+                tables::objects::encode(&object).unwrap(),
+            )
+            .await;
+        }
+        for (version, status) in [(3, ObjectStatus::Wrapped), (5, ObjectStatus::Deleted)] {
+            let key = tables::objects::encode_key(&ObjectKey(id, v(version)));
+            let cells =
+                tables::objects::encode_tombstone(status, &TransactionDigest::random()).unwrap();
+            mock.insert_row(tables::objects::NAME, key, cells).await;
+        }
+
+        let mut page = async |versions: RangeInclusive<u64>, limit, descending| {
+            mock.clear_read_rows_calls().await;
+            let objects = client
+                .get_live_object_versions(
+                    id,
+                    v(*versions.start())..=v(*versions.end()),
+                    limit,
+                    descending,
+                )
+                .await
+                .unwrap();
+            let calls = mock.read_rows_calls().await;
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].row_keys.len(), objects.len(), "rows sent");
+            objects
+                .into_iter()
+                .map(|o| {
+                    assert_eq!(o.id(), id);
+                    o.version().value()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(page(0..=u64::MAX, 2, false).await, vec![1, 2]);
+        assert_eq!(page(3..=u64::MAX, 2, false).await, vec![4, 6]);
+        assert_eq!(page(0..=u64::MAX, 2, true).await, vec![6, 4]);
+        assert_eq!(page(0..=3, 2, true).await, vec![2, 1]);
+        assert_eq!(page(0..=u64::MAX, 10, true).await, vec![6, 4, 2, 1]);
+        assert_eq!(page(5..=5, 10, false).await, Vec::<u64>::new());
+
+        // Point reads at or below each version: the tombstones at 3 and 5 hide the object.
+        for (version, expected) in [
+            (0, None),
+            (1, Some(1)),
+            (2, Some(2)),
+            (3, None),
+            (4, Some(4)),
+            (5, None),
+            (6, Some(6)),
+            (u64::MAX, Some(6)),
+        ] {
+            let found = client
+                .get_object_lt_or_eq_version(id, v(version))
+                .await
+                .unwrap()
+                .map(|o| o.version().value());
+            assert_eq!(found, expected, "at version {version}");
+        }
+    }
+
+    /// Reads of every version list tombstones alongside live versions, each taking a slot in a
+    /// page, in either direction, with the removing transaction when the tombstone has one. The
+    /// read without contents returns the same versions and tombstones, emptying live objects'
+    /// values alone.
+    #[tokio::test]
+    async fn object_version_reads_list_tombstones() {
+        let mock = MockBigtableServer::new();
+        let (addr, _handle) = mock.start().await.unwrap();
+        let mut client =
+            BigTableClient::new_for_host(addr.to_string(), "test".to_string(), "test", false)
+                .await
+                .unwrap();
+
+        // Live at 1, 2 and 4, wrapped at 3 by a tombstone without its transaction, and deleted at
+        // 5 by one with it; a neighbouring object at 1.
+        let id = ObjectID::from_single_byte(0x42);
+        let other = ObjectID::from_single_byte(0x43);
+        let v = SequenceNumber::from_u64;
+        let deletion = TransactionDigest::random();
+        let tombstone = |status, transaction| {
+            Some(ObjectTombstone {
+                status,
+                transaction,
+            })
+        };
+        let history = [
+            (1, None),
+            (2, None),
+            (3, tombstone(ObjectStatus::Wrapped, None)),
+            (4, None),
+            (5, tombstone(ObjectStatus::Deleted, Some(deletion))),
+        ];
+        let rows = history
+            .iter()
+            .map(|&(version, removed)| (id, version, removed));
+        for (object_id, version, removed) in rows.chain([(other, 1, None)]) {
+            let key = tables::objects::encode_key(&ObjectKey(object_id, v(version)));
+            let cells: Vec<(&str, Bytes)> = match removed {
+                None => {
+                    let object = Object::with_id_owner_version_for_testing(
+                        object_id,
+                        v(version),
+                        sui_types::object::Owner::AddressOwner(Default::default()),
+                    );
+                    tables::objects::encode(&object).unwrap().into()
+                }
+                Some(ObjectTombstone {
+                    status,
+                    transaction,
+                }) => {
+                    // The status cell alone, so `transaction: None` writes a tombstone without `t`.
+                    let mut cells = vec![(
+                        tables::objects::col::STATUS,
+                        Bytes::copy_from_slice(&[status.to_byte()]),
+                    )];
+                    cells.extend(transaction.map(|digest| {
+                        (
+                            tables::objects::col::TRANSACTION,
+                            Bytes::copy_from_slice(digest.inner()),
+                        )
+                    }));
+                    cells
+                }
+            };
+            mock.insert_row(tables::objects::NAME, key, cells).await;
+        }
+
+        let mut page = async |versions: RangeInclusive<u64>, limit, descending| {
+            let versions = v(*versions.start())..=v(*versions.end());
+            mock.clear_read_rows_calls().await;
+            let rows: Vec<_> = client
+                .object_versions_stream(id, versions.clone(), limit, descending, true)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let calls = mock.read_rows_calls().await;
+            assert_eq!(calls.len(), 1);
+            assert!(!calls[0].values_stripped && calls[0].values_stripped_in.is_empty());
+            let listed: Vec<(u64, Option<ObjectTombstone>)> = rows
+                .into_iter()
+                .map(|(version, row)| {
+                    let removed = match row {
+                        ObjectVersionRow::Live(object) => {
+                            let object = object.expect("read with contents");
+                            assert_eq!((object.id(), object.version()), (id, version));
+                            None
+                        }
+                        ObjectVersionRow::Tombstone(tombstone) => Some(tombstone),
+                    };
+                    (version.value(), removed)
+                })
+                .collect();
+
+            mock.clear_read_rows_calls().await;
+            let without_contents: Vec<_> = client
+                .object_versions_stream(id, versions, limit, descending, false)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let calls = mock.read_rows_calls().await;
+            assert_eq!(calls.len(), 1);
+            assert!(!calls[0].values_stripped);
+            assert_eq!(
+                calls[0].values_stripped_in,
+                [Bytes::from_static(tables::objects::col::OBJECT.as_bytes())],
+            );
+            let without_contents: Vec<(u64, Option<ObjectTombstone>)> = without_contents
+                .into_iter()
+                .map(|(version, row)| {
+                    let removed = match row {
+                        ObjectVersionRow::Live(object) => {
+                            assert_eq!(object, None, "read without contents");
+                            None
+                        }
+                        ObjectVersionRow::Tombstone(tombstone) => Some(tombstone),
+                    };
+                    (version.value(), removed)
+                })
+                .collect();
+            assert_eq!(without_contents, listed, "read without contents");
+            listed
+        };
+        let versions = |page: Vec<(u64, Option<ObjectTombstone>)>| -> Vec<u64> {
+            page.into_iter().map(|(version, _)| version).collect()
+        };
+        assert_eq!(versions(page(0..=u64::MAX, 3, false).await), [1, 2, 3]);
+        assert_eq!(versions(page(3..=u64::MAX, 2, false).await), [3, 4]);
+        assert_eq!(versions(page(0..=u64::MAX, 2, true).await), [5, 4]);
+        assert_eq!(versions(page(0..=3, 10, true).await), [3, 2, 1]);
+        assert!(page(6..=u64::MAX, 10, false).await.is_empty());
+        assert_eq!(page(0..=u64::MAX, 10, false).await, history);
+    }
+
+    /// The state at checkpoint `C` is the first index row from `(id, C)` to `(id, 0)`, read in one
+    /// forward request with `rows_limit` 1, and never a neighbouring object's row.
+    #[tokio::test]
+    async fn object_version_at_checkpoint_is_one_forward_row() {
+        let mock = MockBigtableServer::new();
+        let (addr, _handle) = mock.start().await.unwrap();
+        let mut client =
+            BigTableClient::new_for_host(addr.to_string(), "test".to_string(), "test", false)
+                .await
+                .unwrap();
+
+        let index = tables::object_versions_by_checkpoint::NAME;
+        let id = ObjectID::from_single_byte(0x42);
+        let neighbours = [
+            ObjectID::from_single_byte(0x41),
+            ObjectID::from_single_byte(0x43),
+        ];
+        let changes = [
+            (2, (3, ObjectStatus::Live)),
+            (5, (7, ObjectStatus::Wrapped)),
+            (9, (8, ObjectStatus::Live)),
+        ];
+        let insert = async |id: ObjectID, checkpoint: u64, version: u64, status| {
+            mock.insert_row(
+                index,
+                tables::object_versions_by_checkpoint::encode_key(&id, checkpoint),
+                tables::object_versions_by_checkpoint::encode(
+                    SequenceNumber::from_u64(version),
+                    status,
+                ),
+            )
+            .await;
+        };
+        for (checkpoint, (version, status)) in changes {
+            insert(id, checkpoint, version, status).await;
+        }
+        // Rows at the first and last checkpoints on both sides of `id`, so a read that ran past
+        // `id`'s rows in either direction would find one.
+        for neighbour in neighbours {
+            for checkpoint in [0, 1, u64::MAX] {
+                insert(neighbour, checkpoint, 1, ObjectStatus::Live).await;
+            }
+        }
+        mock.clear_read_rows_calls().await;
+
+        let model: std::collections::BTreeMap<u64, (u64, ObjectStatus)> =
+            changes.into_iter().collect();
+        for checkpoint in (0..=12).chain([u64::MAX - 1, u64::MAX]) {
+            let found = client
+                .get_object_version_at_checkpoint(id, checkpoint)
+                .await
+                .unwrap()
+                .map(|(version, status)| (version.value(), status));
+            let expected = model
+                .range(..=checkpoint)
+                .next_back()
+                .map(|(_, state)| *state);
+            assert_eq!(found, expected, "at checkpoint {checkpoint}");
+
+            let calls = mock.read_rows_calls().await;
+            mock.clear_read_rows_calls().await;
+            assert_eq!(calls.len(), 1, "one ReadRows per lookup: {calls:?}");
+            let call = &calls[0];
+            assert_eq!(call.table, index);
+            assert!(!call.reversed, "at checkpoint {checkpoint}");
+            assert_eq!(call.rows_limit, 1);
+            let key = |checkpoint| {
+                Bytes::from(tables::object_versions_by_checkpoint::encode_key(
+                    &id, checkpoint,
+                ))
+            };
+            assert_eq!(
+                call.row_ranges,
+                vec![RowRange {
+                    start_key: Some(StartKey::StartKeyClosed(key(checkpoint))),
+                    end_key: Some(EndKey::EndKeyClosed(key(0))),
+                }],
+            );
+        }
+    }
+
+    /// A multi-get of object rows returns every stored row, live or removed: with contents, the
+    /// object or the tombstone; without them, a live row without its object, read with only the
+    /// object column's value stripped, and a tombstone whole. A key with no row yields nothing.
+    /// An object deleted or wrapped at its newest version has no latest object, even though older
+    /// live versions remain.
+    #[tokio::test]
+    async fn object_rows_keep_tombstones_with_or_without_contents() {
+        let mock = MockBigtableServer::new();
+        let (addr, _handle) = mock.start().await.unwrap();
+        let mut client =
+            BigTableClient::new_for_host(addr.to_string(), "test".to_string(), "test", false)
+                .await
+                .unwrap();
+
+        // `wrapped` is live at 1 and wrapped at 2. `deleted` is live at 1, wrapped at 2,
+        // unwrapped at 3 and deleted at 4. `live` is live at 1 and 2.
+        let v = SequenceNumber::from_u64;
+        let wrapped = ObjectID::from_single_byte(1);
+        let deleted = ObjectID::from_single_byte(2);
+        let live = ObjectID::from_single_byte(3);
+        let tombstone = |status| ObjectTombstone {
+            status,
+            transaction: Some(TransactionDigest::random()),
+        };
+        let rows = [
+            (wrapped, 1, None),
+            (wrapped, 2, Some(tombstone(ObjectStatus::Wrapped))),
+            (deleted, 1, None),
+            (deleted, 2, Some(tombstone(ObjectStatus::Wrapped))),
+            (deleted, 3, None),
+            (deleted, 4, Some(tombstone(ObjectStatus::Deleted))),
+            (live, 1, None),
+            (live, 2, None),
+        ];
+        for (id, version, removed) in rows {
+            let cells = match removed {
+                None => tables::objects::encode(&Object::with_id_owner_version_for_testing(
+                    id,
+                    v(version),
+                    sui_types::object::Owner::AddressOwner(Default::default()),
+                ))
+                .unwrap()
+                .to_vec(),
+                Some(ObjectTombstone {
+                    status,
+                    transaction,
+                }) => tables::objects::encode_tombstone(status, &transaction.unwrap())
+                    .unwrap()
+                    .to_vec(),
+            };
+            let key = tables::objects::encode_key(&ObjectKey(id, v(version)));
+            mock.insert_row(tables::objects::NAME, key, cells).await;
+        }
+
+        for (id, expected) in [(wrapped, None), (deleted, None), (live, Some(v(2)))] {
+            let latest = client.get_latest_object(&id).await.unwrap();
+            assert_eq!(latest.map(|o| o.version()), expected, "latest object {id}");
+        }
+
+        // Every stored row, plus a version that was never written.
+        let mut keys: Vec<_> = rows
+            .iter()
+            .map(|&(id, version, _)| ObjectKey(id, v(version)))
+            .collect();
+        keys.push(ObjectKey(deleted, v(5)));
+        let mut expected: Vec<_> = rows
+            .iter()
+            .map(|&(id, version, removed)| (ObjectKey(id, v(version)), removed))
+            .collect();
+        expected.sort_by_key(|(key, _)| *key);
+        for with_contents in [true, false] {
+            mock.clear_read_rows_calls().await;
+            let mut read: Vec<(ObjectKey, Option<ObjectTombstone>)> = client
+                .get_object_rows_stream(keys.clone(), with_contents)
+                .await
+                .unwrap()
+                .map_ok(|(key, row)| {
+                    let removed = match row {
+                        ObjectVersionRow::Live(object) => {
+                            assert_eq!(
+                                object.map(|object| ObjectKey(object.id(), object.version())),
+                                with_contents.then_some(key),
+                                "{key:?} with contents {with_contents}",
+                            );
+                            None
+                        }
+                        ObjectVersionRow::Tombstone(tombstone) => Some(tombstone),
+                    };
+                    (key, removed)
+                })
+                .try_collect()
+                .await
+                .unwrap();
+            read.sort_by_key(|(key, _)| *key);
+            assert_eq!(read, expected, "with contents {with_contents}");
+            let calls = mock.read_rows_calls().await;
+            assert_eq!(calls.len(), 1, "one ReadRows: {calls:?}");
+            assert!(!calls[0].values_stripped);
+            let stripped: &[Bytes] = if with_contents {
+                &[]
+            } else {
+                &[Bytes::from_static(tables::objects::col::OBJECT.as_bytes())]
+            };
+            assert_eq!(calls[0].values_stripped_in, stripped);
+        }
+    }
+
+    #[tokio::test]
+    async fn get_packages_by_checkpoint_range_lists_key_range_in_order() {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+
+        async fn list(
+            client: &mut BigTableClient,
+            lower: Bound<PackagePublishKey>,
+            upper: Bound<PackagePublishKey>,
+            limit: usize,
+            descending: bool,
+        ) -> Result<Vec<ObjectID>> {
+            client
+                .get_packages_by_checkpoint_range(lower, upper, limit, descending)
+                .await?
+                .into_iter()
+                .map(|package| Ok(ObjectID::from_bytes(&package.original_id)?))
+                .collect()
+        }
+
         let mock = crate::bigtable::mock_server::MockBigtableServer::new();
         let (addr, _handle) = mock.start().await.unwrap();
         // The mock emits row_keys lookups in reverse request order, so this test fails unless
-        // get_packages_by_checkpoint_range restores checkpoint order itself.
+        // get_packages_by_checkpoint_range restores key order itself.
         mock.set_read_rows_response_order(
             crate::bigtable::mock_server::ReadRowsResponseOrder::ReverseRequestOrder,
         )
@@ -2993,9 +4156,9 @@ mod tests {
 
         // Create 3 packages whose lexicographical original_id order is different
         // from their checkpoint publication order.
-        let id_a = sui_types::base_types::ObjectID::from_bytes([0x10; 32]).unwrap();
-        let id_b = sui_types::base_types::ObjectID::from_bytes([0x20; 32]).unwrap();
-        let id_c = sui_types::base_types::ObjectID::from_bytes([0x30; 32]).unwrap();
+        let id_a = ObjectID::from_bytes([0x10; 32]).unwrap();
+        let id_b = ObjectID::from_bytes([0x20; 32]).unwrap();
+        let id_c = ObjectID::from_bytes([0x30; 32]).unwrap();
 
         // Publish order: cp 5 -> id_b, cp 6 -> id_a, cp 7 -> id_c
         let pubs = [(5u64, id_b, 1u64), (6u64, id_a, 1u64), (7u64, id_c, 1u64)];
@@ -3010,87 +4173,78 @@ mod tests {
             mock.insert_row(tables::packages::NAME, pkg_key, pkg_cells)
                 .await;
         }
+        let key = |checkpoint, original_id, version| PackagePublishKey {
+            checkpoint,
+            original_id,
+            version,
+        };
 
-        // Ascending scan across cp 5..=7: should be id_b, id_a, id_c (checkpoint order)
-        let asc = client
-            .get_packages_by_checkpoint_range(Some(4), Some(8), 10, false)
-            .await
-            .unwrap();
-        assert_eq!(asc.len(), 3);
-        assert_eq!(asc[0].original_id, id_b.to_vec());
-        assert_eq!(asc[1].original_id, id_a.to_vec());
-        assert_eq!(asc[2].original_id, id_c.to_vec());
-
-        // Descending scan across cp 5..=7: should be id_c, id_a, id_b
-        let desc = client
-            .get_packages_by_checkpoint_range(Some(4), Some(8), 10, true)
-            .await
-            .unwrap();
-        assert_eq!(desc.len(), 3);
-        assert_eq!(desc[0].original_id, id_c.to_vec());
-        assert_eq!(desc[1].original_id, id_a.to_vec());
-        assert_eq!(desc[2].original_id, id_b.to_vec());
-
-        // Boundary tests: cp_before = Some(0), cp_after = Some(u64::MAX), start > end
-        assert!(
-            client
-                .get_packages_by_checkpoint_range(None, Some(0), 10, false)
+        // Checkpoints 5 through 7, from their lowest possible key to their highest, in either
+        // direction.
+        let (first, last) = (key(5, ObjectID::ZERO, 0), key(7, ObjectID::MAX, u64::MAX));
+        assert_eq!(
+            list(&mut client, Included(first), Included(last), 10, false)
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            vec![id_b, id_a, id_c],
         );
-        assert!(
-            client
-                .get_packages_by_checkpoint_range(Some(u64::MAX), None, 10, false)
+        assert_eq!(
+            list(&mut client, Included(first), Included(last), 10, true)
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            vec![id_c, id_a, id_b],
         );
-        assert!(
-            client
-                .get_packages_by_checkpoint_range(Some(10), Some(5), 10, false)
+
+        // Bounds excluding listed keys, as cursors set them, leave those keys out in either
+        // direction, and a limit keeps the first versions in the scan direction.
+        let (after, before) = (key(5, id_b, 1), key(7, id_c, 1));
+        for descending in [false, true] {
+            assert_eq!(
+                list(
+                    &mut client,
+                    Excluded(after),
+                    Excluded(before),
+                    10,
+                    descending
+                )
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+                vec![id_a],
+            );
+        }
+        assert_eq!(
+            list(&mut client, Unbounded, Unbounded, 2, true)
+                .await
+                .unwrap(),
+            vec![id_c, id_a],
         );
-    }
 
-    #[tokio::test]
-    async fn get_system_packages_streams_past_filtered_rows() {
-        let mock = crate::bigtable::mock_server::MockBigtableServer::new();
-        let (addr, _handle) = mock.start().await.unwrap();
-        let mut client =
-            BigTableClient::new_for_host(addr.to_string(), "test".to_string(), "test", false)
-                .await
-                .unwrap();
-
-        // Insert 4 system packages:
-        // pkg1 (0x01) at cp 10
-        // pkg2 (0x02) at cp 50
-        // pkg3 (0x03) at cp 60
-        // pkg4 (0x04) at cp 20
-        let ids = [(1u8, 10u64), (2u8, 50u64), (3u8, 60u64), (4u8, 20u64)];
-        for (byte, first_cp) in ids {
-            let mut id_bytes = [0u8; 32];
-            id_bytes[31] = byte;
-            let orig_id = sui_types::base_types::ObjectID::from_bytes(id_bytes).unwrap();
-
-            let sys_key = tables::system_packages::encode_key(orig_id.as_ref());
-            let sys_cells = tables::system_packages::encode(first_cp);
-            mock.insert_row(tables::system_packages::NAME, sys_key, sys_cells)
-                .await;
-
-            let pkg_key = tables::packages::encode_key(orig_id.as_ref(), 1);
-            let pkg_cells = tables::packages::encode(first_cp, orig_id.as_ref(), true);
-            mock.insert_row(tables::packages::NAME, pkg_key, pkg_cells)
-                .await;
+        // Empty and inverted ranges list nothing.
+        for (lower, upper) in [
+            (Excluded(after), Included(after)),
+            (Included(after), Excluded(after)),
+            (Included(before), Included(after)),
+        ] {
+            assert!(
+                list(&mut client, lower, upper, 10, false)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
         }
 
-        // With cp_bound = 30 and limit = 2, packages 0x02 and 0x03 (first_cp > 30) are filtered
-        // out; the scan continues past them to 0x04 and fills the limit.
-        let pkgs = client.get_system_packages(30, None, 2).await.unwrap();
-        assert_eq!(pkgs.len(), 2);
-        assert_eq!(pkgs[0].original_id[31], 1);
-        assert_eq!(pkgs[1].original_id[31], 4);
+        // A version indexed without its `packages` row fails the read rather than ending the
+        // listing early.
+        mock.insert_row(
+            tables::packages_by_checkpoint::NAME,
+            tables::packages_by_checkpoint::encode_key(8, id_a.as_ref(), 2),
+            tables::packages_by_checkpoint::encode(),
+        )
+        .await;
+        assert!(
+            list(&mut client, Excluded(before), Unbounded, 10, false)
+                .await
+                .is_err()
+        );
     }
 }

@@ -55,9 +55,9 @@ use dashmap::mapref::entry::Entry as DashMapEntry;
 use futures::{FutureExt, future::BoxFuture};
 use moka::sync::SegmentedCache as MokaCache;
 use mysten_common::ZipDebugEqIteratorExt;
+use mysten_common::debug_fatal;
 use mysten_common::random_util::randomize_cache_capacity_in_tests;
 use mysten_common::sync::notify_read::NotifyRead;
-use mysten_common::{debug_fatal, debug_fatal_no_invariant};
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
@@ -95,6 +95,7 @@ use tap::TapOptional;
 use tracing::{debug, info, instrument, trace, warn};
 
 use super::ExecutionCacheAPI;
+use super::FoundObjectOrTombstone;
 use super::cache_types::Ticket;
 use super::{
     Batch, CheckpointCache, ExecutionCacheCommit, ExecutionCacheMetrics, ExecutionCacheReconfigAPI,
@@ -132,6 +133,28 @@ impl ObjectEntry {
         match self {
             ObjectEntry::Deleted | ObjectEntry::Wrapped => true,
             ObjectEntry::Object(_) => false,
+        }
+    }
+
+    /// This entry as the entry of `object_id` at `version`: the object, or the tombstone of the
+    /// deletion or wrap at `version`.
+    fn into_object_or_tombstone(
+        self,
+        object_id: ObjectID,
+        version: SequenceNumber,
+    ) -> ObjectOrTombstone {
+        match self {
+            ObjectEntry::Object(object) => ObjectOrTombstone::Object(object),
+            ObjectEntry::Deleted => ObjectOrTombstone::Tombstone((
+                object_id,
+                version,
+                ObjectDigest::OBJECT_DIGEST_DELETED,
+            )),
+            ObjectEntry::Wrapped => ObjectOrTombstone::Tombstone((
+                object_id,
+                version,
+                ObjectDigest::OBJECT_DIGEST_WRAPPED,
+            )),
         }
     }
 }
@@ -987,20 +1010,21 @@ impl WritebackCache {
         }
 
         // Write children before parents to ensure that readers do not observe a parent object
-        // before its most recent children are visible.
+        // before its most recent children are visible. Also write packages first.
         for (object_id, object) in written.iter() {
-            if object.is_child_object() {
+            if object.is_child_object() || object.is_package() {
                 self.write_object_entry(object_id, object.version(), object.clone().into());
+            }
+
+            if object.is_package() {
+                debug!("caching package: {:?}", object.compute_object_reference());
+                self.packages
+                    .insert(*object_id, PackageObject::new(object.clone()));
             }
         }
         for (object_id, object) in written.iter() {
-            if !object.is_child_object() {
+            if !object.is_child_object() && !object.is_package() {
                 self.write_object_entry(object_id, object.version(), object.clone().into());
-                if object.is_package() {
-                    debug!("caching package: {:?}", object.compute_object_reference());
-                    self.packages
-                        .insert(*object_id, PackageObject::new(object.clone()));
-                }
             }
         }
 
@@ -1400,6 +1424,7 @@ impl WritebackCache {
         }
 
         self.dirty.clear();
+        self.set_backpressure(0);
 
         info!("clearing old transaction locks");
         self.object_locks.clear();
@@ -1480,6 +1505,7 @@ impl AccountFundsRead for WritebackCache {
             ObjectCacheRead::get_object(self, &SUI_ACCUMULATOR_ROOT_OBJECT_ID)
                 .unwrap()
                 .version();
+        let starting_root_version = pre_root_version;
         let mut loop_iter = 0;
         loop {
             loop_iter += 1;
@@ -1491,10 +1517,12 @@ impl AccountFundsRead for WritebackCache {
                     .unwrap()
                     .version();
             if pre_root_version == post_root_version {
-                if loop_iter > 3 {
-                    debug_fatal_no_invariant!(
-                        "Root version stabilized after {} iterations during MVCC read",
-                        loop_iter
+                if loop_iter > 10 {
+                    debug!(
+                        iterations = loop_iter,
+                        starting_root_version = %starting_root_version,
+                        ending_root_version = %post_root_version,
+                        "Root version stabilized after multiple iterations during MVCC read"
                     );
                 }
                 return (value, pre_root_version);
@@ -1733,11 +1761,16 @@ impl ObjectCacheRead for WritebackCache {
                     true
                 } else {
                     match key {
+                        // See multi_input_objects_available: a consensus input is not satisfied
+                        // by an object at the same version on a different stream.
                         InputKey::VersionedObject { id, version } => {
-                            matches!(
-                                self.get_object_by_key_cache_only(&id.id(), *version),
-                                CacheResult::Hit(_)
-                            )
+                            match self.get_object_by_key_cache_only(&id.id(), *version) {
+                                CacheResult::Hit(object) => {
+                                    !matches!(id, FullObjectID::Consensus(_))
+                                        || object.full_id() == *id
+                                }
+                                _ => false,
+                            }
                         }
                         InputKey::Package { id } => self.packages.contains_key(id),
                     }
@@ -1912,6 +1945,47 @@ impl ObjectCacheRead for WritebackCache {
         )
     }
 
+    fn find_object_or_tombstone_lt_or_eq_version_unlocked(
+        &self,
+        object_id: ObjectID,
+        version_bound: SequenceNumber,
+    ) -> Option<FoundObjectOrTombstone> {
+        // Copied out under the shard's read lock, which is released at the end of the statement,
+        // before the store read.
+        let uncommitted = self.dirty.objects.get(&object_id).and_then(|versions| {
+            versions
+                .all_versions_lt_or_eq_descending(&version_bound)
+                .next()
+                .map(|(version, entry)| (*version, entry.clone()))
+        });
+        // `commit_transaction_outputs` writes a version to the store before
+        // `flush_objects_from_dirty_to_cached` removes it from the dirty set, so a version that
+        // left the dirty set after the read above is in the store now.
+        let committed = self
+            .record_db_get("object_or_tombstone_lt_or_eq_version_unlocked")
+            .perpetual_tables
+            .find_object_or_tombstone_lt_or_eq_version(object_id, version_bound)
+            .expect("db error");
+        let committed_version = committed.as_ref().map(|committed| match committed {
+            ObjectOrTombstone::Object(object) => object.version(),
+            ObjectOrTombstone::Tombstone((_, version, _)) => *version,
+        });
+        match uncommitted {
+            Some((version, entry))
+                if committed_version.is_none_or(|committed| committed < version) =>
+            {
+                Some(FoundObjectOrTombstone {
+                    entry: entry.into_object_or_tombstone(object_id, version),
+                    committed: false,
+                })
+            }
+            _ => committed.map(|entry| FoundObjectOrTombstone {
+                entry,
+                committed: true,
+            }),
+        }
+    }
+
     fn get_sui_system_state_object_unsafe(&self) -> SuiResult<SuiSystemState> {
         get_sui_system_state(self)
     }
@@ -1995,6 +2069,19 @@ impl ObjectCacheRead for WritebackCache {
             },
         )?;
         Ok(obj.compute_object_reference())
+    }
+
+    fn object_versions_iter(
+        &self,
+        object_id: ObjectID,
+        versions: std::ops::RangeInclusive<SequenceNumber>,
+        descending: bool,
+    ) -> SuiResult<Box<dyn Iterator<Item = SuiResult<ObjectOrTombstone>> + '_>> {
+        let versions = self
+            .store
+            .perpetual_tables
+            .object_versions_iter(object_id, versions, descending)?;
+        Ok(Box::new(versions))
     }
 
     fn get_highest_pruned_checkpoint(&self) -> Option<CheckpointSequenceNumber> {
@@ -2371,6 +2458,13 @@ impl TransactionCacheRead for WritebackCache {
         )
     }
 
+    fn get_highest_pruned_effects_checkpoint(&self) -> Option<CheckpointSequenceNumber> {
+        self.store
+            .perpetual_tables
+            .get_highest_pruned_effects_checkpoint()
+            .expect("db error")
+    }
+
     fn take_accumulator_events(&self, digest: &TransactionDigest) -> Option<Vec<AccumulatorEvent>> {
         self.dirty
             .pending_transaction_writes
@@ -2454,12 +2548,6 @@ impl GlobalStateHashStore for WritebackCache {
         epoch: EpochId,
     ) -> SuiResult<Option<(CheckpointSequenceNumber, GlobalStateHash)>> {
         self.store.get_root_state_hash_for_epoch(epoch)
-    }
-
-    fn get_root_state_hash_for_highest_epoch(
-        &self,
-    ) -> SuiResult<Option<(EpochId, (CheckpointSequenceNumber, GlobalStateHash))>> {
-        self.store.get_root_state_hash_for_highest_epoch()
     }
 
     fn insert_state_hash_for_epoch(

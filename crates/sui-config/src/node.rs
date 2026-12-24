@@ -71,8 +71,12 @@ pub struct NodeConfig {
     pub db_path: PathBuf,
     #[serde(default = "default_grpc_address")]
     pub network_address: Multiaddr,
-    #[serde(default = "default_json_rpc_address")]
-    pub json_rpc_address: SocketAddr,
+    /// Deprecated: set `rpc.http-address` instead, which takes precedence. A
+    /// fullnode whose config sets neither listens on `0.0.0.0:9000`. The key
+    /// keeps its historical name from when the JSON-RPC service was also
+    /// served on this address. Validators do not use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_rpc_address: Option<SocketAddr>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rpc: Option<crate::RpcConfig>,
@@ -90,36 +94,6 @@ pub struct NodeConfig {
     /// For validator nodes this is expected to be `None`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fullnode_sync_mode: Option<FullNodeSyncMode>,
-
-    #[serde(default = "default_enable_index_processing")]
-    pub enable_index_processing: bool,
-
-    /// When true, post-processing (JSON-RPC indexing and event emission) runs
-    /// synchronously on the execution path instead of being spawned to a
-    /// background thread. This is the legacy behavior and can be used as a
-    /// rollback mechanism or for testing.
-    #[serde(default)]
-    pub sync_post_process_one_tx: bool,
-
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub remove_deprecated_tables: bool,
-
-    #[serde(default)]
-    /// Determines the jsonrpc server type as either:
-    /// - 'websocket' for a websocket based service (deprecated)
-    /// - 'http' for an http based service
-    /// - 'both' for both a websocket and http based service (deprecated)
-    pub jsonrpc_server_type: Option<ServerType>,
-
-    /// When true, the JSON-RPC HTTP service is not started. This only stops the
-    /// node from serving JSON-RPC requests; it is independent of JSON-RPC
-    /// indexing (see `enable_index_processing`), which continues to run. This
-    /// lets a node keep indexing while no longer exposing the JSON-RPC service,
-    /// and it does not affect the gRPC/REST service served on the same address.
-    /// Defaults to false so the service stays enabled unless explicitly turned
-    /// off.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub disable_json_rpc: bool,
 
     #[serde(default)]
     pub grpc_load_shed: Option<bool>,
@@ -159,15 +133,6 @@ pub struct NodeConfig {
     #[serde(default)]
     pub expensive_safety_check_config: ExpensiveSafetyCheckConfig,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name_service_package_address: Option<SuiAddress>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name_service_registry_id: Option<ObjectID>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name_service_reverse_registry_id: Option<ObjectID>,
-
     #[serde(default)]
     pub transaction_deny_config: TransactionDenyConfig,
 
@@ -192,15 +157,6 @@ pub struct NodeConfig {
 
     #[serde(default)]
     pub state_snapshot_write_config: StateSnapshotConfig,
-
-    #[serde(default)]
-    pub indexer_max_subscriptions: Option<usize>,
-
-    #[serde(default = "default_transaction_kv_store_config")]
-    pub transaction_kv_store_read_config: TransactionKeyValueStoreReadConfig,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub transaction_kv_store_write_config: Option<TransactionKeyValueStoreWriteConfig>,
 
     #[serde(default = "default_jwk_fetch_interval_seconds")]
     pub jwk_fetch_interval_seconds: u64,
@@ -242,10 +198,17 @@ pub struct NodeConfig {
     pub enable_soft_bundle: bool,
 
     /// Whether the simulate API restricts returned transactions to this node's preferred
-    /// proposers (`TransactionExpiration::Validity`). Disabling falls back to `ValidDuring`,
-    /// or no expiration for coin-paid transactions.
+    /// proposers (`TransactionExpiration::Validity`). Enabled by default. When it is false,
+    /// simulate falls back to `ValidDuring`, or no expiration for coin-paid transactions.
     #[serde(default = "bool_true")]
     pub enable_simulate_allowed_proposers: bool,
+
+    /// Lets an operator disable staggered submission on this node. The
+    /// `staggered_submission_signal` protocol flag controls the network-wide rollout.
+    /// Staggering runs only when both are enabled. When this is false, the signal is
+    /// still computed and logged but never turns staggering on.
+    #[serde(default = "bool_true")]
+    pub enable_staggered_submission_signal: bool,
 
     #[serde(default)]
     pub verifier_signing_config: VerifierSigningConfig,
@@ -288,11 +251,11 @@ pub struct NodeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transaction_driver_config: Option<TransactionDriverConfig>,
 
-    /// When set, consensus pulls transactions directly from a validator-side pool
-    /// instead of the admission-queue drain thread pushing them. This takes
+    /// Consensus pulls transactions directly from a validator-side pool instead of
+    /// the admission-queue drain thread pushing them. Enabled by default; this takes
     /// precedence over `authority_overload_config.admission_queue_enabled`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub consensus_transaction_pool: Option<ConsensusTransactionPoolConfig>,
+    #[serde(default)]
+    pub consensus_transaction_pool: ConsensusTransactionPoolConfig,
 
     /// Configuration for congestion tracker binary logging.
     /// When set, enables per-commit binary logs of congestion tracker state.
@@ -335,19 +298,118 @@ impl Default for TransactionDriverConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+/// The consensus transaction pool caps the serialized bytes of queued user-lane entries
+/// at this value when `max_pending_user_bytes` is unset.
+pub const DEFAULT_MAX_PENDING_USER_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Staggered (held) submissions may occupy this percentage of the consensus transaction
+/// pool's user-lane capacities when `staggered-held-quota-percent` is unset.
+pub const DEFAULT_STAGGERED_HELD_QUOTA_PERCENT: u8 = 75;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct ConsensusTransactionPoolConfig {
+    /// Set false to fall back to the push-based admission queue.
+    #[serde(default = "bool_true")]
+    pub enabled: bool,
+
     /// Maximum queued user-lane entries. A soft bundle counts as one entry,
     /// matching the existing admission queue. Defaults to the consensus
     /// `max_pending_transactions` setting.
     pub max_pending_transactions: Option<usize>,
+
+    /// Set false to disable the rate limit on proposed user transaction bytes.
+    #[serde(default = "bool_true")]
+    pub rate_limit_user_bytes: bool,
+
+    /// Rate limit on serialized user transaction bytes this validator proposes,
+    /// as a token bucket that holds one second of budget or one full block,
+    /// whichever is larger. System transactions are not limited. Defaults to
+    /// two maximum-size blocks per second (`max_transactions_in_block_bytes`).
+    /// Must be greater than zero.
+    pub max_user_bytes_per_second: Option<u64>,
+
+    /// Drop user-lane entries that have waited at least this many seconds,
+    /// bounding how long a transaction sits in the pool rather than only how many
+    /// are queued. Defaults to 60 seconds when unset or `~`; 0 disables expiry.
+    /// A value below the longest staggered-submission hold (about 5 seconds)
+    /// expires held entries before this validator can propose them.
+    pub max_queue_age_secs: Option<u64>,
+
+    /// Cap on the total serialized bytes of queued user-lane entries, enforced
+    /// alongside `max_pending_transactions`. Entries are evicted lowest gas price
+    /// first to stay within it. Defaults to 256 MiB when unset; 0 disables the cap.
+    /// A non-zero value below `max_transactions_in_block_bytes` is raised to it, so
+    /// that a maximum-size bundle can always be admitted to an empty queue.
+    pub max_pending_user_bytes: Option<u64>,
+
+    /// Percentage of `max_pending_transactions` and of `max_pending_user_bytes` that
+    /// staggered (held) submissions may occupy. Held submissions over the quota are
+    /// refused with a retriable error. The rest of the capacity stays available for
+    /// submissions that this validator proposes without a hold, which cannot evict held
+    /// entries at the same gas price. Defaults to 75. Must be between 1 and 100.
+    pub staggered_held_quota_percent: Option<u8>,
+}
+
+impl Default for ConsensusTransactionPoolConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_pending_transactions: None,
+            rate_limit_user_bytes: true,
+            max_user_bytes_per_second: None,
+            max_queue_age_secs: None,
+            max_pending_user_bytes: None,
+            staggered_held_quota_percent: None,
+        }
+    }
 }
 
 impl ConsensusTransactionPoolConfig {
     pub fn max_pending_transactions(&self, consensus_config: &ConsensusConfig) -> usize {
         self.max_pending_transactions
             .unwrap_or_else(|| consensus_config.max_pending_transactions())
+    }
+
+    pub fn max_user_bytes_per_second(&self, max_transactions_in_block_bytes: u64) -> Option<u64> {
+        self.rate_limit_user_bytes.then(|| {
+            self.max_user_bytes_per_second
+                .unwrap_or(max_transactions_in_block_bytes.saturating_mul(2))
+        })
+    }
+
+    pub const MIN_RECOMMENDED_MAX_QUEUE_AGE: Duration = Duration::from_secs(10);
+
+    pub fn max_queue_age(&self) -> Option<Duration> {
+        match self.max_queue_age_secs {
+            Some(0) => None,
+            Some(secs) => Some(Duration::from_secs(secs)),
+            None => Some(Duration::from_secs(60)),
+        }
+    }
+
+    pub fn max_pending_user_bytes(&self) -> Option<u64> {
+        match self.max_pending_user_bytes {
+            Some(0) => None,
+            Some(bytes) => Some(bytes),
+            None => Some(DEFAULT_MAX_PENDING_USER_BYTES),
+        }
+    }
+
+    pub fn staggered_held_quota_percent(&self) -> u8 {
+        self.staggered_held_quota_percent
+            .unwrap_or(DEFAULT_STAGGERED_HELD_QUOTA_PERCENT)
+    }
+
+    /// Checked at node startup. The pool is built at the start of each validator epoch, so
+    /// an invalid value found there would crash the node during reconfiguration.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let percent = self.staggered_held_quota_percent();
+        anyhow::ensure!(
+            (1..=100).contains(&percent),
+            "consensus-transaction-pool.staggered-held-quota-percent ({percent}) must be between 1 and 100",
+        );
+        Ok(())
     }
 }
 
@@ -524,6 +586,18 @@ pub struct ExecutionTimeObserverConfig {
     /// If unspecified, this will default to `false`.
     pub report_object_utilization_metric_with_full_id: Option<bool>,
 
+    /// Map from object ID to a human-readable name. Utilization of each listed object is
+    /// reported in the `epoch_execution_time_observer_tracked_object_utilization` metric,
+    /// labeled with both the full object ID and the name, regardless of whether the object
+    /// has ever been overutilized. This does not affect the bucketed per-object
+    /// utilization metric.
+    ///
+    /// Use this to precisely monitor a small number of known hot objects without enabling
+    /// `report_object_utilization_metric_with_full_id`.
+    ///
+    /// If unspecified, this will default to an empty map.
+    pub object_utilization_metric_tracked_ids: Option<BTreeMap<ObjectID, String>>,
+
     /// Unless target object utilization is exceeded by at least this amount, no observation
     /// will be shared with consensus.
     ///
@@ -600,6 +674,13 @@ impl ExecutionTimeObserverConfig {
     pub fn report_object_utilization_metric_with_full_id(&self) -> bool {
         self.report_object_utilization_metric_with_full_id
             .unwrap_or(false)
+    }
+
+    pub fn object_utilization_metric_tracked_ids(&self) -> impl Iterator<Item = (&ObjectID, &str)> {
+        self.object_utilization_metric_tracked_ids
+            .iter()
+            .flatten()
+            .map(|(id, name)| (id, name.as_str()))
     }
 
     pub fn observation_sharing_object_utilization_threshold(&self) -> Duration {
@@ -844,41 +925,6 @@ impl ExecutionCacheConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ServerType {
-    WebSocket,
-    Http,
-    Both,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct TransactionKeyValueStoreReadConfig {
-    #[serde(default = "default_base_url")]
-    pub base_url: String,
-
-    #[serde(default = "default_cache_size")]
-    pub cache_size: u64,
-}
-
-impl Default for TransactionKeyValueStoreReadConfig {
-    fn default() -> Self {
-        Self {
-            base_url: default_base_url(),
-            cache_size: default_cache_size(),
-        }
-    }
-}
-
-fn default_base_url() -> String {
-    "https://transactions.sui.io/".to_string()
-}
-
-fn default_cache_size() -> u64 {
-    100_000
-}
-
 fn default_jwk_fetch_interval_seconds() -> u64 {
     3600
 }
@@ -907,6 +953,7 @@ pub fn default_zklogin_oauth_providers() -> BTreeMap<Chain, BTreeSet<String>> {
         "AwsTenant-region:eu-west-3-tenant_id:eu-west-3_gGVCx53Es".to_string(), // Trace, external partner
         "EveFrontier".to_string(),
         "TestEveFrontier".to_string(),
+        "PtuEveFrontier".to_string(),
         "AwsTenant-region:ap-southeast-1-tenant_id:ap-southeast-1_2QQPyQXDz".to_string(), // Decot, external partner
         "AwsTenant-region:eu-north-1-tenant_id:eu-north-1_Bpct2JyBg".to_string(), // test Gamma Prime, external partner
         "AwsTenant-region:eu-north-1-tenant_id:eu-north-1_4HdQTpt3E".to_string(), // Gamma Prime, external partner
@@ -928,6 +975,7 @@ pub fn default_zklogin_oauth_providers() -> BTreeMap<Chain, BTreeSet<String>> {
         "FanTV".to_string(),
         "EveFrontier".to_string(),
         "TestEveFrontier".to_string(),
+        "PtuEveFrontier".to_string(),
         "AwsTenant-region:ap-southeast-1-tenant_id:ap-southeast-1_2QQPyQXDz".to_string(), // Decot, external partner
         "AwsTenant-region:eu-north-1-tenant_id:eu-north-1_Bpct2JyBg".to_string(), // test Gamma Prime, external partner
         "AwsTenant-region:eu-north-1-tenant_id:eu-north-1_4HdQTpt3E".to_string(), // Gamma Prime, external partner
@@ -938,16 +986,8 @@ pub fn default_zklogin_oauth_providers() -> BTreeMap<Chain, BTreeSet<String>> {
     map
 }
 
-fn default_transaction_kv_store_config() -> TransactionKeyValueStoreReadConfig {
-    TransactionKeyValueStoreReadConfig::default()
-}
-
 fn default_authority_store_pruning_config() -> AuthorityStorePruningConfig {
     AuthorityStorePruningConfig::default()
-}
-
-pub fn default_enable_index_processing() -> bool {
-    true
 }
 
 fn default_grpc_address() -> Multiaddr {
@@ -974,7 +1014,7 @@ pub fn default_admin_interface_port() -> u16 {
     1337
 }
 
-pub fn default_json_rpc_address() -> SocketAddr {
+pub fn default_fullnode_http_address() -> SocketAddr {
     use std::net::{IpAddr, Ipv4Addr};
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 9000)
 }
@@ -998,6 +1038,12 @@ fn is_true(value: &bool) -> bool {
 impl Config for NodeConfig {}
 
 impl NodeConfig {
+    /// Same as `Config::load`, but not generic, so the deserializer is compiled in this crate
+    /// instead of in each binary that loads a node config.
+    pub fn load_from_path(path: &Path) -> Result<Self, anyhow::Error> {
+        <Self as Config>::load(path)
+    }
+
     pub fn protocol_key_pair(&self) -> &AuthorityKeyPair {
         self.protocol_key_pair.authority_keypair()
     }
@@ -1060,6 +1106,17 @@ impl NodeConfig {
         self.consensus_config.as_ref()
     }
 
+    /// The address a fullnode serves plaintext RPC on: `rpc.http-address`,
+    /// then the deprecated `json-rpc-address`, then `0.0.0.0:9000`. Validators
+    /// serve plaintext only on `rpc.http-address`.
+    pub fn fullnode_http_address(&self) -> SocketAddr {
+        self.rpc
+            .as_ref()
+            .and_then(|rpc| rpc.http_address)
+            .or(self.json_rpc_address)
+            .unwrap_or_else(default_fullnode_http_address)
+    }
+
     /// Returns the node role as declared by configuration. This is the
     /// *intended* role used for one-time startup decisions (e.g. whether to
     /// create RPC servers or index stores). The authoritative per-epoch role
@@ -1113,17 +1170,6 @@ impl NodeConfig {
                     .unwrap_or(NonZeroUsize::new(5).unwrap()),
                 remote_store_config: ObjectStoreConfig::default(),
             })
-    }
-
-    pub fn jsonrpc_server_type(&self) -> ServerType {
-        self.jsonrpc_server_type.unwrap_or(ServerType::Http)
-    }
-
-    /// Whether the JSON-RPC HTTP service should be served. This gates only the
-    /// JSON-RPC endpoints; the gRPC/REST service and JSON-RPC indexing are
-    /// unaffected.
-    pub fn json_rpc_enabled(&self) -> bool {
-        !self.disable_json_rpc
     }
 
     pub fn rpc(&self) -> Option<&crate::RpcConfig> {
@@ -1246,9 +1292,6 @@ pub struct ExpensiveSafetyCheckConfig {
     /// Disable state consistency check even when we are running in debug mode.
     #[serde(default)]
     force_disable_state_consistency_check: bool,
-
-    #[serde(default)]
-    enable_secondary_index_checks: bool,
     // TODO: Add more expensive checks here
 }
 
@@ -1260,14 +1303,6 @@ impl ExpensiveSafetyCheckConfig {
             force_disable_epoch_sui_conservation_check: false,
             enable_state_consistency_check: true,
             force_disable_state_consistency_check: false,
-            enable_secondary_index_checks: false, // Disable by default for now
-        }
-    }
-
-    pub fn new_enable_all_with_secondary_index_checks() -> Self {
-        Self {
-            enable_secondary_index_checks: true,
-            ..Self::new_enable_all()
         }
     }
 
@@ -1278,7 +1313,6 @@ impl ExpensiveSafetyCheckConfig {
             force_disable_epoch_sui_conservation_check: true,
             enable_state_consistency_check: false,
             force_disable_state_consistency_check: true,
-            enable_secondary_index_checks: false,
         }
     }
 
@@ -1302,10 +1336,6 @@ impl ExpensiveSafetyCheckConfig {
 
     pub fn enable_deep_per_tx_sui_conservation_check(&self) -> bool {
         self.enable_deep_per_tx_sui_conservation_check || cfg!(debug_assertions)
-    }
-
-    pub fn enable_secondary_index_checks(&self) -> bool {
-        self.enable_secondary_index_checks
     }
 }
 
@@ -1370,6 +1400,26 @@ pub struct AuthorityStorePruningConfig {
     /// wall-clock deletion SLA.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc_store_bitmap_periodic_compaction_days: Option<u64>,
+    /// Number of per-checkpoint RocksDB snapshots the embedded RPC store
+    /// retains in memory. The store's synchronizer takes a snapshot each
+    /// time every pipeline in its cohort has committed a checkpoint; once
+    /// this many are retained, each new one evicts the oldest. Zero
+    /// disables snapshotting.
+    ///
+    /// These snapshots back consistent pagination and checkpoint-pinned
+    /// reads on `StateService`. Retaining them prevents compaction from
+    /// dropping keys overwritten or deleted after the oldest retained
+    /// snapshot, and from combining merge operands that a snapshot
+    /// separates, so a key merged in many checkpoints (a balance, the
+    /// current bitmap bucket) keeps up to one operand per checkpoint in
+    /// the window for reads to fold. Larger values therefore cost disk
+    /// space, compaction work, and read latency. At ~4 checkpoints per
+    /// second, the default of 15,000 snapshots spans about an hour.
+    #[serde(
+        default = "default_rpc_store_num_checkpoint_snapshots_to_retain",
+        skip_serializing_if = "is_default_rpc_store_num_checkpoint_snapshots_to_retain"
+    )]
+    pub rpc_store_num_checkpoint_snapshots_to_retain: usize,
     /// number of epochs to keep the latest version of transactions and effects for
     #[serde(skip_serializing_if = "Option::is_none")]
     pub num_epochs_to_retain_for_checkpoints: Option<u64>,
@@ -1378,8 +1428,6 @@ pub struct AuthorityStorePruningConfig {
     pub killswitch_tombstone_pruning: bool,
     #[serde(default = "default_smoothing", skip_serializing_if = "is_true")]
     pub smooth: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub num_epochs_to_retain_for_indexes: Option<u64>,
 }
 
 fn default_num_latest_epoch_dbs_to_retain() -> usize {
@@ -1406,6 +1454,16 @@ fn default_periodic_compaction_threshold_days() -> Option<usize> {
     Some(1)
 }
 
+const DEFAULT_RPC_STORE_NUM_CHECKPOINT_SNAPSHOTS_TO_RETAIN: usize = 15_000;
+
+fn default_rpc_store_num_checkpoint_snapshots_to_retain() -> usize {
+    DEFAULT_RPC_STORE_NUM_CHECKPOINT_SNAPSHOTS_TO_RETAIN
+}
+
+fn is_default_rpc_store_num_checkpoint_snapshots_to_retain(value: &usize) -> bool {
+    *value == DEFAULT_RPC_STORE_NUM_CHECKPOINT_SNAPSHOTS_TO_RETAIN
+}
+
 impl Default for AuthorityStorePruningConfig {
     fn default() -> Self {
         Self {
@@ -1417,10 +1475,11 @@ impl Default for AuthorityStorePruningConfig {
             max_transactions_in_batch: default_max_transactions_in_batch(),
             periodic_compaction_threshold_days: None,
             rpc_store_bitmap_periodic_compaction_days: None,
+            rpc_store_num_checkpoint_snapshots_to_retain:
+                default_rpc_store_num_checkpoint_snapshots_to_retain(),
             num_epochs_to_retain_for_checkpoints: if cfg!(msim) { Some(2) } else { None },
             killswitch_tombstone_pruning: false,
             smooth: true,
-            num_epochs_to_retain_for_indexes: None,
         }
     }
 }
@@ -1471,8 +1530,6 @@ pub struct DBCheckpointConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object_store_config: Option<ObjectStoreConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub perform_index_db_checkpoints_at_epoch_end: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub prune_and_compact_before_upload: Option<bool>,
 }
 
@@ -1517,17 +1574,6 @@ pub struct StateSnapshotConfig {
     /// and are intended to be kept indefinitely.
     #[serde(default)]
     pub archive_interval_epochs: u64,
-}
-
-#[derive(Default, Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct TransactionKeyValueStoreWriteConfig {
-    pub aws_access_key_id: String,
-    pub aws_secret_access_key: String,
-    pub aws_region: String,
-    pub table_name: String,
-    pub bucket_name: String,
-    pub concurrency: usize,
 }
 
 /// Configuration for the threshold(s) at which we consider the system
@@ -1589,8 +1635,8 @@ pub struct AuthorityOverloadConfig {
 
     // Enables use of a gas-price-based priority queue for load shedding of
     // transactions at admission time. If false, when consensus is saturated, transactions
-    // are rejected with TooManyTransactionsPendingConsensus. Ignored when
-    // `consensus_transaction_pool` is configured.
+    // are rejected with TooManyTransactionsPendingConsensus. Ignored unless
+    // `consensus_transaction_pool.enabled` is set false.
     #[serde(default = "default_admission_queue_enabled")]
     pub admission_queue_enabled: bool,
 
@@ -1775,7 +1821,7 @@ impl KeyPairWithPath {
         let cell: OnceCell<Arc<SuiKeyPair>> = OnceCell::new();
         // OK to unwrap panic because authority should not start without all keypairs loaded.
         cell.set(Arc::new(read_keypair_from_file(&path).unwrap_or_else(
-            |e| panic!("Invalid keypair file at path {:?}: {e}", &path),
+            |e| panic!("Invalid keypair file at path {:?}: {e}", path),
         )))
         .expect("Failed to set keypair");
         Self {
@@ -1837,7 +1883,7 @@ impl AuthorityKeyPairWithPath {
         // OK to unwrap panic because authority should not start without all keypairs loaded.
         cell.set(Arc::new(
             read_authority_keypair_from_file(&path)
-                .unwrap_or_else(|_| panic!("Invalid authority keypair file at path {:?}", &path)),
+                .unwrap_or_else(|_| panic!("Invalid authority keypair file at path {:?}", path)),
         ))
         .expect("Failed to set authority keypair");
         Self {
@@ -1854,7 +1900,7 @@ impl AuthorityKeyPairWithPath {
                     // OK to unwrap panic because authority should not start without all keypairs loaded.
                     Arc::new(
                         read_authority_keypair_from_file(path).unwrap_or_else(|_| {
-                            panic!("Invalid authority keypair file {:?}", &path)
+                            panic!("Invalid authority keypair file {:?}", path)
                         }),
                     )
                 }
@@ -1927,13 +1973,19 @@ where
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::time::Duration;
 
     use fastcrypto::traits::KeyPair;
     use rand::{SeedableRng, rngs::StdRng};
     use sui_keys::keypair_file::{write_authority_keypair_to_file, write_keypair_to_file};
+    use sui_types::base_types::ObjectID;
     use sui_types::crypto::{AuthorityKeyPair, NetworkKeyPair, SuiKeyPair, get_key_pair_from_rng};
 
-    use super::{AuthorityStorePruningConfig, Genesis, StateArchiveConfig};
+    use super::{
+        AuthorityStorePruningConfig, ConsensusTransactionPoolConfig,
+        DEFAULT_MAX_PENDING_USER_BYTES, DEFAULT_STAGGERED_HELD_QUOTA_PERCENT,
+        ExecutionTimeObserverConfig, Genesis, StateArchiveConfig,
+    };
     use crate::NodeConfig;
 
     #[test]
@@ -1988,6 +2040,133 @@ mod tests {
         assert_eq!(
             round_tripped.rpc_store_bitmap_periodic_compaction_days,
             Some(17)
+        );
+    }
+
+    #[test]
+    fn rpc_store_num_checkpoint_snapshots_to_retain_defaults_and_disable() {
+        assert_eq!(
+            AuthorityStorePruningConfig::default().rpc_store_num_checkpoint_snapshots_to_retain,
+            15_000
+        );
+
+        let omitted: AuthorityStorePruningConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(omitted.rpc_store_num_checkpoint_snapshots_to_retain, 15_000);
+
+        let disabled: AuthorityStorePruningConfig =
+            serde_yaml::from_str("rpc-store-num-checkpoint-snapshots-to-retain: 0").unwrap();
+        assert_eq!(disabled.rpc_store_num_checkpoint_snapshots_to_retain, 0);
+        let serialized_disabled = serde_yaml::to_string(&disabled).unwrap();
+        let round_tripped_disabled: AuthorityStorePruningConfig =
+            serde_yaml::from_str(&serialized_disabled).unwrap();
+        assert_eq!(
+            round_tripped_disabled.rpc_store_num_checkpoint_snapshots_to_retain,
+            0
+        );
+
+        let configured: AuthorityStorePruningConfig =
+            serde_yaml::from_str("rpc-store-num-checkpoint-snapshots-to-retain: 42").unwrap();
+        let serialized = serde_yaml::to_string(&configured).unwrap();
+        let round_tripped: AuthorityStorePruningConfig = serde_yaml::from_str(&serialized).unwrap();
+        assert_eq!(
+            round_tripped.rpc_store_num_checkpoint_snapshots_to_retain,
+            42
+        );
+    }
+
+    #[test]
+    fn max_queue_age_defaults_and_disable() {
+        let default = ConsensusTransactionPoolConfig::default();
+        assert_eq!(default.max_queue_age(), Some(Duration::from_secs(60)));
+
+        let configured = ConsensusTransactionPoolConfig {
+            max_queue_age_secs: Some(120),
+            ..Default::default()
+        };
+        assert_eq!(configured.max_queue_age(), Some(Duration::from_secs(120)));
+
+        let disabled = ConsensusTransactionPoolConfig {
+            max_queue_age_secs: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(disabled.max_queue_age(), None);
+
+        let parsed: ConsensusTransactionPoolConfig =
+            serde_yaml::from_str("max-queue-age-secs: 0").unwrap();
+        assert_eq!(parsed.max_queue_age(), None);
+        let parsed: ConsensusTransactionPoolConfig =
+            serde_yaml::from_str("max-queue-age-secs: 5").unwrap();
+        assert_eq!(parsed.max_queue_age(), Some(Duration::from_secs(5)));
+        let omitted: ConsensusTransactionPoolConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(omitted.max_queue_age(), Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn max_pending_user_bytes_defaults_and_disable() {
+        let default = ConsensusTransactionPoolConfig::default();
+        assert_eq!(
+            default.max_pending_user_bytes(),
+            Some(DEFAULT_MAX_PENDING_USER_BYTES)
+        );
+
+        let configured = ConsensusTransactionPoolConfig {
+            max_pending_user_bytes: Some(1024),
+            ..Default::default()
+        };
+        assert_eq!(configured.max_pending_user_bytes(), Some(1024));
+
+        let disabled = ConsensusTransactionPoolConfig {
+            max_pending_user_bytes: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(disabled.max_pending_user_bytes(), None);
+    }
+
+    #[test]
+    fn staggered_held_quota_percent_defaults() {
+        let omitted: ConsensusTransactionPoolConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(
+            omitted.staggered_held_quota_percent(),
+            DEFAULT_STAGGERED_HELD_QUOTA_PERCENT
+        );
+        let parsed: ConsensusTransactionPoolConfig =
+            serde_yaml::from_str("staggered-held-quota-percent: 100").unwrap();
+        assert_eq!(parsed.staggered_held_quota_percent(), 100);
+        parsed.validate().unwrap();
+        omitted.validate().unwrap();
+
+        for invalid in [0, 101] {
+            let config = ConsensusTransactionPoolConfig {
+                staggered_held_quota_percent: Some(invalid),
+                ..Default::default()
+            };
+            assert!(config.validate().is_err(), "{invalid} was accepted");
+        }
+    }
+
+    #[test]
+    fn execution_time_observer_config_tracked_ids() {
+        let omitted: ExecutionTimeObserverConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(omitted.object_utilization_metric_tracked_ids().count(), 0);
+
+        let yaml = r#"
+            object-utilization-metric-tracked-ids:
+              "0x0000000000000000000000000000000000000000000000000000000000000005": sui-system-state
+              "0xe05dafb5133bcffb8d59f4e12465dc0e9faeaa05e3e342a08fe135800e3e4407": deepbook-sui-usdc
+        "#;
+        let configured: ExecutionTimeObserverConfig = serde_yaml::from_str(yaml).unwrap();
+        let tracked: Vec<_> = configured.object_utilization_metric_tracked_ids().collect();
+        assert_eq!(tracked.len(), 2);
+        assert_eq!(
+            tracked[0],
+            (&ObjectID::from_single_byte(5), "sui-system-state")
+        );
+
+        let serialized = serde_yaml::to_string(&configured).unwrap();
+        let round_tripped: ExecutionTimeObserverConfig = serde_yaml::from_str(&serialized).unwrap();
+        assert_eq!(
+            round_tripped.object_utilization_metric_tracked_ids,
+            configured.object_utilization_metric_tracked_ids
         );
     }
 

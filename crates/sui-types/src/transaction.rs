@@ -14,6 +14,7 @@ use crate::coin::{
     COIN_MODULE_NAME, INTO_BALANCE_FUNC_NAME, PUT_FUNC_NAME, REDEEM_FUNDS_FUNC_NAME,
     SEND_FUNDS_FUNC_NAME,
 };
+use crate::coin_regulation::parse_seize_auth;
 use crate::coin_reservation::{
     CoinReservationResolverTrait, ParsedDigest, ParsedObjectRefWithdrawal,
 };
@@ -27,9 +28,9 @@ use crate::digests::{AdditionalConsensusStateDigest, SenderSignedDataDigest};
 use crate::digests::{ChainIdentifier, ConsensusCommitDigest};
 use crate::execution::{ExecutionTimeObservationKey, SharedInput};
 use crate::funds_accumulator::{FUNDS_ACCUMULATOR_MODULE_NAME, WITHDRAWAL_SPLIT_FUNC_NAME};
+use crate::gas::minimum_gas_budget;
 use crate::gas_coin::GAS;
 use crate::gas_model::gas_predicates::check_for_gas_price_too_high;
-use crate::gas_model::gas_v2::SuiCostTable;
 use crate::message_envelope::{Envelope, Message, TrustedEnvelope, VerifiedEnvelope};
 use crate::messages_checkpoint::CheckpointTimestamp;
 use crate::messages_consensus::{
@@ -82,7 +83,10 @@ mod transaction_serialization_tests;
 
 pub const TEST_ONLY_GAS_UNIT_FOR_TRANSFER: u64 = 10_000;
 pub const TEST_ONLY_GAS_UNIT_FOR_OBJECT_BASICS: u64 = 50_000;
-pub const TEST_ONLY_GAS_UNIT_FOR_PUBLISH: u64 = 70_000;
+// Multiplied by the reference gas price, this must cover the MIST-denominated publish charge on
+// top of the execution and storage costs of the fixture packages. At a reference gas price of 100
+// the budget is 2 SUI, and at 1000 it is 20 SUI, under the maximum budget.
+pub const TEST_ONLY_GAS_UNIT_FOR_PUBLISH: u64 = 20_000_000;
 pub const TEST_ONLY_GAS_UNIT_FOR_STAKING: u64 = 50_000;
 pub const TEST_ONLY_GAS_UNIT_FOR_GENERIC: u64 = 50_000;
 pub const TEST_ONLY_GAS_UNIT_FOR_SPLIT_COIN: u64 = 10_000;
@@ -211,6 +215,11 @@ pub enum WithdrawFrom {
         funder: SuiAddress,
         allowance: ObjectID,
     },
+    /// Seize from frozen `seized_from`'s balance under a `SeizeAuth` owned by the sender.
+    FrozenAddress {
+        seized_from: SuiAddress,
+        seize_auth: ObjectID,
+    },
     // TODO(address-balances): Add more options here, such as multi-party withdraws.
 }
 
@@ -248,12 +257,31 @@ impl FundsWithdrawalArg {
         }
     }
 
+    /// Seizes from `Balance<balance_type>` in the frozen `seized_from`'s address, gated by the
+    /// SeizeAuth object.
+    pub fn balance_from_frozen_address(
+        amount: u64,
+        balance_type: TypeTag,
+        seized_from: SuiAddress,
+        seize_auth: ObjectID,
+    ) -> Self {
+        Self {
+            reservation: Reservation::MaxAmountU64(amount),
+            type_arg: WithdrawalTypeArg::Balance(balance_type),
+            withdraw_from: WithdrawFrom::FrozenAddress {
+                seized_from,
+                seize_auth,
+            },
+        }
+    }
+
     /// The account debited by this withdrawal
     pub fn owner_for_withdrawal(&self, tx: &impl TransactionDataAPI) -> SuiAddress {
         match &self.withdraw_from {
             WithdrawFrom::Sender => tx.sender(),
             WithdrawFrom::Sponsor => tx.gas_owner(),
             WithdrawFrom::SenderAllowance { funder, .. } => *funder,
+            WithdrawFrom::FrozenAddress { seized_from, .. } => *seized_from,
         }
     }
 }
@@ -536,6 +564,7 @@ pub enum EndOfEpochTransactionKind {
     AddressAliasStateCreate,
     WriteAccumulatorStorageCost(WriteAccumulatorStorageCost),
     ForwardingAddressRegistryCreate,
+    FreezeListCreate,
 }
 
 impl EndOfEpochTransactionKind {
@@ -601,6 +630,10 @@ impl EndOfEpochTransactionKind {
 
     pub fn new_forwarding_address_registry_create() -> Self {
         Self::ForwardingAddressRegistryCreate
+    }
+
+    pub fn new_freeze_list_create() -> Self {
+        Self::FreezeListCreate
     }
 
     pub fn new_bridge_create(chain_identifier: ChainIdentifier) -> Self {
@@ -672,6 +705,7 @@ impl EndOfEpochTransactionKind {
                 }]
             }
             Self::ForwardingAddressRegistryCreate => vec![],
+            Self::FreezeListCreate => vec![],
         }
     }
 
@@ -714,6 +748,7 @@ impl EndOfEpochTransactionKind {
                 Either::Left(vec![SharedInputObject::SUI_SYSTEM_OBJ].into_iter())
             }
             Self::ForwardingAddressRegistryCreate => Either::Right(iter::empty()),
+            Self::FreezeListCreate => Either::Right(iter::empty()),
         }
     }
 
@@ -809,6 +844,13 @@ impl EndOfEpochTransactionKind {
                 if !config.create_forwarding_address_registry() {
                     return Err(UserInputError::Unsupported(
                         "forwarding address registry not enabled".to_string(),
+                    ));
+                }
+            }
+            Self::FreezeListCreate => {
+                if !config.create_freeze_list() {
+                    return Err(UserInputError::Unsupported(
+                        "freeze list not enabled".to_string(),
                     ));
                 }
             }
@@ -1037,6 +1079,31 @@ pub fn clear_gasless_tokens_for_testing() {
 }
 
 impl ProgrammableTransaction {
+    pub fn validate_argument_indices(&self) -> UserInputResult {
+        for (command_idx, command) in self.commands.iter().enumerate() {
+            for (argument_idx, argument) in command.arguments().enumerate() {
+                let index = match argument {
+                    Argument::Input(index) if *index as usize >= self.inputs.len() => *index,
+                    Argument::Result(index) | Argument::NestedResult(index, _)
+                        if *index as usize >= command_idx =>
+                    {
+                        *index
+                    }
+                    Argument::GasCoin
+                    | Argument::Input(_)
+                    | Argument::Result(_)
+                    | Argument::NestedResult(_, _) => continue,
+                };
+                return Err(UserInputError::InvalidArgumentIndex {
+                    command_idx,
+                    argument_idx,
+                    index,
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn has_shared_inputs(&self) -> bool {
         self.inputs
             .iter()
@@ -1593,17 +1660,20 @@ impl Command {
         })
     }
 
-    fn arguments(&self) -> impl Iterator<Item = &Argument> + '_ {
-        let (args, single): (&[Argument], Option<&Argument>) = match self {
-            Command::MoveCall(c) => (&c.arguments, None),
-            Command::TransferObjects(args, arg)
-            | Command::MergeCoins(arg, args)
-            | Command::SplitCoins(arg, args) => (args, Some(arg)),
-            Command::MakeMoveVec(_, args) => (args, None),
-            Command::Upgrade(_, _, _, arg) => (&[], Some(arg)),
-            Command::Publish(_, _) => (&[], None),
-        };
-        args.iter().chain(single)
+    /// Iterates over arguments in command-argument order.
+    pub(crate) fn arguments(&self) -> Box<dyn Iterator<Item = &Argument> + '_> {
+        match self {
+            Command::MoveCall(c) => Box::new(c.arguments.iter()),
+            Command::TransferObjects(args, recipient) => {
+                Box::new(args.iter().chain(std::iter::once(recipient)))
+            }
+            Command::SplitCoins(coin, amounts) | Command::MergeCoins(coin, amounts) => {
+                Box::new(std::iter::once(coin).chain(amounts))
+            }
+            Command::MakeMoveVec(_, args) => Box::new(args.iter()),
+            Command::Upgrade(_, _, _, arg) => Box::new(std::iter::once(arg)),
+            Command::Publish(_, _) => Box::new(std::iter::empty()),
+        }
     }
 }
 
@@ -1671,6 +1741,13 @@ impl ProgrammableTransaction {
                 value: config.max_input_objects().to_string()
             }
         );
+        fp_ensure!(
+            inputs.len() <= u16::MAX as usize,
+            UserInputError::SizeLimitExceeded {
+                limit: "maximum inputs in a programmable transaction".to_string(),
+                value: u16::MAX.to_string()
+            }
+        );
         for input in inputs {
             input.validity_check(config)?
         }
@@ -1689,6 +1766,9 @@ impl ProgrammableTransaction {
         }
         for command in commands {
             command.validity_check(config)?;
+        }
+        if config.validate_ptb_argument_indices() {
+            self.validate_argument_indices()?;
         }
 
         // If randomness is used, it must be enabled by protocol config.
@@ -1937,17 +2017,23 @@ impl TransactionKind {
         )
     }
 
-    pub fn mutates_implicitly_read_system_object(&self) -> bool {
-        self.shared_input_objects()
-            .any(|obj| obj.may_mutate() && obj.id.is_implicitly_read_system_object())
-    }
-
     pub fn is_accumulator_barrier_settle_tx(&self) -> bool {
         matches!(self, TransactionKind::ProgrammableSystemTransaction(_))
             && self.shared_input_objects().any(|obj| {
                 obj.id == SUI_ACCUMULATOR_ROOT_OBJECT_ID
                     && obj.mutability == SharedObjectMutability::Mutable
             })
+    }
+
+    /// Whether this is any accumulator settlement transaction (a settlement chunk or
+    /// the barrier); every one declares the accumulator root object as a shared input.
+    pub fn is_accumulator_settle_tx(&self) -> bool {
+        if let TransactionKind::ProgrammableSystemTransaction(pt) = self {
+            pt.shared_input_objects()
+                .any(|obj| obj.id == SUI_ACCUMULATOR_ROOT_OBJECT_ID)
+        } else {
+            false
+        }
     }
 
     /// If this is an accumulator barrier settlement transaction, returns its
@@ -2170,6 +2256,15 @@ impl TransactionKind {
         self.get_coin_reservation_obj_refs().next().is_some()
     }
 
+    /// Whether the transaction declares a funds withdrawal other than a seize, counting coin
+    /// reservation inputs. A transaction that seizes may not.
+    pub fn has_non_seize_withdrawals(&self) -> bool {
+        self.has_coin_reservations()
+            || self
+                .get_funds_withdrawals()
+                .any(|w| !matches!(w.withdraw_from, WithdrawFrom::FrozenAddress { .. }))
+    }
+
     pub fn validity_check(&self, config: &ProtocolConfig) -> UserInputResult {
         match self {
             TransactionKind::ProgrammableTransaction(p) => p.validity_check(config)?,
@@ -2379,6 +2474,9 @@ pub fn is_gasless_transaction(gas_data: &GasData, transaction_kind: &Transaction
     is_gas_paid_from_address_balance(gas_data, transaction_kind) && gas_data.price == 0
 }
 
+/// The largest `min_timestamp` or `max_timestamp` (Unix seconds), 9999-12-31T23:59:59Z.
+pub const MAX_EXPIRATION_TIMESTAMP_SECS: u64 = 253_402_300_799;
+
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize)]
 pub enum TransactionExpiration {
     /// The transaction has no expiration
@@ -2400,9 +2498,13 @@ pub enum TransactionExpiration {
         min_epoch: Option<EpochId>,
         /// Transaction expires after this epoch. Must equal current epoch
         max_epoch: Option<EpochId>,
-        /// Future support for sub-epoch timing (not yet implemented)
+        /// Earliest time (Unix seconds, inclusive) at which the transaction is valid. A quorum
+        /// must vote to accept the transaction at or after this time by their local clocks, so
+        /// the commit timestamp can be slightly earlier. A rejected transaction can be submitted
+        /// again.
         min_timestamp: Option<u64>,
-        /// Future support for sub-epoch timing (not yet implemented)
+        /// Latest consensus commit time (Unix seconds, inclusive) at which the transaction is
+        /// valid. A transaction scheduled by a later commit fails with `TransactionExpired`.
         max_timestamp: Option<u64>,
         /// Network identifier to prevent cross-chain replay
         chain: ChainIdentifier,
@@ -2416,9 +2518,13 @@ pub enum TransactionExpiration {
         min_epoch: Option<EpochId>,
         /// Transaction expires after this epoch. Must equal current epoch
         max_epoch: Option<EpochId>,
-        /// Future support for sub-epoch timing (not yet implemented)
+        /// Earliest time (Unix seconds, inclusive) at which the transaction is valid. A quorum
+        /// must vote to accept the transaction at or after this time by their local clocks, so
+        /// the commit timestamp can be slightly earlier. A rejected transaction can be submitted
+        /// again.
         min_timestamp: Option<u64>,
-        /// Future support for sub-epoch timing (not yet implemented)
+        /// Latest consensus commit time (Unix seconds, inclusive) at which the transaction is
+        /// valid. A transaction scheduled by a later commit fails with `TransactionExpired`.
         max_timestamp: Option<u64>,
         /// Network identifier to prevent cross-chain replay
         chain: ChainIdentifier,
@@ -2452,6 +2558,14 @@ pub struct AllowedProposers {
 /// offline, so this is a floor as much as it is an allowance.
 pub const MAX_UNPAID_ALLOWED_PROPOSERS: u64 = 3;
 
+/// SIP-45: the number of consensus submissions a gas price pays for. Every transaction may
+/// be proposed by `MAX_UNPAID_ALLOWED_PROPOSERS` validators; a gas price of `n` times the
+/// reference price buys `n`. The single definition behind sizing an explicit proposer set,
+/// the immediate slots of staggered submission, and the deferral of unpaid duplicates.
+pub fn paid_proposer_count(gas_price: u64, reference_gas_price: u64) -> u64 {
+    MAX_UNPAID_ALLOWED_PROPOSERS.max(gas_price / reference_gas_price.max(1))
+}
+
 impl TransactionExpiration {
     /// Validators remember all executed transaction digests from the current and previous
     /// epoch. Therefore, a one or two epoch validity window provides replay protection.
@@ -2471,6 +2585,53 @@ impl TransactionExpiration {
                 ..
             } if *max_epoch == *min_epoch || *max_epoch == min_epoch.saturating_add(1)
         )
+    }
+
+    /// Whether `timestamp_ms` is before `min_timestamp`, which is in seconds. The transaction can
+    /// become valid later.
+    pub fn is_not_yet_valid_at(&self, timestamp_ms: u64) -> bool {
+        match self {
+            TransactionExpiration::None | TransactionExpiration::Epoch(_) => false,
+            TransactionExpiration::ValidDuring { min_timestamp, .. }
+            | TransactionExpiration::Validity { min_timestamp, .. } => {
+                min_timestamp.is_some_and(|min| timestamp_ms / 1000 < min)
+            }
+        }
+    }
+
+    /// Whether `timestamp_ms` is after `max_timestamp`, which is in seconds. The bound covers
+    /// the whole second it names. The transaction can never become valid.
+    pub fn is_expired_at(&self, timestamp_ms: u64) -> bool {
+        // Defined through `first_expired_timestamp_ms`, so that checkpoint execution, which
+        // uses that timestamp, reproduces the expiry by construction.
+        self.first_expired_timestamp_ms()
+            .is_some_and(|first_expired_ms| timestamp_ms >= first_expired_ms)
+    }
+
+    /// The `min_timestamp` (Unix seconds), if there is one.
+    pub fn min_timestamp(&self) -> Option<u64> {
+        match self {
+            TransactionExpiration::None | TransactionExpiration::Epoch(_) => None,
+            TransactionExpiration::ValidDuring { min_timestamp, .. }
+            | TransactionExpiration::Validity { min_timestamp, .. } => *min_timestamp,
+        }
+    }
+
+    /// The earliest timestamp (Unix ms) at which `is_not_yet_valid_at` is false, if there is a
+    /// `min_timestamp`.
+    pub fn first_valid_timestamp_ms(&self) -> Option<u64> {
+        self.min_timestamp().and_then(|min| min.checked_mul(1000))
+    }
+
+    /// The earliest timestamp (Unix ms) at which `is_expired_at` is true, if there is one.
+    pub fn first_expired_timestamp_ms(&self) -> Option<u64> {
+        match self {
+            TransactionExpiration::None | TransactionExpiration::Epoch(_) => None,
+            TransactionExpiration::ValidDuring { max_timestamp, .. }
+            | TransactionExpiration::Validity { max_timestamp, .. } => max_timestamp
+                .and_then(|max| max.checked_add(1))
+                .and_then(|secs| secs.checked_mul(1000)),
+        }
     }
 
     /// The validators allowed to propose this transaction in consensus during `epoch`.
@@ -2533,6 +2694,21 @@ impl TransactionData {
         match self {
             TransactionData::V1(v1) => v1,
         }
+    }
+
+    /// Whether the transaction is protected against replay, given its loaded `input_objects`:
+    /// it has a `ValidDuring` expiration of at most two epochs, a gas payment object, or an
+    /// address-owned input or coin reservation among `input_objects`. `input_objects` is only
+    /// consumed when the expiration and gas payment do not already protect the transaction.
+    pub fn has_replay_protection(
+        &self,
+        input_objects: impl IntoIterator<Item = impl std::borrow::Borrow<ObjectReadResult>>,
+    ) -> bool {
+        self.expiration().is_replay_protected()
+            || !self.gas_data().payment.is_empty()
+            || input_objects
+                .into_iter()
+                .any(|object| object.borrow().is_replay_protected_input())
     }
     fn new_system_transaction(kind: TransactionKind) -> Self {
         // assert transaction kind if a system transaction
@@ -3065,6 +3241,16 @@ pub trait TransactionDataAPI {
     /// declared funder, which is immutable on the allowance. Policy checks live in Move.
     fn check_allowance_inputs(&self, input_objects: &InputObjects) -> UserInputResult<()>;
 
+    /// Allows at most one `SeizeAuth` input per frozen address, and validates each
+    /// `WithdrawFrom::FrozenAddress`, of which there is at most one per frozen address, against its
+    /// loaded input object: the `SeizeAuth<T>` must be owned by the sender, be for the withdrawal's
+    /// `T`, name `seized_from`, and come from a freeze in an epoch before `epoch`.
+    fn check_seize_auth_inputs(
+        &self,
+        input_objects: &InputObjects,
+        epoch: EpochId,
+    ) -> UserInputResult<()>;
+
     // A cheap way to quickly check if the transaction has funds withdraws.
     fn has_funds_withdrawals(&self) -> bool;
 
@@ -3331,6 +3517,109 @@ impl TransactionDataAPI for TransactionDataV1 {
         Ok(())
     }
 
+    fn check_seize_auth_inputs(
+        &self,
+        input_objects: &InputObjects,
+        epoch: EpochId,
+    ) -> UserInputResult<()> {
+        let invalid = |error: String| UserInputError::InvalidWithdrawReservation { error };
+        // One per address keeps `SeizeAuths` keyed by address. Keying it by address and `T` would
+        // lift the limit.
+        let mut frozen_addresses = BTreeSet::new();
+        for object in input_objects.iter().filter_map(|input| input.as_object()) {
+            let Some((_, frozen, _)) = parse_seize_auth(object) else {
+                continue;
+            };
+            if !frozen_addresses.insert(frozen) {
+                return Err(invalid(format!(
+                    "A transaction may have at most one seize auth per frozen address, but has \
+                    more than one for {frozen}"
+                )));
+            }
+        }
+        // Receiving inputs are not locked, so a receive could take a coin version that a seize
+        // takes as an owned input.
+        if !frozen_addresses.is_empty() && !self.kind.receiving_objects().is_empty() {
+            return Err(invalid(
+                "A transaction with a seize auth may not have Receiving inputs".to_owned(),
+            ));
+        }
+        let seize_withdrawals: Vec<_> = self
+            .get_funds_withdrawals()
+            .filter_map(|w| match w.withdraw_from {
+                WithdrawFrom::FrozenAddress {
+                    seized_from,
+                    seize_auth,
+                } => {
+                    let WithdrawalTypeArg::Balance(coin_type) = w.type_arg;
+                    Some((seized_from, seize_auth, coin_type))
+                }
+                _ => None,
+            })
+            .collect();
+        if seize_withdrawals.is_empty() {
+            return Ok(());
+        }
+        if self.kind.has_non_seize_withdrawals() {
+            return Err(invalid(
+                "A transaction with a FrozenAddress withdrawal may not declare other withdrawals"
+                    .to_owned(),
+            ));
+        }
+        let objects_by_id: BTreeMap<ObjectID, &Object> = input_objects
+            .iter()
+            .filter_map(|input| Some((input.id(), input.as_object()?)))
+            .collect();
+        let mut seized_addresses = BTreeSet::new();
+        for (seized_from, seize_auth, coin_type) in seize_withdrawals {
+            if !seized_addresses.insert(seized_from) {
+                return Err(invalid(format!(
+                    "A transaction may have at most one FrozenAddress withdrawal per frozen \
+                    address, but has more than one from {seized_from}"
+                )));
+            }
+            let Some(object) = objects_by_id.get(&seize_auth) else {
+                return Err(invalid(format!(
+                    "Specified seize auth {seize_auth} not found among the tx inputs"
+                )));
+            };
+            // See `sender_seize_auths` for why a SeizeAuth must be address-owned.
+            if object.owner != Owner::AddressOwner(self.sender()) {
+                return Err(invalid(format!(
+                    "Seize auth {seize_auth} is not owned by the transaction sender"
+                )));
+            }
+            let Some((auth_coin_type, frozen, frozen_epoch)) = parse_seize_auth(object) else {
+                return Err(invalid(format!(
+                    "Specified seize auth {seize_auth} is not a sui::coin_regulation::SeizeAuth"
+                )));
+            };
+            if frozen != seized_from {
+                return Err(invalid(format!(
+                    "Seize auth {seize_auth} is for {frozen}, not {seized_from}"
+                )));
+            }
+            if coin_type != *auth_coin_type {
+                return Err(invalid(format!(
+                    "Seize auth {seize_auth} is for {auth_coin_type}, not {coin_type}"
+                )));
+            }
+            // The address-funds scheduler admits this reservation without seeing unsettled
+            // runtime withdrawals from an object account, so a runtime withdrawal sequenced
+            // before the freeze plus a seize in the same commit could overdraw the account and
+            // fail settlement. A later epoch guarantees every pre-freeze runtime withdrawal has
+            // settled. Unfreezing waits an epoch after the last SeizeAuth destroy for the same
+            // reason.
+            if epoch <= frozen_epoch {
+                return Err(invalid(format!(
+                    "Seize auth {seize_auth} is for a freeze in epoch {frozen_epoch}, so it \
+                    cannot be used before a later epoch"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn has_funds_withdrawals(&self) -> bool {
         if self.is_gas_paid_from_address_balance() && self.gas_data().budget > 0 {
             return true;
@@ -3409,9 +3698,9 @@ impl TransactionDataAPI for TransactionDataV1 {
                     // No gas price buys more proposers than there are validators.
                     //
                     // Checked first, so that everything below walks a bounded list.
-                    let max_proposers = MAX_UNPAID_ALLOWED_PROPOSERS
-                        .max(self.gas_data.price / context.reference_gas_price.max(1))
-                        .min(context.committee_size as u64);
+                    let max_proposers =
+                        paid_proposer_count(self.gas_data.price, context.reference_gas_price)
+                            .min(context.committee_size as u64);
                     fp_ensure!(
                         proposers.len() as u64 <= max_proposers,
                         UserInputError::InvalidExpiration {
@@ -3455,10 +3744,38 @@ impl TransactionDataAPI for TransactionDataV1 {
                 }
 
                 if min_timestamp.is_some() || max_timestamp.is_some() {
-                    return Err(UserInputError::Unsupported(
-                        "Timestamp-based transaction expiration is not yet supported".to_string(),
-                    )
-                    .into());
+                    fp_ensure!(
+                        config.enable_timestamp_transaction_expiration(),
+                        UserInputError::Unsupported(
+                            "Timestamp-based transaction expiration is not yet supported"
+                                .to_string(),
+                        )
+                        .into()
+                    );
+                    // gRPC carries the bounds as protobuf `Timestamp` seconds, which end at
+                    // 9999-12-31T23:59:59Z. The bound also rejects millisecond values.
+                    for timestamp in [min_timestamp, max_timestamp].into_iter().flatten() {
+                        fp_ensure!(
+                            *timestamp <= MAX_EXPIRATION_TIMESTAMP_SECS,
+                            UserInputError::InvalidExpiration {
+                                error: format!(
+                                    "timestamp {timestamp} is greater than {MAX_EXPIRATION_TIMESTAMP_SECS}"
+                                ),
+                            }
+                            .into()
+                        );
+                    }
+                    if let (Some(min), Some(max)) = (min_timestamp, max_timestamp) {
+                        fp_ensure!(
+                            min <= max,
+                            UserInputError::InvalidExpiration {
+                                error: format!(
+                                    "min_timestamp {min} is greater than max_timestamp {max}"
+                                ),
+                            }
+                            .into()
+                        );
+                    }
                 }
 
                 // Legacy behavior: If a validity window is present, it must have either one- or
@@ -3538,6 +3855,17 @@ impl TransactionDataAPI for TransactionDataV1 {
                             error: "Explicit sponsor withdrawals are not yet supported".to_string(),
                         }
                         .into());
+                    }
+                    // The SeizeAuth itself is checked after input loading, in
+                    // `check_seize_auth_inputs`.
+                    WithdrawFrom::FrozenAddress { .. } => {
+                        fp_ensure!(
+                            config.enable_coin_regulation(),
+                            UserInputError::Unsupported(
+                                "Frozen address withdrawals are not enabled".to_string()
+                            )
+                            .into()
+                        );
                     }
                     // The allowance itself is checked after input loading, in
                     // `check_allowance_inputs`.
@@ -3631,8 +3959,8 @@ impl TransactionDataAPI for TransactionDataV1 {
 
             // Legacy behavior: when paying gas from address balance, we require ValidDuring expiration
             // even if the transaction has other replay-protected inputs.
-            // New behavior: the check is done in `check_address_balance_replay_protection`, which only
-            // requires two-epoch ValidDuring if there are no replay-protected inputs.
+            // New behavior: the check is done in `check_replay_protection` in sui-transaction-checks,
+            // which only requires two-epoch ValidDuring if there are no replay-protected inputs.
             if !config.relax_valid_during_for_owned_inputs() {
                 if matches!(self.expiration(), TransactionExpiration::None) {
                     // To avoid changing error behavior unnecessarily, we flag this as a missing gas payment error
@@ -3723,13 +4051,11 @@ impl TransactionDataAPI for TransactionDataV1 {
                 }
                 .into()
             );
-            let cost_table = SuiCostTable::new(config, self.gas_data.price);
-
             fp_ensure!(
-                self.gas_data.budget <= cost_table.max_gas_budget,
+                self.gas_data.budget <= config.max_tx_gas(),
                 UserInputError::GasBudgetTooHigh {
                     gas_budget: self.gas_data().budget,
-                    max_budget: cost_table.max_gas_budget,
+                    max_budget: config.max_tx_gas(),
                 }
                 .into()
             );
@@ -3743,11 +4069,12 @@ impl TransactionDataAPI for TransactionDataV1 {
                     .into()
                 );
             } else {
+                let min_budget = minimum_gas_budget(config, self.gas_data.price);
                 fp_ensure!(
-                    self.gas_data.budget >= cost_table.min_transaction_cost,
+                    self.gas_data.budget >= min_budget,
                     UserInputError::GasBudgetTooLow {
                         gas_budget: self.gas_data.budget,
-                        min_budget: cost_table.min_transaction_cost,
+                        min_budget,
                     }
                     .into()
                 );
@@ -4047,6 +4374,18 @@ impl SenderSignedTransaction {
     }
 }
 
+/// Any ML-DSA-65 part of a multisig is a BCS variant older binaries cannot
+/// decode, so it stays out of blocks until the flag is on, even when only
+/// classical members signed.
+fn mldsa65_multisig_unsupported() -> SuiError {
+    SuiErrorKind::UserInputError {
+        error: UserInputError::Unsupported(
+            "ML-DSA-65 multisig members are not enabled on this network".to_string(),
+        ),
+    }
+    .into()
+}
+
 impl SenderSignedData {
     pub fn new(tx_data: TransactionData, tx_signatures: Vec<GenericSignature>) -> Self {
         Self(SizeOneVec::new(SenderSignedTransaction {
@@ -4144,7 +4483,7 @@ impl SenderSignedData {
     fn check_user_signature_protocol_compatibility(&self, config: &ProtocolConfig) -> SuiResult {
         for sig in &self.inner().tx_signatures {
             match sig {
-                GenericSignature::MultiSig(_) => {
+                GenericSignature::MultiSig(multisig) => {
                     if !config.upgraded_multisig_supported() {
                         return Err(SuiErrorKind::UserInputError {
                             error: UserInputError::Unsupported(
@@ -4152,6 +4491,9 @@ impl SenderSignedData {
                             ),
                         }
                         .into());
+                    }
+                    if multisig.uses_mldsa65() && !config.mldsa65_auth() {
+                        return Err(mldsa65_multisig_unsupported());
                     }
                 }
                 GenericSignature::ZkLoginAuthenticator(_) => {
@@ -4174,7 +4516,37 @@ impl SenderSignedData {
                         .into());
                     }
                 }
-                GenericSignature::Signature(_) | GenericSignature::MultiSigLegacy(_) => (),
+                GenericSignature::Signature(_) => {
+                    // Only ML-DSA-65 is gated; the classical schemes predate feature flags.
+                    if sig.is_mldsa65() && !config.mldsa65_auth() {
+                        return Err(SuiErrorKind::UserInputError {
+                            error: UserInputError::Unsupported(
+                                "ML-DSA-65 signatures are not enabled on this network".to_string(),
+                            ),
+                        }
+                        .into());
+                    }
+                }
+                GenericSignature::MultiSigLegacy(multisig) => {
+                    if multisig.uses_mldsa65() {
+                        if !config.mldsa65_auth() {
+                            return Err(mldsa65_multisig_unsupported());
+                        }
+                        // The deprecated format stays limited to the classical schemes,
+                        // which is all the SDKs encode for it. The same address can sign
+                        // in the upgraded format.
+                        if config.reject_mldsa65_in_legacy_multisig() {
+                            return Err(SuiErrorKind::UserInputError {
+                                error: UserInputError::Unsupported(
+                                    "ML-DSA-65 multisig members are not supported in the \
+                                     legacy multisig format"
+                                        .to_string(),
+                                ),
+                            }
+                            .into());
+                        }
+                    }
+                }
             }
         }
 
@@ -5578,7 +5950,7 @@ impl Display for CertifiedTransaction {
             "Signed Authorities Bitmap : {:?}",
             self.auth_sig().signers_map
         )?;
-        write!(writer, "{}", &self.data().intent_message().value.kind())?;
+        write!(writer, "{}", self.data().intent_message().value.kind())?;
         write!(f, "{}", writer)
     }
 }

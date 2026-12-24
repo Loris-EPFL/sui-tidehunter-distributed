@@ -6,27 +6,24 @@
 use crate::crypto::SuiSignature;
 use nonempty::NonEmpty;
 
-fn ms_to_timestamp(ms: u64) -> prost_types::Timestamp {
+fn seconds_to_timestamp(seconds: u64) -> prost_types::Timestamp {
     prost_types::Timestamp {
-        seconds: (ms / 1000) as _,
-        nanos: ((ms % 1000) * 1_000_000) as _,
+        seconds: i64::try_from(seconds).unwrap_or(i64::MAX),
+        nanos: 0,
     }
 }
 
-fn timestamp_to_ms(timestamp: &prost_types::Timestamp) -> Result<u64, &'static str> {
-    let seconds: u64 = timestamp
+/// Transaction expiration timestamps are whole Unix seconds, so a fractional second is rejected.
+fn timestamp_to_seconds(timestamp: &prost_types::Timestamp) -> Result<u64, &'static str> {
+    if timestamp.nanos != 0 {
+        return Err("invalid timestamp: expiration timestamps must be whole seconds");
+    }
+    timestamp
         .seconds
         .try_into()
-        .map_err(|_| "invalid timestamp: negative seconds")?;
-    let nanos: u64 = timestamp
-        .nanos
-        .try_into()
-        .map_err(|_| "invalid timestamp: negative nanos")?;
-    seconds
-        .checked_mul(1000)
-        .and_then(|ms| ms.checked_add(nanos / 1_000_000))
-        .ok_or("invalid timestamp: out of range")
+        .map_err(|_| "invalid timestamp: negative seconds")
 }
+
 use crate::message_envelope::Message as _;
 use fastcrypto::traits::ToFromBytes;
 use sui_rpc::field::FieldMaskTree;
@@ -40,47 +37,79 @@ use sui_rpc::proto::sui::rpc::v2::*;
 
 impl Merge<&crate::full_checkpoint_content::Checkpoint> for Checkpoint {
     fn merge(&mut self, source: &crate::full_checkpoint_content::Checkpoint, mask: &FieldMaskTree) {
-        let sequence_number = source.summary.sequence_number;
-        let timestamp_ms = source.summary.timestamp_ms;
+        self.merge(source.summary.auth_sig().clone(), mask);
+        merge_checkpoint_data(
+            self,
+            source.summary.data(),
+            &source.contents,
+            &source.transactions,
+            &source.object_set,
+            mask,
+        );
+    }
+}
 
-        let summary = source.summary.data();
-        let signature = source.summary.auth_sig();
+/// Merges a checkpoint that has no quorum signature, so `signature` stays unset whatever the mask.
+impl Merge<&crate::full_checkpoint_content::LocallyBuiltCheckpoint> for Checkpoint {
+    fn merge(
+        &mut self,
+        source: &crate::full_checkpoint_content::LocallyBuiltCheckpoint,
+        mask: &FieldMaskTree,
+    ) {
+        merge_checkpoint_data(
+            self,
+            &source.summary,
+            &source.contents,
+            &source.transactions,
+            &source.object_set,
+            mask,
+        );
+    }
+}
 
-        self.merge(summary, mask);
-        self.merge(signature.clone(), mask);
+/// Merges everything a checkpoint message carries except its signature.
+fn merge_checkpoint_data(
+    message: &mut Checkpoint,
+    summary: &crate::messages_checkpoint::CheckpointSummary,
+    contents: &crate::messages_checkpoint::CheckpointContents,
+    transactions: &[crate::full_checkpoint_content::ExecutedTransaction],
+    object_set: &crate::full_checkpoint_content::ObjectSet,
+    mask: &FieldMaskTree,
+) {
+    let sequence_number = summary.sequence_number;
+    let timestamp_ms = summary.timestamp_ms;
 
-        if mask.contains(Checkpoint::CONTENTS_FIELD.name) {
-            self.merge(&source.contents, mask);
-        }
+    message.merge(summary, mask);
 
-        if let Some(submask) = mask
-            .subtree(Checkpoint::OBJECTS_FIELD)
-            .and_then(|submask| submask.subtree(ObjectSet::OBJECTS_FIELD))
-        {
-            let set = source
-                .object_set
-                .iter()
-                .map(|o| sui_rpc::proto::sui::rpc::v2::Object::merge_from(o, &submask))
-                .collect();
-            self.objects = Some(ObjectSet::default().with_objects(set));
-        }
+    if mask.contains(Checkpoint::CONTENTS_FIELD.name) {
+        message.merge(contents, mask);
+    }
 
-        if let Some(submask) = mask.subtree(Checkpoint::TRANSACTIONS_FIELD.name) {
-            self.transactions = source
-                .transactions
-                .iter()
-                .map(|t| {
-                    let mut transaction = ExecutedTransaction::merge_from(t, &submask);
-                    transaction.checkpoint = submask
-                        .contains(ExecutedTransaction::CHECKPOINT_FIELD)
-                        .then_some(sequence_number);
-                    transaction.timestamp = submask
-                        .contains(ExecutedTransaction::TIMESTAMP_FIELD)
-                        .then(|| sui_rpc::proto::timestamp_ms_to_proto(timestamp_ms));
-                    transaction
-                })
-                .collect();
-        }
+    if let Some(submask) = mask
+        .subtree(Checkpoint::OBJECTS_FIELD)
+        .and_then(|submask| submask.subtree(ObjectSet::OBJECTS_FIELD))
+    {
+        let set = object_set
+            .iter()
+            .map(|o| sui_rpc::proto::sui::rpc::v2::Object::merge_from(o, &submask))
+            .collect();
+        message.objects = Some(ObjectSet::default().with_objects(set));
+    }
+
+    if let Some(submask) = mask.subtree(Checkpoint::TRANSACTIONS_FIELD.name) {
+        message.transactions = transactions
+            .iter()
+            .map(|t| {
+                let mut transaction = ExecutedTransaction::merge_from(t, &submask);
+                transaction.checkpoint = submask
+                    .contains(ExecutedTransaction::CHECKPOINT_FIELD)
+                    .then_some(sequence_number);
+                transaction.timestamp = submask
+                    .contains(ExecutedTransaction::TIMESTAMP_FIELD)
+                    .then(|| sui_rpc::proto::timestamp_ms_to_proto(timestamp_ms));
+                transaction
+            })
+            .collect();
     }
 }
 
@@ -1420,6 +1449,7 @@ impl From<crate::execution_status::ExecutionErrorKind> for ExecutionError {
                 message.set_object_id(id.to_canonical_string(true));
                 ExecutionErrorKind::NonExclusiveWriteInputObjectModified
             }
+            E::TransactionExpired => ExecutionErrorKind::TransactionExpired,
         };
 
         message.set_kind(kind);
@@ -1692,6 +1722,7 @@ impl From<crate::crypto::SignatureScheme> for SignatureScheme {
             S::MultiSig => Self::Multisig,
             S::ZkLoginAuthenticator => Self::Zklogin,
             S::PasskeyAuthenticator => Self::Passkey,
+            S::MLDSA65 => Self::Mldsa65,
         }
     }
 }
@@ -1708,12 +1739,11 @@ impl From<crate::crypto::Signature> for SimpleSignature {
 
 impl From<&crate::crypto::Signature> for SimpleSignature {
     fn from(value: &crate::crypto::Signature) -> Self {
-        let scheme: SignatureScheme = value.scheme().into();
         let signature = value.signature_bytes();
         let public_key = value.public_key_bytes();
 
         let mut message = Self::default();
-        message.scheme = Some(scheme.into());
+        message.set_scheme(value.scheme().into());
         message.signature = Some(signature.to_vec().into());
         message.public_key = Some(public_key.to_vec().into());
         message
@@ -1746,7 +1776,8 @@ impl From<&crate::crypto::PublicKey> for MultisigMemberPublicKey {
             crate::crypto::PublicKey::Ed25519(_)
             | crate::crypto::PublicKey::Secp256k1(_)
             | crate::crypto::PublicKey::Secp256r1(_)
-            | crate::crypto::PublicKey::Passkey(_) => {
+            | crate::crypto::PublicKey::Passkey(_)
+            | crate::crypto::PublicKey::MLDSA65(_) => {
                 message.public_key = Some(value.as_ref().to_vec().into());
             }
             crate::crypto::PublicKey::ZkLogin(z) => {
@@ -1810,27 +1841,33 @@ impl From<&crate::crypto::CompressedSignature> for MultisigMemberSignature {
         let scheme = match value {
             crate::crypto::CompressedSignature::Ed25519(b) => {
                 message.signature = Some(b.0.to_vec().into());
-                SignatureScheme::Ed25519
+                Some(SignatureScheme::Ed25519)
             }
             crate::crypto::CompressedSignature::Secp256k1(b) => {
                 message.signature = Some(b.0.to_vec().into());
-                SignatureScheme::Secp256k1
+                Some(SignatureScheme::Secp256k1)
             }
             crate::crypto::CompressedSignature::Secp256r1(b) => {
                 message.signature = Some(b.0.to_vec().into());
-                SignatureScheme::Secp256r1
+                Some(SignatureScheme::Secp256r1)
             }
             crate::crypto::CompressedSignature::ZkLogin(_z) => {
                 //TODO
-                SignatureScheme::Zklogin
+                Some(SignatureScheme::Zklogin)
             }
             crate::crypto::CompressedSignature::Passkey(_p) => {
                 //TODO
-                SignatureScheme::Passkey
+                Some(SignatureScheme::Passkey)
+            }
+            crate::crypto::CompressedSignature::MLDSA65(b) => {
+                message.signature = Some(b.0.to_vec().into());
+                Some(SignatureScheme::Mldsa65)
             }
         };
 
-        message.set_scheme(scheme);
+        if let Some(scheme) = scheme {
+            message.set_scheme(scheme);
+        }
         message
     }
 }
@@ -1889,16 +1926,16 @@ impl Merge<&crate::signature::GenericSignature> for UserSignature {
                 if mask.contains(Self::MULTISIG_FIELD) {
                     self.signature = Some(Signature::Multisig(multi_sig.into()));
                 }
-                SignatureScheme::Multisig
+                Some(SignatureScheme::Multisig)
             }
             crate::signature::GenericSignature::MultiSigLegacy(multi_sig_legacy) => {
                 if mask.contains(Self::MULTISIG_FIELD) {
                     self.signature = Some(Signature::Multisig(multi_sig_legacy.into()));
                 }
-                SignatureScheme::Multisig
+                Some(SignatureScheme::Multisig)
             }
             crate::signature::GenericSignature::Signature(signature) => {
-                let scheme = signature.scheme().into();
+                let scheme = Some(SignatureScheme::from(signature.scheme()));
                 if mask.contains(Self::SIMPLE_FIELD) {
                     self.signature = Some(Signature::Simple(signature.into()));
                 }
@@ -1908,17 +1945,19 @@ impl Merge<&crate::signature::GenericSignature> for UserSignature {
                 if mask.contains(Self::ZKLOGIN_FIELD) {
                     self.signature = Some(Signature::Zklogin(z.into()));
                 }
-                SignatureScheme::Zklogin
+                Some(SignatureScheme::Zklogin)
             }
             crate::signature::GenericSignature::PasskeyAuthenticator(p) => {
                 if mask.contains(Self::PASSKEY_FIELD) {
                     self.signature = Some(Signature::Passkey(p.into()));
                 }
-                SignatureScheme::Passkey
+                Some(SignatureScheme::Passkey)
             }
         };
 
-        if mask.contains(Self::SCHEME_FIELD) {
+        if mask.contains(Self::SCHEME_FIELD)
+            && let Some(scheme) = scheme
+        {
             self.set_scheme(scheme);
         }
     }
@@ -2326,8 +2365,8 @@ impl From<crate::transaction::TransactionExpiration> for TransactionExpiration {
             } => {
                 message.epoch = max_epoch;
                 message.min_epoch = min_epoch;
-                message.min_timestamp = min_timestamp.map(ms_to_timestamp);
-                message.max_timestamp = max_timestamp.map(ms_to_timestamp);
+                message.min_timestamp = min_timestamp.map(seconds_to_timestamp);
+                message.max_timestamp = max_timestamp.map(seconds_to_timestamp);
                 message.set_chain(sui_sdk_types::Digest::new(*chain.as_bytes()));
                 message.set_nonce(nonce);
 
@@ -2344,8 +2383,8 @@ impl From<crate::transaction::TransactionExpiration> for TransactionExpiration {
             } => {
                 message.epoch = max_epoch;
                 message.min_epoch = min_epoch;
-                message.min_timestamp = min_timestamp.map(ms_to_timestamp);
-                message.max_timestamp = max_timestamp.map(ms_to_timestamp);
+                message.min_timestamp = min_timestamp.map(seconds_to_timestamp);
+                message.max_timestamp = max_timestamp.map(seconds_to_timestamp);
                 message.set_chain(sui_sdk_types::Digest::new(*chain.as_bytes()));
                 message.set_nonce(nonce);
                 if let Some(allowed) = allowed_proposers {
@@ -2391,12 +2430,12 @@ impl TryFrom<&TransactionExpiration> for crate::transaction::TransactionExpirati
                 let min_timestamp = value
                     .min_timestamp
                     .as_ref()
-                    .map(timestamp_to_ms)
+                    .map(timestamp_to_seconds)
                     .transpose()?;
                 let max_timestamp = value
                     .max_timestamp
                     .as_ref()
-                    .map(timestamp_to_ms)
+                    .map(timestamp_to_seconds)
                     .transpose()?;
                 let min_epoch = value.min_epoch;
                 let max_epoch = value.epoch;
@@ -2760,6 +2799,7 @@ impl From<crate::transaction::EndOfEpochTransactionKind> for EndOfEpochTransacti
             K::ForwardingAddressRegistryCreate => {
                 message.with_kind(Kind::ForwardingAddressRegistryCreate)
             }
+            K::FreezeListCreate => message.with_kind(Kind::FreezeListCreate),
             K::WriteAccumulatorStorageCost(storage_cost) => message
                 .with_kind(Kind::WriteAccumulatorStorageCost)
                 .with_storage_cost(storage_cost.storage_cost),
@@ -2942,6 +2982,14 @@ impl From<crate::transaction::FundsWithdrawalArg> for FundsWithdrawal {
                 message.funder = Some(funder.to_string());
                 message.allowance = Some(allowance.to_string());
                 Source::SenderAllowance
+            }
+            crate::transaction::WithdrawFrom::FrozenAddress {
+                seized_from,
+                seize_auth,
+            } => {
+                message.seized_from = Some(seized_from.to_string());
+                message.seize_auth = Some(seize_auth.to_string());
+                Source::FrozenAddress
             }
         };
         message.set_source(source);
@@ -3435,7 +3483,9 @@ impl From<crate::effects::EffectsObjectChange> for ChangedObject {
 
 impl From<crate::effects::AccumulatorWriteV1> for AccumulatorWrite {
     fn from(value: crate::effects::AccumulatorWriteV1) -> Self {
+        use crate::effects::AccumulatorValue;
         use accumulator_write::AccumulatorOperation;
+        use accumulator_write::AccumulatorValue as ValueKind;
 
         let mut message = Self::default();
 
@@ -3446,10 +3496,25 @@ impl From<crate::effects::AccumulatorWriteV1> for AccumulatorWrite {
             crate::effects::AccumulatorOperation::Split => AccumulatorOperation::Split,
         });
         match value.value {
-            crate::effects::AccumulatorValue::Integer(value) => message.set_integer_value(value),
-            //TODO unsupported value types
-            crate::effects::AccumulatorValue::IntegerTuple(_, _)
-            | crate::effects::AccumulatorValue::EventDigest(_) => {}
+            AccumulatorValue::Integer(value) => {
+                message.set_value_kind(ValueKind::Integer);
+                message.set_integer_value(value);
+            }
+            AccumulatorValue::IntegerTuple(first, second) => {
+                message.set_value_kind(ValueKind::IntegerTuple);
+                message.integer_tuple = vec![first, second];
+            }
+            AccumulatorValue::EventDigest(entries) => {
+                message.set_value_kind(ValueKind::EventDigest);
+                message.event_digest_value = entries
+                    .into_iter()
+                    .map(|(event_index, digest)| {
+                        EventDigestEntry::default()
+                            .with_event_index(event_index)
+                            .with_digest(digest.to_string())
+                    })
+                    .collect();
+            }
         }
 
         message
@@ -3680,6 +3745,91 @@ impl TryFrom<&ObjectSet> for crate::full_checkpoint_content::ObjectSet {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn freeze_list_create_conversions() {
+        use crate::transaction::EndOfEpochTransactionKind as K;
+        use sui_rpc::proto::sui::rpc::v2::end_of_epoch_transaction_kind::Kind;
+
+        let proto = super::EndOfEpochTransactionKind::from(K::FreezeListCreate);
+        assert_eq!(proto.kind(), Kind::FreezeListCreate);
+
+        let sdk = sui_sdk_types::EndOfEpochTransactionKind::from(K::FreezeListCreate);
+        assert_eq!(
+            sdk,
+            sui_sdk_types::EndOfEpochTransactionKind::FreezeListCreate
+        );
+        assert_eq!(
+            bcs::to_bytes(&sdk).unwrap(),
+            bcs::to_bytes(&K::FreezeListCreate).unwrap()
+        );
+    }
+
+    #[test]
+    fn execution_error_kind_conversions() {
+        use crate::execution_status::ExecutionErrorKind as K;
+        use sui_rpc::proto::sui::rpc::v2::execution_error::ExecutionErrorKind;
+
+        let proto = super::ExecutionError::from(K::TransactionExpired);
+        assert_eq!(proto.kind(), ExecutionErrorKind::TransactionExpired);
+
+        let object = crate::base_types::ObjectID::random();
+        for (kind, expected_sdk) in [
+            (
+                K::TransactionExpired,
+                sui_sdk_types::ExecutionError::TransactionExpired,
+            ),
+            (
+                K::InsufficientFundsForWithdraw,
+                sui_sdk_types::ExecutionError::InsufficientFundsForWithdraw,
+            ),
+            (
+                K::NonExclusiveWriteInputObjectModified { id: object },
+                sui_sdk_types::ExecutionError::NonExclusiveWriteInputObjectModified {
+                    object: object.into(),
+                },
+            ),
+        ] {
+            let sdk = sui_sdk_types::ExecutionError::from(kind.clone());
+            assert_eq!(sdk, expected_sdk);
+            assert_eq!(bcs::to_bytes(&sdk).unwrap(), bcs::to_bytes(&kind).unwrap());
+            assert_eq!(K::from(sdk), kind);
+        }
+    }
+
+    #[test]
+    fn test_expiration_timestamp_conversions() {
+        assert_eq!(
+            seconds_to_timestamp(1_700_000_000),
+            prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            }
+        );
+        assert_eq!(seconds_to_timestamp(u64::MAX).seconds, i64::MAX);
+        assert_eq!(
+            timestamp_to_seconds(&prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 0,
+            }),
+            Ok(1_700_000_000)
+        );
+        assert!(
+            timestamp_to_seconds(&prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 500_000_000,
+            })
+            .is_err()
+        );
+        assert!(
+            timestamp_to_seconds(&prost_types::Timestamp {
+                seconds: -1,
+                nanos: 0,
+            })
+            .is_err()
+        );
+    }
+    use super::{seconds_to_timestamp, timestamp_to_seconds};
     use crate::effects::TransactionEffectsAPI;
 
     #[test]
@@ -3690,5 +3840,59 @@ mod tests {
             crate::effects::TransactionEffects::V1(effects).into();
 
         assert_eq!(proto.lamport_version, Some(lamport_version));
+    }
+
+    /// For every value kind, rendering an accumulator write to proto must produce the same message
+    /// as the SDK's own `sui_sdk_types` -> proto conversion, and parsing it back with the SDK must
+    /// yield the same value as the direct native -> `sui_sdk_types` conversion.
+    #[test]
+    fn accumulator_write_changed_object_round_trips_through_sdk() {
+        use crate::base_types::{ObjectID, SuiAddress};
+        use crate::digests::Digest;
+        use crate::effects::{
+            AccumulatorAddress, AccumulatorOperation, AccumulatorValue, AccumulatorWriteV1,
+            EffectsObjectChange, IDOperation, ObjectIn, ObjectOut,
+        };
+        use nonempty::nonempty;
+
+        let address = AccumulatorAddress::new(
+            SuiAddress::random_for_testing_only(),
+            "0x2::balance::Balance<0x2::sui::SUI>".parse().unwrap(),
+        );
+        let values = [
+            AccumulatorValue::Integer(u64::MAX),
+            AccumulatorValue::IntegerTuple(7, u64::MAX),
+            AccumulatorValue::EventDigest(nonempty![(0, Digest::random()), (3, Digest::random())]),
+        ];
+
+        for value in values {
+            for operation in [AccumulatorOperation::Merge, AccumulatorOperation::Split] {
+                let object_id = ObjectID::random();
+                let change = EffectsObjectChange {
+                    input_state: ObjectIn::NotExist,
+                    output_state: ObjectOut::AccumulatorWriteV1(AccumulatorWriteV1 {
+                        address: address.clone(),
+                        operation,
+                        value: value.clone(),
+                    }),
+                    id_operation: IDOperation::None,
+                };
+
+                let expected = sui_sdk_types::ChangedObject {
+                    object_id: object_id.into(),
+                    input_state: change.input_state.clone().into(),
+                    output_state: change.output_state.clone().into(),
+                    id_operation: change.id_operation.into(),
+                };
+
+                let mut proto = super::ChangedObject::from(change);
+                proto.object_id = Some(object_id.to_canonical_string(true));
+                let actual = sui_sdk_types::ChangedObject::try_from(&proto)
+                    .unwrap_or_else(|e| panic!("{value:?}: {e}"));
+
+                assert_eq!(actual, expected, "{value:?}");
+                assert_eq!(proto, super::ChangedObject::from(expected), "{value:?}");
+            }
+        }
     }
 }

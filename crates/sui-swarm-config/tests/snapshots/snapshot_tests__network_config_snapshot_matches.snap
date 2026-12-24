@@ -13,7 +13,6 @@ validator_configs:
       value: AGXlMKrYkj+CLojtVPwa9rE1QUKZHJA+XGhfgWp7porR
     db-path: /tmp/foo/
     network-address: ""
-    json-rpc-address: "0.0.0.0:1"
     rpc: {}
     metrics-address: "0.0.0.0:1"
     admin-interface-port: 8888
@@ -23,9 +22,6 @@ validator_configs:
       db-pruner-period-secs: ~
       max-pending-transactions: ~
       parameters: ~
-    enable-index-processing: true
-    sync-post-process-one-tx: false
-    jsonrpc-server-type: ~
     grpc-load-shed: ~
     grpc-concurrency-limit: 20000000000
     p2p-config:
@@ -52,7 +48,6 @@ validator_configs:
       force-disable-epoch-sui-conservation-check: false
       enable-state-consistency-check: false
       force-disable-state-consistency-check: false
-      enable-secondary-index-checks: false
     transaction-deny-config:
       object-deny-list: []
       package-deny-list: []
@@ -75,10 +70,6 @@ validator_configs:
     state-snapshot-write-config:
       concurrency: 0
       archive-interval-epochs: 0
-    indexer-max-subscriptions: ~
-    transaction-kv-store-read-config:
-      base-url: "https://transactions.sui.io/"
-      cache-size: 100000
     jwk-fetch-interval-seconds: 3600
     zklogin-oauth-providers:
       Mainnet:
@@ -96,6 +87,7 @@ validator_configs:
         - KarrierOne
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - TestEveFrontier
         - Threedos
         - Twitch
@@ -114,6 +106,7 @@ validator_configs:
         - KarrierOne
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - TestEveFrontier
         - Threedos
         - Twitch
@@ -134,6 +127,7 @@ validator_configs:
         - Microsoft
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - Slack
         - TestEveFrontier
         - TestIssuer
@@ -180,6 +174,7 @@ validator_configs:
         backpressure_threshold_for_rpc: ~
     enable-soft-bundle: true
     enable-simulate-allowed-proposers: true
+    enable-staggered-submission-signal: true
     verifier-signing-config:
       max-per-fun-meter-units: ~
       max-per-mod-meter-units: ~
@@ -189,6 +184,14 @@ validator_configs:
       sanity-check-with-regex-reference-safety: ~
     transaction-driver-config:
       enable-early-validation: true
+    consensus-transaction-pool:
+      enabled: true
+      max-pending-transactions: ~
+      rate-limit-user-bytes: true
+      max-user-bytes-per-second: ~
+      max-queue-age-secs: ~
+      max-pending-user-bytes: ~
+      staggered-held-quota-percent: ~
   - protocol-key-pair:
       value: avYcyVgYMXTyaUYh9IRwLK0gSzl7YF6ZQDAbrS1Bhvo=
     worker-key-pair:
@@ -199,7 +202,6 @@ validator_configs:
       value: AKTwSrpgq5BEhJgIhv+1H0jMiJQMigkGsrAW9EQPaMSI
     db-path: /tmp/foo/
     network-address: ""
-    json-rpc-address: "0.0.0.0:1"
     rpc: {}
     metrics-address: "0.0.0.0:1"
     admin-interface-port: 8888
@@ -209,9 +211,6 @@ validator_configs:
       db-pruner-period-secs: ~
       max-pending-transactions: ~
       parameters: ~
-    enable-index-processing: true
-    sync-post-process-one-tx: false
-    jsonrpc-server-type: ~
     grpc-load-shed: ~
     grpc-concurrency-limit: 20000000000
     p2p-config:
@@ -238,7 +237,6 @@ validator_configs:
       force-disable-epoch-sui-conservation-check: false
       enable-state-consistency-check: false
       force-disable-state-consistency-check: false
-      enable-secondary-index-checks: false
     transaction-deny-config:
       object-deny-list: []
       package-deny-list: []
@@ -261,10 +259,6 @@ validator_configs:
     state-snapshot-write-config:
       concurrency: 0
       archive-interval-epochs: 0
-    indexer-max-subscriptions: ~
-    transaction-kv-store-read-config:
-      base-url: "https://transactions.sui.io/"
-      cache-size: 100000
     jwk-fetch-interval-seconds: 3600
     zklogin-oauth-providers:
       Mainnet:
@@ -282,6 +276,7 @@ validator_configs:
         - KarrierOne
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - TestEveFrontier
         - Threedos
         - Twitch
@@ -300,6 +295,7 @@ validator_configs:
         - KarrierOne
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - TestEveFrontier
         - Threedos
         - Twitch
@@ -320,6 +316,7 @@ validator_configs:
         - Microsoft
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - Slack
         - TestEveFrontier
         - TestIssuer
@@ -366,6 +363,7 @@ validator_configs:
         backpressure_threshold_for_rpc: ~
     enable-soft-bundle: true
     enable-simulate-allowed-proposers: true
+    enable-staggered-submission-signal: true
     verifier-signing-config:
       max-per-fun-meter-units: ~
       max-per-mod-meter-units: ~
@@ -375,6 +373,14 @@ validator_configs:
       sanity-check-with-regex-reference-safety: ~
     transaction-driver-config:
       enable-early-validation: true
+    consensus-transaction-pool:
+      enabled: true
+      max-pending-transactions: ~
+      rate-limit-user-bytes: true
+      max-user-bytes-per-second: ~
+      max-queue-age-secs: ~
+      max-pending-user-bytes: ~
+      staggered-held-quota-percent: ~
   - protocol-key-pair:
       value: OXnx3yM1C/ppgnDMx/o1d49fJs7E05kq11mXNae/O+I=
     worker-key-pair:
@@ -385,7 +391,6 @@ validator_configs:
       value: AJKPlasm4k2SQnJsg8qDJZ3xZFL7Q2TaHy5394eVjf6M
     db-path: /tmp/foo/
     network-address: ""
-    json-rpc-address: "0.0.0.0:1"
     rpc: {}
     metrics-address: "0.0.0.0:1"
     admin-interface-port: 8888
@@ -395,9 +400,6 @@ validator_configs:
       db-pruner-period-secs: ~
       max-pending-transactions: ~
       parameters: ~
-    enable-index-processing: true
-    sync-post-process-one-tx: false
-    jsonrpc-server-type: ~
     grpc-load-shed: ~
     grpc-concurrency-limit: 20000000000
     p2p-config:
@@ -424,7 +426,6 @@ validator_configs:
       force-disable-epoch-sui-conservation-check: false
       enable-state-consistency-check: false
       force-disable-state-consistency-check: false
-      enable-secondary-index-checks: false
     transaction-deny-config:
       object-deny-list: []
       package-deny-list: []
@@ -447,10 +448,6 @@ validator_configs:
     state-snapshot-write-config:
       concurrency: 0
       archive-interval-epochs: 0
-    indexer-max-subscriptions: ~
-    transaction-kv-store-read-config:
-      base-url: "https://transactions.sui.io/"
-      cache-size: 100000
     jwk-fetch-interval-seconds: 3600
     zklogin-oauth-providers:
       Mainnet:
@@ -468,6 +465,7 @@ validator_configs:
         - KarrierOne
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - TestEveFrontier
         - Threedos
         - Twitch
@@ -486,6 +484,7 @@ validator_configs:
         - KarrierOne
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - TestEveFrontier
         - Threedos
         - Twitch
@@ -506,6 +505,7 @@ validator_configs:
         - Microsoft
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - Slack
         - TestEveFrontier
         - TestIssuer
@@ -552,6 +552,7 @@ validator_configs:
         backpressure_threshold_for_rpc: ~
     enable-soft-bundle: true
     enable-simulate-allowed-proposers: true
+    enable-staggered-submission-signal: true
     verifier-signing-config:
       max-per-fun-meter-units: ~
       max-per-mod-meter-units: ~
@@ -561,6 +562,14 @@ validator_configs:
       sanity-check-with-regex-reference-safety: ~
     transaction-driver-config:
       enable-early-validation: true
+    consensus-transaction-pool:
+      enabled: true
+      max-pending-transactions: ~
+      rate-limit-user-bytes: true
+      max-user-bytes-per-second: ~
+      max-queue-age-secs: ~
+      max-pending-user-bytes: ~
+      staggered-held-quota-percent: ~
   - protocol-key-pair:
       value: CyNkjqNVr3HrHTH7f/NLs7u5lUHJzuPAw0PqMTD2y2s=
     worker-key-pair:
@@ -571,7 +580,6 @@ validator_configs:
       value: AKFIgWPoTZb9/zUu/1P8wFtxDDYuObk1xr/QaxZ2H48i
     db-path: /tmp/foo/
     network-address: ""
-    json-rpc-address: "0.0.0.0:1"
     rpc: {}
     metrics-address: "0.0.0.0:1"
     admin-interface-port: 8888
@@ -581,9 +589,6 @@ validator_configs:
       db-pruner-period-secs: ~
       max-pending-transactions: ~
       parameters: ~
-    enable-index-processing: true
-    sync-post-process-one-tx: false
-    jsonrpc-server-type: ~
     grpc-load-shed: ~
     grpc-concurrency-limit: 20000000000
     p2p-config:
@@ -610,7 +615,6 @@ validator_configs:
       force-disable-epoch-sui-conservation-check: false
       enable-state-consistency-check: false
       force-disable-state-consistency-check: false
-      enable-secondary-index-checks: false
     transaction-deny-config:
       object-deny-list: []
       package-deny-list: []
@@ -633,10 +637,6 @@ validator_configs:
     state-snapshot-write-config:
       concurrency: 0
       archive-interval-epochs: 0
-    indexer-max-subscriptions: ~
-    transaction-kv-store-read-config:
-      base-url: "https://transactions.sui.io/"
-      cache-size: 100000
     jwk-fetch-interval-seconds: 3600
     zklogin-oauth-providers:
       Mainnet:
@@ -654,6 +654,7 @@ validator_configs:
         - KarrierOne
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - TestEveFrontier
         - Threedos
         - Twitch
@@ -672,6 +673,7 @@ validator_configs:
         - KarrierOne
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - TestEveFrontier
         - Threedos
         - Twitch
@@ -692,6 +694,7 @@ validator_configs:
         - Microsoft
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - Slack
         - TestEveFrontier
         - TestIssuer
@@ -738,6 +741,7 @@ validator_configs:
         backpressure_threshold_for_rpc: ~
     enable-soft-bundle: true
     enable-simulate-allowed-proposers: true
+    enable-staggered-submission-signal: true
     verifier-signing-config:
       max-per-fun-meter-units: ~
       max-per-mod-meter-units: ~
@@ -747,6 +751,14 @@ validator_configs:
       sanity-check-with-regex-reference-safety: ~
     transaction-driver-config:
       enable-early-validation: true
+    consensus-transaction-pool:
+      enabled: true
+      max-pending-transactions: ~
+      rate-limit-user-bytes: true
+      max-user-bytes-per-second: ~
+      max-queue-age-secs: ~
+      max-pending-user-bytes: ~
+      staggered-held-quota-percent: ~
   - protocol-key-pair:
       value: X/I/kM+KvHcxAKEf2UU6Sr7SpN3bhiE9nP5CuM/iIY0=
     worker-key-pair:
@@ -757,7 +769,6 @@ validator_configs:
       value: AJFy2uQrEISFM5YRQRBUz9XisSepQRkWMzZDo6w2ppVP
     db-path: /tmp/foo/
     network-address: ""
-    json-rpc-address: "0.0.0.0:1"
     rpc: {}
     metrics-address: "0.0.0.0:1"
     admin-interface-port: 8888
@@ -767,9 +778,6 @@ validator_configs:
       db-pruner-period-secs: ~
       max-pending-transactions: ~
       parameters: ~
-    enable-index-processing: true
-    sync-post-process-one-tx: false
-    jsonrpc-server-type: ~
     grpc-load-shed: ~
     grpc-concurrency-limit: 20000000000
     p2p-config:
@@ -796,7 +804,6 @@ validator_configs:
       force-disable-epoch-sui-conservation-check: false
       enable-state-consistency-check: false
       force-disable-state-consistency-check: false
-      enable-secondary-index-checks: false
     transaction-deny-config:
       object-deny-list: []
       package-deny-list: []
@@ -819,10 +826,6 @@ validator_configs:
     state-snapshot-write-config:
       concurrency: 0
       archive-interval-epochs: 0
-    indexer-max-subscriptions: ~
-    transaction-kv-store-read-config:
-      base-url: "https://transactions.sui.io/"
-      cache-size: 100000
     jwk-fetch-interval-seconds: 3600
     zklogin-oauth-providers:
       Mainnet:
@@ -840,6 +843,7 @@ validator_configs:
         - KarrierOne
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - TestEveFrontier
         - Threedos
         - Twitch
@@ -858,6 +862,7 @@ validator_configs:
         - KarrierOne
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - TestEveFrontier
         - Threedos
         - Twitch
@@ -878,6 +883,7 @@ validator_configs:
         - Microsoft
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - Slack
         - TestEveFrontier
         - TestIssuer
@@ -924,6 +930,7 @@ validator_configs:
         backpressure_threshold_for_rpc: ~
     enable-soft-bundle: true
     enable-simulate-allowed-proposers: true
+    enable-staggered-submission-signal: true
     verifier-signing-config:
       max-per-fun-meter-units: ~
       max-per-mod-meter-units: ~
@@ -933,6 +940,14 @@ validator_configs:
       sanity-check-with-regex-reference-safety: ~
     transaction-driver-config:
       enable-early-validation: true
+    consensus-transaction-pool:
+      enabled: true
+      max-pending-transactions: ~
+      rate-limit-user-bytes: true
+      max-user-bytes-per-second: ~
+      max-queue-age-secs: ~
+      max-pending-user-bytes: ~
+      staggered-held-quota-percent: ~
   - protocol-key-pair:
       value: N272EiFDyKtxRbDKbyN6ujenJ+skPcRoc/XolpOLGnU=
     worker-key-pair:
@@ -943,7 +958,6 @@ validator_configs:
       value: AFJKmNZNkqyS85XUqAKsw2adb7nVejMwGaqI2ptF2NmT
     db-path: /tmp/foo/
     network-address: ""
-    json-rpc-address: "0.0.0.0:1"
     rpc: {}
     metrics-address: "0.0.0.0:1"
     admin-interface-port: 8888
@@ -953,9 +967,6 @@ validator_configs:
       db-pruner-period-secs: ~
       max-pending-transactions: ~
       parameters: ~
-    enable-index-processing: true
-    sync-post-process-one-tx: false
-    jsonrpc-server-type: ~
     grpc-load-shed: ~
     grpc-concurrency-limit: 20000000000
     p2p-config:
@@ -982,7 +993,6 @@ validator_configs:
       force-disable-epoch-sui-conservation-check: false
       enable-state-consistency-check: false
       force-disable-state-consistency-check: false
-      enable-secondary-index-checks: false
     transaction-deny-config:
       object-deny-list: []
       package-deny-list: []
@@ -1005,10 +1015,6 @@ validator_configs:
     state-snapshot-write-config:
       concurrency: 0
       archive-interval-epochs: 0
-    indexer-max-subscriptions: ~
-    transaction-kv-store-read-config:
-      base-url: "https://transactions.sui.io/"
-      cache-size: 100000
     jwk-fetch-interval-seconds: 3600
     zklogin-oauth-providers:
       Mainnet:
@@ -1026,6 +1032,7 @@ validator_configs:
         - KarrierOne
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - TestEveFrontier
         - Threedos
         - Twitch
@@ -1044,6 +1051,7 @@ validator_configs:
         - KarrierOne
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - TestEveFrontier
         - Threedos
         - Twitch
@@ -1064,6 +1072,7 @@ validator_configs:
         - Microsoft
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - Slack
         - TestEveFrontier
         - TestIssuer
@@ -1110,6 +1119,7 @@ validator_configs:
         backpressure_threshold_for_rpc: ~
     enable-soft-bundle: true
     enable-simulate-allowed-proposers: true
+    enable-staggered-submission-signal: true
     verifier-signing-config:
       max-per-fun-meter-units: ~
       max-per-mod-meter-units: ~
@@ -1119,6 +1129,14 @@ validator_configs:
       sanity-check-with-regex-reference-safety: ~
     transaction-driver-config:
       enable-early-validation: true
+    consensus-transaction-pool:
+      enabled: true
+      max-pending-transactions: ~
+      rate-limit-user-bytes: true
+      max-user-bytes-per-second: ~
+      max-queue-age-secs: ~
+      max-pending-user-bytes: ~
+      staggered-held-quota-percent: ~
   - protocol-key-pair:
       value: a74f03IOjL8ZFSWFChFVEi+wiMwHNwNCPDGIYkGfgjs=
     worker-key-pair:
@@ -1129,7 +1147,6 @@ validator_configs:
       value: AG9uDSdI54AnHant8fiWuNdavPdx76lZfVjbuiHRO8aE
     db-path: /tmp/foo/
     network-address: ""
-    json-rpc-address: "0.0.0.0:1"
     rpc: {}
     metrics-address: "0.0.0.0:1"
     admin-interface-port: 8888
@@ -1139,9 +1156,6 @@ validator_configs:
       db-pruner-period-secs: ~
       max-pending-transactions: ~
       parameters: ~
-    enable-index-processing: true
-    sync-post-process-one-tx: false
-    jsonrpc-server-type: ~
     grpc-load-shed: ~
     grpc-concurrency-limit: 20000000000
     p2p-config:
@@ -1168,7 +1182,6 @@ validator_configs:
       force-disable-epoch-sui-conservation-check: false
       enable-state-consistency-check: false
       force-disable-state-consistency-check: false
-      enable-secondary-index-checks: false
     transaction-deny-config:
       object-deny-list: []
       package-deny-list: []
@@ -1191,10 +1204,6 @@ validator_configs:
     state-snapshot-write-config:
       concurrency: 0
       archive-interval-epochs: 0
-    indexer-max-subscriptions: ~
-    transaction-kv-store-read-config:
-      base-url: "https://transactions.sui.io/"
-      cache-size: 100000
     jwk-fetch-interval-seconds: 3600
     zklogin-oauth-providers:
       Mainnet:
@@ -1212,6 +1221,7 @@ validator_configs:
         - KarrierOne
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - TestEveFrontier
         - Threedos
         - Twitch
@@ -1230,6 +1240,7 @@ validator_configs:
         - KarrierOne
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - TestEveFrontier
         - Threedos
         - Twitch
@@ -1250,6 +1261,7 @@ validator_configs:
         - Microsoft
         - Onefc
         - Playtron
+        - PtuEveFrontier
         - Slack
         - TestEveFrontier
         - TestIssuer
@@ -1296,6 +1308,7 @@ validator_configs:
         backpressure_threshold_for_rpc: ~
     enable-soft-bundle: true
     enable-simulate-allowed-proposers: true
+    enable-staggered-submission-signal: true
     verifier-signing-config:
       max-per-fun-meter-units: ~
       max-per-mod-meter-units: ~
@@ -1305,6 +1318,14 @@ validator_configs:
       sanity-check-with-regex-reference-safety: ~
     transaction-driver-config:
       enable-early-validation: true
+    consensus-transaction-pool:
+      enabled: true
+      max-pending-transactions: ~
+      rate-limit-user-bytes: true
+      max-user-bytes-per-second: ~
+      max-queue-age-secs: ~
+      max-pending-user-bytes: ~
+      staggered-held-quota-percent: ~
 account_keys:
   - Hloy4pnf8pWEHGP+4OFsXz56bLdIJhkD2O+OdKMqCA4=
   - pvMScjoMR/DaN0M5IOxS2VpGC59N6kv6gDm63ufLQ5w=

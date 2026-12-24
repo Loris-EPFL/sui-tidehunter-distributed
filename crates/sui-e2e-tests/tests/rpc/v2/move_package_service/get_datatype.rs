@@ -5,7 +5,7 @@ use sui_rpc::proto::sui::rpc::v2::GetDatatypeRequest;
 use sui_rpc::proto::sui::rpc::v2::move_package_service_client::MovePackageServiceClient;
 use test_cluster::TestClusterBuilder;
 
-use crate::v2::move_package_service::system_package_expectations::validate_validator_operation_cap_datatype;
+use crate::rpc::v2::move_package_service::system_package_expectations::validate_validator_operation_cap_datatype;
 
 use sui_macros::sim_test;
 
@@ -49,7 +49,7 @@ async fn test_get_datatype_not_found() {
     request.name = Some("NonExistentType".to_string());
 
     let error = service.get_datatype(request).await.unwrap_err();
-    assert_eq!(error.code(), tonic::Code::Internal);
+    assert_eq!(error.code(), tonic::Code::NotFound);
     assert!(
         error
             .message()
@@ -97,7 +97,7 @@ async fn test_get_datatype_module_not_found() {
     request.name = Some("SomeType".to_string());
 
     let error = service.get_datatype(request).await.unwrap_err();
-    assert_eq!(error.code(), tonic::Code::Internal);
+    assert_eq!(error.code(), tonic::Code::NotFound);
     assert!(error.message().contains("Module not found"));
 }
 

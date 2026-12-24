@@ -9,12 +9,13 @@ use async_graphql::Result;
 use async_graphql::connection::Connection;
 use fastcrypto::encoding::Base58;
 use fastcrypto::encoding::Encoding;
-use futures::future::try_join_all;
+use futures::future::join_all;
 use prost_types::FieldMask;
 use sui_indexer_alt_reader::fullnode_client::Error::GrpcExecutionError;
 use sui_indexer_alt_reader::fullnode_client::FullnodeClient;
 use sui_rpc::field::FieldMaskUtil;
 use sui_rpc::proto::sui::rpc::v2 as proto;
+use sui_types::dynamic_field::DynamicFieldType;
 use tonic::Code;
 
 use crate::api::mutation::TransactionInputError;
@@ -37,7 +38,10 @@ use crate::api::types::checkpoint::CCheckpoint;
 use crate::api::types::checkpoint::Checkpoint;
 use crate::api::types::checkpoint::filter::CheckpointFilter;
 use crate::api::types::coin_metadata::CoinMetadata;
+use crate::api::types::derived_object;
+use crate::api::types::dynamic_field;
 use crate::api::types::dynamic_field::DynamicField;
+use crate::api::types::dynamic_field::NameKey;
 use crate::api::types::epoch::CEpoch;
 use crate::api::types::epoch::Epoch;
 use crate::api::types::event::CEvent;
@@ -335,13 +339,14 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<AddressKey>,
-    ) -> Result<Vec<Option<Address>>, RpcError<address::Error>> {
+    ) -> Result<Vec<Option<Result<Address, RpcError<address::Error>>>>, RpcError> {
         let scope = self.scope(ctx)?;
-        let addresses = keys
-            .into_iter()
-            .map(|k| Address::by_key(ctx, scope.clone(), k));
+        let addresses = keys.into_iter().map(|key| {
+            let scope = scope.clone();
+            async move { Address::by_key(ctx, scope, key).await.transpose() }
+        });
 
-        try_join_all(addresses).await
+        Ok(join_all(addresses).await)
     }
 
     /// Fetch balances by their addresses and coin types.
@@ -387,13 +392,74 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<UInt53>,
-    ) -> Result<Vec<Option<Epoch>>, RpcError> {
+    ) -> Result<Vec<Option<Result<Epoch, RpcError>>>, RpcError> {
         let scope = self.scope(ctx)?;
-        let epochs = keys
-            .into_iter()
-            .map(|k| Epoch::fetch(ctx, scope.clone(), Some(k)));
+        let epochs = keys.into_iter().map(|key| {
+            let scope = scope.clone();
+            async move { Epoch::fetch(ctx, scope, Some(key)).await.transpose() }
+        });
 
-        try_join_all(epochs).await
+        Ok(join_all(epochs).await)
+    }
+
+    /// Access derived objects under parent objects using their names and optional version bounds.
+    ///
+    /// Each key can specify at most one of `version`, `rootVersion`, or `atCheckpoint`, with the same semantics as `Query.object`. Returns a list that is guaranteed to be the same length as `keys`. If a derived object has not been claimed, has been deleted, or is not available in the store, its corresponding entry is `null`.
+    async fn multi_get_derived_objects(
+        &self,
+        ctx: &Context<'_>,
+        keys: Vec<NameKey>,
+    ) -> Result<Vec<Option<Result<MoveObject, RpcError<dynamic_field::Error>>>>, RpcError> {
+        let scope = self.scope(ctx)?;
+        // The outer Option lets GraphQL null an individual failed lookup instead of the list.
+        let objects = keys.into_iter().map(|key| {
+            let scope = scope.clone();
+            async move { derived_object::by_key(ctx, scope, key).await.transpose() }
+        });
+
+        Ok(join_all(objects).await)
+    }
+
+    /// Access dynamic fields on parent objects using their names and optional version bounds.
+    ///
+    /// Each key can specify at most one of `version`, `rootVersion`, or `atCheckpoint`, with the same semantics as `Query.object`. Returns a list that is guaranteed to be the same length as `keys`. If a dynamic field could not be found, its corresponding entry in the result is `null`.
+    async fn multi_get_dynamic_fields(
+        &self,
+        ctx: &Context<'_>,
+        keys: Vec<NameKey>,
+    ) -> Result<Vec<Option<Result<DynamicField, RpcError<dynamic_field::Error>>>>, RpcError> {
+        let scope = self.scope(ctx)?;
+        let fields = keys.into_iter().map(|key| {
+            let scope = scope.clone();
+            async move {
+                DynamicField::by_key(ctx, scope, DynamicFieldType::DynamicField, key)
+                    .await
+                    .transpose()
+            }
+        });
+
+        Ok(join_all(fields).await)
+    }
+
+    /// Access dynamic object fields on parent objects using their names and optional version bounds.
+    ///
+    /// Each key can specify at most one of `version`, `rootVersion`, or `atCheckpoint`, with the same semantics as `Query.object`. Returns a list that is guaranteed to be the same length as `keys`. If a dynamic object field could not be found, its corresponding entry in the result is `null`.
+    async fn multi_get_dynamic_object_fields(
+        &self,
+        ctx: &Context<'_>,
+        keys: Vec<NameKey>,
+    ) -> Result<Vec<Option<Result<DynamicField, RpcError<dynamic_field::Error>>>>, RpcError> {
+        let scope = self.scope(ctx)?;
+        let fields = keys.into_iter().map(|key| {
+            let scope = scope.clone();
+            async move {
+                DynamicField::by_key(ctx, scope, DynamicFieldType::DynamicObject, key)
+                    .await
+                    .transpose()
+            }
+        });
+
+        Ok(join_all(fields).await)
     }
 
     /// Fetch objects by their keys.
@@ -403,13 +469,14 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<ObjectKey>,
-    ) -> Result<Vec<Option<Object>>, RpcError<object::Error>> {
+    ) -> Result<Vec<Option<Result<Object, RpcError<object::Error>>>>, RpcError> {
         let scope = self.scope(ctx)?;
-        let objects = keys
-            .into_iter()
-            .map(|k| Object::by_key(ctx, scope.clone(), k));
+        let objects = keys.into_iter().map(|key| {
+            let scope = scope.clone();
+            async move { Object::by_key(ctx, scope, key).await.transpose() }
+        });
 
-        try_join_all(objects).await
+        Ok(join_all(objects).await)
     }
 
     /// Fetch packages by their keys.
@@ -419,13 +486,14 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<PackageKey>,
-    ) -> Result<Vec<Option<MovePackage>>, RpcError<move_package::Error>> {
+    ) -> Result<Vec<Option<Result<MovePackage, RpcError<move_package::Error>>>>, RpcError> {
         let scope = self.scope(ctx)?;
-        let packages = keys
-            .into_iter()
-            .map(|k| MovePackage::by_key(ctx, scope.clone(), k));
+        let packages = keys.into_iter().map(|key| {
+            let scope = scope.clone();
+            async move { MovePackage::by_key(ctx, scope, key).await.transpose() }
+        });
 
-        try_join_all(packages).await
+        Ok(join_all(packages).await)
     }
 
     /// Fetch transactions by their digests.
@@ -435,13 +503,14 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<Digest>,
-    ) -> Result<Vec<Option<Transaction>>, RpcError> {
+    ) -> Result<Vec<Option<Result<Transaction, RpcError>>>, RpcError> {
         let scope = self.scope(ctx)?;
-        let transactions = keys
-            .into_iter()
-            .map(|d| Transaction::fetch(ctx, scope.clone(), d));
+        let transactions = keys.into_iter().map(|digest| {
+            let scope = scope.clone();
+            async move { Transaction::fetch(ctx, scope, digest).await.transpose() }
+        });
 
-        try_join_all(transactions).await
+        Ok(join_all(transactions).await)
     }
 
     /// Fetch transaction effects by their transactions' digests.
@@ -451,13 +520,18 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<Digest>,
-    ) -> Result<Vec<Option<TransactionEffects>>, RpcError> {
+    ) -> Result<Vec<Option<Result<TransactionEffects, RpcError>>>, RpcError> {
         let scope = self.scope(ctx)?;
-        let effects = keys
-            .into_iter()
-            .map(|d| TransactionEffects::fetch(ctx, scope.clone(), d));
+        let effects = keys.into_iter().map(|digest| {
+            let scope = scope.clone();
+            async move {
+                TransactionEffects::fetch(ctx, scope, digest)
+                    .await
+                    .transpose()
+            }
+        });
 
-        try_join_all(effects).await
+        Ok(join_all(effects).await)
     }
 
     /// Fetch types by their string representations.
@@ -469,12 +543,18 @@ impl Query {
         &self,
         ctx: &Context<'_>,
         keys: Vec<TypeInput>,
-    ) -> Result<Vec<Option<MoveType>>, RpcError<move_type::Error>> {
-        let types = keys
-            .into_iter()
-            .map(|t| async move { MoveType::canonicalize(t.into(), self.scope(ctx)?).await });
+    ) -> Result<Vec<Option<Result<MoveType, RpcError<move_type::Error>>>>, RpcError> {
+        let scope = self.scope(ctx)?;
+        let types = keys.into_iter().map(|type_| {
+            let scope = scope.clone();
+            async move {
+                MoveType::canonicalize(type_.into(), scope)
+                    .await
+                    .transpose()
+            }
+        });
 
-        try_join_all(types).await
+        Ok(join_all(types).await)
     }
 
     /// Look-up a Name Service NameRecord by its domain name.
@@ -852,8 +932,8 @@ impl Query {
 
     /// Verify a signature is from the given `author`.
     ///
-    /// Supports all signature types: Ed25519, Secp256k1, Secp256r1, MultiSig, ZkLogin, and
-    /// Passkey.
+    /// Supports all signature types: Ed25519, Secp256k1, Secp256r1, MultiSig, ZkLogin, Passkey,
+    /// and ML-DSA-65.
     ///
     /// Returns successfully if the signature is valid. If the signature is invalid, returns an
     /// error with the reason for the failure.
@@ -863,6 +943,9 @@ impl Query {
     /// - `intentScope` indicates whether `message` is to be parsed as a personal message or
     ///   `TransactionData`.
     /// - `author` is the signer's address.
+    /// - `checkAddressAliases`, if true, requires the signer to be one of `author`'s address aliases
+    ///   as of the checkpoint being viewed (or `author` itself, if it has none configured). Defaults
+    ///   to false.
     async fn verify_signature(
         &self,
         ctx: &Context<'_>,
@@ -870,6 +953,7 @@ impl Query {
         signature: Base64,
         intent_scope: IntentScope,
         author: SuiAddress,
+        check_address_aliases: Option<bool>,
     ) -> Option<Result<SignatureVerifyResult, RpcError<signature_verify::Error>>> {
         Some(
             async {
@@ -880,6 +964,7 @@ impl Query {
                     signature,
                     intent_scope,
                     author,
+                    check_address_aliases.unwrap_or(false),
                 )
                 .await
             }

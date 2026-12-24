@@ -2,20 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Transactions as a scan-then-live feed: each matching transaction is delivered as its own edge,
-//! ordered by checkpoint then by position within the checkpoint. The cursor is a two-part position
-//! (checkpoint, transaction), and matching tests a transaction's contents against the filter.
+//! ordered by checkpoint then by position within the checkpoint. The cursor places the transaction
+//! by checkpoint and index within it, and matching tests a transaction's contents against the
+//! filter.
 
 use std::future::Future;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use async_graphql::connection::CursorType;
-use async_graphql::connection::Edge;
-use async_graphql::connection::EmptyFields;
-use sui_indexer_alt_reader::alpha_ledger_grpc_reader::AlphaLedgerGrpcReader;
-use sui_indexer_alt_reader::alpha_ledger_grpc_reader::StreamPage;
+use sui_indexer_alt_reader::ledger_grpc_reader::LedgerGrpcReader;
 use sui_rpc::proto::sui::rpc::v2;
 
+use crate::api::types::ledger_cursor::LedgerKey;
+use crate::api::types::ledger_cursor::TransactionKey;
+use crate::api::types::ledger_cursor::scan::LedgerPage;
 use crate::api::types::transaction::CTransaction;
 use crate::api::types::transaction::Transaction;
 use crate::api::types::transaction::TransactionToken;
@@ -27,59 +27,88 @@ use crate::scope::Scope;
 use crate::task::streaming::ProcessedCheckpoint;
 use crate::task::streaming::StreamedCaches;
 
+use super::TransactionSubscriptionEdge;
 use super::scan_then_live::Subscribable;
 
 impl Subscribable for Transaction {
     type Item = Self;
     type Cursor = CTransaction;
+    type Position = TransactionKey;
     type Filter = TransactionFilter;
     type ScanItem = v2::ExecutedTransaction;
+    type Output = TransactionSubscriptionEdge;
 
     fn subscription_type() -> &'static str {
         "transactions"
     }
 
+    fn output(cursor: String, node: Option<Transaction>) -> TransactionSubscriptionEdge {
+        TransactionSubscriptionEdge { cursor, node }
+    }
+
     fn scan<'a>(
-        reader: &'a AlphaLedgerGrpcReader,
+        reader: &'a LedgerGrpcReader,
         cp_bounds: RangeInclusive<u64>,
         page: &'a Page<CTransaction>,
         filter: &'a TransactionFilter,
-    ) -> impl Future<Output = Result<StreamPage<v2::ExecutedTransaction>, RpcError>> + Send + 'a
-    {
-        Transaction::scan_grpc(reader, cp_bounds, page, filter)
+    ) -> impl Future<Output = Result<LedgerPage<v2::ExecutedTransaction, CTransaction>, RpcError>>
+    + Send
+    + 'a {
+        Transaction::scan_grpc(reader, cp_bounds, page, page.limit(), filter)
+    }
+
+    fn resume_from(cursor: &CTransaction) -> Option<u64> {
+        cursor.point().last_checkpoint()
+    }
+
+    fn resume_position(cursor: &CTransaction) -> TransactionKey {
+        cursor.point().gap_after().key()
+    }
+
+    fn checkpoint_start(checkpoint: u64) -> TransactionKey {
+        TransactionKey::checkpoint_start(checkpoint)
     }
 
     fn build_node(
         caches: &Arc<StreamedCaches>,
         resolver_limits: &sui_package_resolver::Limits,
+        checkpoint: u64,
         payload: &v2::ExecutedTransaction,
     ) -> Result<Self, RpcError> {
-        let scope = Scope::for_indexed(caches.clone(), resolver_limits.clone());
+        let scope = Scope::for_backfill(caches.clone(), resolver_limits.clone(), checkpoint);
         transaction_from_stream_item(scope, payload)
     }
 
-    fn matching_edges(
+    fn matching_items(
         checkpoint: &Arc<ProcessedCheckpoint>,
         caches: &Arc<StreamedCaches>,
         resolver_limits: &sui_package_resolver::Limits,
         filter: &TransactionFilter,
-    ) -> Result<Vec<Edge<String, Self, EmptyFields>>, RpcError> {
+    ) -> Result<Vec<(CTransaction, Self)>, RpcError> {
         let scope = Scope::for_streamed_checkpoint(
             caches.clone(),
             resolver_limits.clone(),
             checkpoint.clone(),
         );
-        let mut edges = Vec::new();
-        for tx in &checkpoint.transactions {
+        let mut items = Vec::new();
+        // `transactions` holds every transaction in the checkpoint, in order.
+        for (index, tx) in checkpoint.transactions.iter().enumerate() {
             if !filter.matches(&tx.contents) {
                 continue;
             }
             let transaction = Transaction::with_contents(scope.clone(), tx.contents.clone())?;
-            let cursor =
-                TransactionToken::cursor(checkpoint.summary.sequence_number, tx.tx_sequence_number)
-                    .encode_cursor();
-            edges.push(Edge::new(cursor, transaction));
+            let cursor = TransactionToken::at(TransactionKey {
+                checkpoint: checkpoint.summary.sequence_number,
+                transaction_index: index as u64,
+            });
+            items.push((cursor, transaction));
         }
-        Ok(edges)
+        Ok(items)
+    }
+
+    fn boundary_after(checkpoint: &ProcessedCheckpoint) -> Option<CTransaction> {
+        Some(TransactionToken::checkpoint_start(
+            checkpoint.summary.sequence_number + 1,
+        ))
     }
 }

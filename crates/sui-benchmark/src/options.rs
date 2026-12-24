@@ -95,6 +95,13 @@ pub struct Opts {
     // transaction conflicts between clients.
     #[clap(long, default_value = "0", global = true)]
     pub staggered_start_max_multiplier: u32,
+    /// Gas price for the benchmark's own setup transactions (gas coin splits, package
+    /// publishing, shared object creation) as a multiple of the reference gas price. Setup
+    /// transactions must commit ahead of the workload they bootstrap, so that a client that
+    /// starts while other clients already load the network does not time out on its first
+    /// transaction and restart. Must be at least 1.0.
+    #[clap(long, default_value = "2.0", global = true, value_parser = parse_gas_price_multiplier)]
+    pub setup_gas_price_multiplier: f64,
 
     /// Start the stress test at a given protocol version. (Usually unnecessary if stress test is
     /// built at the same commit as the validators.
@@ -193,9 +200,6 @@ pub enum RunSpec {
         // relative weight of slow transactions in the benchmark workload
         #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [0])]
         slow: Vec<u32>,
-        // relative weight of party transactions in the benchmark workload
-        #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [0])]
-        party: Vec<u32>,
         // relative weight of conflicting transfer transactions in the benchmark workload
         // DEPRECATED: use composite instead (not deleting yet to avoid breaking stress docker)
         #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [0])]
@@ -203,6 +207,9 @@ pub enum RunSpec {
         // relative weight of composite transactions in the benchmark workload
         #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [0])]
         composite: Vec<u32>,
+        // relative weight of transactions that race distinct transactions over the same gas object
+        #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [0])]
+        gas_double_spend: Vec<u32>,
         // Target address(es) for deposit load test. When set, runs the
         // addr_bal_deposit workload exclusively: every transaction withdraws
         // from the sender's address balance and deposits to these addresses.
@@ -236,6 +243,10 @@ pub enum RunSpec {
         // The actual increment for each transaction is chosen at random a value between 0 and this value.
         #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [0])]
         shared_counter_max_tip: Vec<u64>,
+        // Gas price for shared counter transactions as a multiple of the RGP, applied before
+        // `shared_counter_max_tip`. Must be at least 1.0.
+        #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [1.0], value_parser = parse_gas_price_multiplier)]
+        shared_counter_gas_price_multiplier: Vec<f64>,
         // batch size use for batch payment workload
         #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [15])]
         batch_payment_size: Vec<u32>,
@@ -253,6 +264,13 @@ pub enum RunSpec {
         // Each contested object will have PAYLOADS_PER_CONTESTED_OBJECT payloads contending for it.
         #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [2])]
         num_contested_objects: Vec<u64>,
+        // Number of distinct transactions to submit concurrently with the same gas object.
+        #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [2])]
+        gas_double_spend_copies: Vec<usize>,
+        // How the conflicting copies are submitted: "direct" submits each copy independently,
+        // "soft-bundle" packs all copies into a single soft bundle.
+        #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [String::from("direct")])]
+        gas_double_spend_submission: Vec<String>,
 
         // --- generic options ---
         // Target qps
@@ -286,4 +304,56 @@ pub enum RunSpec {
         #[clap(long, num_args(1..), value_delimiter = ',', default_values_t = [Interval::from_str("unbounded").unwrap()])]
         duration: Vec<Interval>,
     },
+}
+
+fn parse_gas_price_multiplier(s: &str) -> Result<f64, String> {
+    let multiplier: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    if multiplier.is_finite() && multiplier >= 1.0 {
+        Ok(multiplier)
+    } else {
+        Err(format!(
+            "gas price multiplier must be at least 1.0, got {s}"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_multiplier(value: &str) -> Result<Vec<f64>, clap::Error> {
+        let opts = Opts::try_parse_from([
+            "stress",
+            "bench",
+            "--shared-counter-gas-price-multiplier",
+            value,
+        ])?;
+        let RunSpec::Bench {
+            shared_counter_gas_price_multiplier,
+            ..
+        } = opts.run_spec;
+        Ok(shared_counter_gas_price_multiplier)
+    }
+
+    #[test]
+    fn setup_gas_price_multiplier_defaults_to_two_and_requires_at_least_one() {
+        let opts = Opts::try_parse_from(["stress", "bench"]).unwrap();
+        assert_eq!(opts.setup_gas_price_multiplier, 2.0);
+        let opts = Opts::try_parse_from(["stress", "--setup-gas-price-multiplier", "3.5", "bench"])
+            .unwrap();
+        assert_eq!(opts.setup_gas_price_multiplier, 3.5);
+        assert!(
+            Opts::try_parse_from(["stress", "--setup-gas-price-multiplier", "0.5", "bench"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn shared_counter_gas_price_multiplier_requires_at_least_one() {
+        assert_eq!(parse_multiplier("1.0").unwrap(), vec![1.0]);
+        assert_eq!(parse_multiplier("2.5,10").unwrap(), vec![2.5, 10.0]);
+        assert!(parse_multiplier("0.99").is_err());
+        assert!(parse_multiplier("0").is_err());
+        assert!(parse_multiplier("nan").is_err());
+    }
 }

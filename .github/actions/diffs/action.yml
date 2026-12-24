@@ -50,15 +50,14 @@ runs:
           - '.github/workflows/rust.yml'
           - '.github/workflows/external.yml'
           - '.github/workflows/bridge.yml'
+          - '.github/actions/setup-sccache/**'
           - 'Cargo.lock'
           - 'Cargo.toml'
           - 'deny.toml'
           - 'rust-toolchain.toml'
           - 'rustfmt.toml'
         isDoc:
-          - 'docs/content/**'
-          - '*.mdx'
-          - '.github/workflows/docs.yml'
+          - 'docs/**'
         isOldDoc:
           - 'doc/**'
           - '*.md'  

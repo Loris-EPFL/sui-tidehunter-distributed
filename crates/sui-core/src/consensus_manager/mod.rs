@@ -15,7 +15,7 @@ use consensus_config::{
     NetworkPublicKey as ConsensusNetworkPublicKey, Parameters, ProtocolKeyPair, Stake,
 };
 use consensus_core::{
-    Clock, CommitConsumerArgs, CommitConsumerMonitor, CommitIndex, ConsensusAuthority, NetworkType,
+    Clock, CommitConsumerArgs, CommitIndex, ConsensusAuthority, ConsumerMonitor, NetworkType,
     RandomnessSignatureHandler, TransactionPool, storage::rocksdb_store::RocksDBStore,
 };
 use core::panic;
@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use sui_config::node::ConsensusTransactionPoolConfig;
 use sui_config::{ConsensusConfig, NodeConfig};
 use sui_network::endpoint_manager::{AddressSource, ConsensusAddressUpdater};
 use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
@@ -44,7 +45,7 @@ use sui_types::{
 };
 use tokio::sync::{Mutex, broadcast};
 use tokio::time::{sleep, timeout};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[cfg(test)]
 #[path = "../unit_tests/consensus_manager_tests.rs"]
@@ -178,6 +179,7 @@ fn to_consensus_protocol_config(config: &ProtocolConfig) -> ConsensusProtocolCon
         /* enable_v3 */ false,
         /* leader_schedule_window_size */ 300,
         /* leader_schedule_update_interval */ 12,
+        config.shuffle_consensus_commit_blocks(),
     )
 }
 
@@ -202,10 +204,10 @@ pub struct ConsensusManager {
     consensus_handler: Mutex<Option<MysticetiConsensusHandler>>,
 
     #[cfg(test)]
-    pub(crate) consumer_monitor: ArcSwapOption<CommitConsumerMonitor>,
+    pub(crate) consumer_monitor: ArcSwapOption<ConsumerMonitor>,
     #[cfg(not(test))]
-    consumer_monitor: ArcSwapOption<CommitConsumerMonitor>,
-    consumer_monitor_sender: broadcast::Sender<Arc<CommitConsumerMonitor>>,
+    consumer_monitor: ArcSwapOption<ConsumerMonitor>,
+    consumer_monitor_sender: broadcast::Sender<Arc<ConsumerMonitor>>,
 
     running: Mutex<Running>,
 
@@ -305,13 +307,29 @@ impl ConsensusManager {
             .filter(|_| is_validator);
         let transaction_pool: Option<Arc<dyn TransactionPool>> = if let Some(context) = pool_context
         {
-            let config = node_config
-                .consensus_transaction_pool
-                .as_ref()
-                .expect("transaction pool context requires pool config");
+            let config = &node_config.consensus_transaction_pool;
+            if let Some(ttl) = config.max_queue_age()
+                && ttl < ConsensusTransactionPoolConfig::MIN_RECOMMENDED_MAX_QUEUE_AGE
+            {
+                warn!(
+                    ?ttl,
+                    "consensus-transaction-pool.max-queue-age-secs is below {:?} and can expire \
+                     staggered entries before this validator proposes them",
+                    ConsensusTransactionPoolConfig::MIN_RECOMMENDED_MAX_QUEUE_AGE
+                );
+            }
             let pool = Arc::new(ConsensusTransactionPool::new(
                 epoch_store.clone(),
+                context.cache_writer().clone(),
                 config.max_pending_transactions(&self.consensus_config),
+                config.max_user_bytes_per_second(
+                    epoch_store
+                        .protocol_config()
+                        .max_transactions_in_block_bytes(),
+                ),
+                config.max_queue_age(),
+                config.max_pending_user_bytes(),
+                config.staggered_held_quota_percent(),
                 context.metrics().clone(),
                 context.adapter_metrics().clone(),
             ));
@@ -654,12 +672,12 @@ impl ConsensusClient for UpdatableConsensusClient {
 
 /// Waits for consensus to finish replaying at consensus handler.
 pub struct ReplayWaiter {
-    consumer_monitor_receiver: broadcast::Receiver<Arc<CommitConsumerMonitor>>,
+    consumer_monitor_receiver: broadcast::Receiver<Arc<ConsumerMonitor>>,
 }
 
 impl ReplayWaiter {
     pub(crate) fn new(
-        consumer_monitor_receiver: broadcast::Receiver<Arc<CommitConsumerMonitor>>,
+        consumer_monitor_receiver: broadcast::Receiver<Arc<ConsumerMonitor>>,
     ) -> Self {
         Self {
             consumer_monitor_receiver,

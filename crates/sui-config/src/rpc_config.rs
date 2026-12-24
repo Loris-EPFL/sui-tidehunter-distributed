@@ -19,6 +19,14 @@ pub struct RpcConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_indexing: Option<bool>,
 
+    /// Address to listen on for plaintext gRPC.
+    ///
+    /// When this is unset, a fullnode serves plaintext on the deprecated
+    /// top-level `json-rpc-address`, or on `0.0.0.0:9000` when that is unset
+    /// too. A validator with `enable-validator-rpc` serves no plaintext.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_address: Option<SocketAddr>,
+
     /// Configure the address to listen on for https
     ///
     /// Defaults to `0.0.0.0:9443` if not specified.
@@ -42,10 +50,18 @@ pub struct RpcConfig {
 
     /// Aggregate budget for Move-value JSON rendering across a single response.
     ///
-    /// Endpoints that render many Move values in one response (e.g. `GetCheckpoint`
-    /// with a `read_mask` that selects every event's `json` field) share this
-    /// budget across all per-item renders, so the response cannot multiply one
-    /// request into hundreds of MiB of materialized `prost_types::Value`.
+    /// Endpoints that render many Move values in one response share this budget
+    /// across all per-item renders, so the response cannot multiply one request
+    /// into hundreds of MiB of materialized `prost_types::Value`. The budget
+    /// covers one checkpoint in `GetCheckpoint`, `ListCheckpoints`, and
+    /// `SubscribeCheckpoints`, and one transaction frame in
+    /// `SubscribeTransactions`. Values rendered after the budget runs out have
+    /// no `json`.
+    ///
+    /// `GetTransaction`, `ListTransactions`, `ListEvents`, and `SubscribeEvents`
+    /// instead render each value with its own `max_json_move_value_size` budget
+    /// and no aggregate cap, so one transaction's event JSON can differ between
+    /// `SubscribeTransactions` and `GetTransaction`.
     ///
     /// Defaults to `16 MiB` if not specified.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -75,10 +91,21 @@ pub struct RpcConfig {
 
     /// Number of parallel shard tasks that evaluate subscription filters and
     /// deliver updates. Each subscriber lives on one shard; per-checkpoint
-    /// filter evaluation parallelizes across shards. Defaults to the host's
-    /// available parallelism.
+    /// filter evaluation parallelizes across shards. Defaults to
+    /// `worker-threads`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription_shards: Option<u32>,
+
+    /// Number of worker threads of the Tokio runtime that serves RPC, separate
+    /// from the runtime that runs the rest of the node, so that RPC load cannot
+    /// take every core from execution and consensus. Blocking work that RPC
+    /// handlers offload with `spawn_blocking` runs on that runtime's blocking
+    /// pool, which this does not bound.
+    ///
+    /// Defaults to half of the available parallelism (which follows the
+    /// container CPU quota on Linux), at least 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_threads: Option<usize>,
 
     /// Configuration for rendering Objects based on the Display standard
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,6 +143,40 @@ pub struct RpcConfig {
     /// Defaults to 60 seconds. Set to `0` to disable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grpc_timeout_ms: Option<u64>,
+
+    /// Serve gRPC from a validator, without rpc indexes: plaintext on
+    /// `http-address` when it is set, and TLS on `https-address` when `tls` is
+    /// set. At least one of the two is required. When clients connect over
+    /// networks the operator does not control, set `tls` and either leave
+    /// `http-address` unset or bind it to `127.0.0.1`.
+    ///
+    /// A request names the least settled data it accepts in the
+    /// `x-sui-finality-level` header. Served today:
+    ///
+    /// - `certified` (the default): `GetServiceInfo`, and `GetCheckpoint` for
+    ///   checkpoints above the object pruning watermark.
+    /// - `executed`: also `SubscribeCheckpoints` (which streams each
+    ///   checkpoint once this validator has executed it, usually before
+    ///   certification), `SubscribeTransactions` and `SubscribeEvents` (which
+    ///   stream each transaction and its events as soon as this validator
+    ///   executes it, in causal completion order, with checkpoint-boundary
+    ///   watermarks), and reads of live state (`GetObject`, `BatchGetObjects`,
+    ///   `GetEpoch`, `GetProtocolConfig`, `GetPackage`, `GetDatatype`,
+    ///   `GetFunction`, `LookupName`, `ReverseLookupName`, `VerifySignature`).
+    ///
+    /// A method requested at a level it is not served at is refused with
+    /// `UNIMPLEMENTED` / `NOT_SERVED_HERE` (`uncertified_live_state`), and
+    /// every other `sui.rpc` method with `UNIMPLEMENTED` / `NOT_SERVED_HERE`
+    /// (`no_rpc_indexes`). `TransactionExecutionService` is not mounted, so
+    /// its methods get a bare `UNIMPLEMENTED`.
+    ///
+    /// The full design adds `ordered` streams of transactions as soon as
+    /// consensus assigns them a checkpoint, before execution, and certified
+    /// streams from validators.
+    ///
+    /// Valid only on validators. Defaults to `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_validator_rpc: Option<bool>,
 }
 
 const DEFAULT_MAX_CONNECTION_AGE: Duration = Duration::from_secs(4 * 60 * 60);
@@ -154,6 +215,7 @@ impl RpcConfig {
             list_transactions: None,
             list_events: None,
             list_checkpoints: None,
+            list_object_versions: None,
             bitmap_bucket_scan_budget: None,
             chunk_bucket_scan_budget: None,
             max_bitmap_filter_literals: None,
@@ -194,7 +256,30 @@ impl RpcConfig {
     /// Validate cross-field invariants. Call once at startup to fail fast on a
     /// misconfiguration rather than surfacing it per-request.
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.enable_validator_rpc() {
+            anyhow::ensure!(
+                self.http_address.is_some() || self.tls.is_some(),
+                "rpc.enable-validator-rpc needs rpc.http-address, rpc.tls, or both"
+            );
+        }
         self.ledger_history().validate()
+    }
+
+    pub fn enable_validator_rpc(&self) -> bool {
+        self.enable_validator_rpc.unwrap_or(false)
+    }
+
+    pub fn worker_threads(&self) -> usize {
+        self.worker_threads
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(1, |parallelism| parallelism.get() / 2)
+            })
+            .max(1)
+    }
+
+    pub fn subscription_shards(&self) -> u32 {
+        self.subscription_shards
+            .unwrap_or_else(|| u32::try_from(self.worker_threads()).unwrap_or(u32::MAX))
     }
 
     pub fn display(&self) -> &DisplayConfig {
@@ -379,6 +464,31 @@ mod connection_lifecycle_tests {
     }
 }
 
+#[cfg(test)]
+mod validator_rpc_tests {
+    use super::*;
+
+    #[test]
+    fn validator_rpc_needs_a_listener() {
+        let address = SocketAddr::from(([127, 0, 0, 1], 9000));
+        let tls = RpcTlsConfig {
+            cert: "cert.pem".to_owned(),
+            key: "key.pem".to_owned(),
+        };
+        let config = |enable, http_address, tls| RpcConfig {
+            enable_validator_rpc: enable,
+            http_address,
+            tls,
+            ..Default::default()
+        };
+
+        assert!(config(Some(true), None, None).validate().is_err());
+        assert!(config(Some(true), Some(address), None).validate().is_ok());
+        assert!(config(Some(true), None, Some(tls)).validate().is_ok());
+        assert!(config(None, Some(address), None).validate().is_ok());
+    }
+}
+
 const DEFAULT_LEDGER_HISTORY_METHOD_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_BITMAP_BUCKET_SCAN_BUDGET: usize = 1_024;
 const DEFAULT_CHUNK_BUCKET_SCAN_BUDGET: usize = 256;
@@ -410,6 +520,11 @@ const LIST_CHECKPOINTS_DEFAULTS: LedgerHistoryMethodDefaults = LedgerHistoryMeth
     default_limit_items: 10,
     max_limit_items: 50,
     chunk_max: 16,
+};
+const LIST_OBJECT_VERSIONS_DEFAULTS: LedgerHistoryMethodDefaults = LedgerHistoryMethodDefaults {
+    default_limit_items: 50,
+    max_limit_items: 1_000,
+    chunk_max: 32,
 };
 
 /// Per-endpoint tunables for one ledger-history list API. Every field is optional
@@ -465,8 +580,8 @@ impl LedgerHistoryMethodConfig {
 }
 
 /// Tunables for the ledger-history list APIs. Per-endpoint knobs live in
-/// the three [`LedgerHistoryMethodConfig`] fields; the remaining knobs are global across
-/// all three. Every field is optional and falls back to a built-in default.
+/// the [`LedgerHistoryMethodConfig`] fields; the remaining knobs are global across
+/// the bitmap-filtered lists. Every field is optional and falls back to a built-in default.
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct LedgerHistoryConfig {
@@ -481,6 +596,10 @@ pub struct LedgerHistoryConfig {
     /// Per-endpoint tunables for `list_checkpoints`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub list_checkpoints: Option<LedgerHistoryMethodConfig>,
+
+    /// Per-endpoint tunables for `list_object_versions`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_object_versions: Option<LedgerHistoryMethodConfig>,
 
     /// Total evaluated-bucket budget for one filtered request, shared by all
     /// three list APIs. Exhausting it ends the query with `SCAN_LIMIT` and a
@@ -500,8 +619,9 @@ pub struct LedgerHistoryConfig {
     pub chunk_bucket_scan_budget: Option<usize>,
 
     /// Maximum total filter literals (bitmap dimensions) accepted in one filtered
-    /// request, across all DNF terms. Each literal becomes one bitmap leaf, so
-    /// this bounds a single filter's scan fanout. Must not exceed
+    /// request, across all DNF terms. Each literal becomes one bitmap leaf (an
+    /// `AffectedAddress` literal also scans the `Sender` dimension, so it becomes
+    /// two), so this bounds a single filter's scan fanout. Must not exceed
     /// `bitmap_bucket_scan_budget` (see [`LedgerHistoryConfig::validate`]).
     ///
     /// Defaults to `10` if not specified.
@@ -528,6 +648,13 @@ impl LedgerHistoryConfig {
         )
     }
 
+    pub fn list_object_versions(&self) -> ResolvedLedgerHistoryMethodConfig {
+        LedgerHistoryMethodConfig::resolve(
+            self.list_object_versions.as_ref(),
+            LIST_OBJECT_VERSIONS_DEFAULTS,
+        )
+    }
+
     pub fn bitmap_bucket_scan_budget(&self) -> usize {
         self.bitmap_bucket_scan_budget
             .unwrap_or(DEFAULT_BITMAP_BUCKET_SCAN_BUDGET)
@@ -544,20 +671,32 @@ impl LedgerHistoryConfig {
             .unwrap_or(DEFAULT_MAX_BITMAP_FILTER_LITERALS)
     }
 
-    /// Reject configurations that cannot make forward progress. Each filter
-    /// literal becomes one bitmap leaf that must fetch at least one bucket to
-    /// emit its first watermark; if the per-request budget is below the literal
-    /// cap a `SCAN_LIMIT` can fire before any merged watermark reaches the wire,
-    /// leaving the client a cursorless `QueryEnd` it cannot resume from. Mirrors
-    /// the archival/BigTable side's `LedgerHistoryConfig::validate`.
+    /// Reject configurations that cannot make forward progress. Every filter
+    /// leaf must fetch at least one bucket to emit its first watermark. The
+    /// fullnode evaluator reserves each leaf's first bucket regardless of the
+    /// budget, so a query with more leaves than literals (an `AffectedAddress`
+    /// literal also scans the `Sender` dimension) still progresses; this check
+    /// keeps the per-request budget at or above the literal cap so ordinary
+    /// filters have room to page past their first buckets before `SCAN_LIMIT`.
+    /// Mirrors the archival/BigTable side's `LedgerHistoryConfig::validate`.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.bitmap_bucket_scan_budget() >= self.max_bitmap_filter_literals(),
             "ledger_history.bitmap_bucket_scan_budget ({}) must be >= \
-             max_bitmap_filter_literals ({}) so every filter leaf gets at least one \
-             bucket before SCAN_LIMIT",
+             max_bitmap_filter_literals ({}) so filtered scans can progress past \
+             each leaf's first bucket before SCAN_LIMIT",
             self.bitmap_bucket_scan_budget(),
             self.max_bitmap_filter_literals(),
+        );
+        // A limit cannot be clamped into an empty range, and a listing reads at least one
+        // version per chunk.
+        anyhow::ensure!(
+            self.list_object_versions().max_limit_items > 0,
+            "ledger_history.list_object_versions.max_limit_items must be greater than zero",
+        );
+        anyhow::ensure!(
+            self.list_object_versions().chunk_max > 0,
+            "ledger_history.list_object_versions.chunk_max must be greater than zero",
         );
         Ok(())
     }

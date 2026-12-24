@@ -3,12 +3,20 @@
 
 mod bigtable;
 pub mod config;
+mod durable_progress;
 mod handlers;
+mod object_status;
 mod rate_limiter;
+pub mod readiness;
+pub mod rpc;
 mod store;
+pub mod streamed_watermarks;
 pub mod tables;
 pub mod testing;
 
+use std::ops::Bound;
+use std::ops::Range;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -30,11 +38,14 @@ use sui_indexer_alt_framework::pipeline::CommitterConfig;
 use sui_indexer_alt_framework::pipeline::concurrent::ConcurrentConfig;
 
 pub use crate::bigtable::client::CheckpointSpan;
+pub use crate::object_status::ObjectStatus;
 use crate::rate_limiter::CompositeRateLimiter;
 use crate::rate_limiter::RateLimiter;
+use crate::store::BigTableStoreRuntimeBuilder;
 use sui_protocol_config::Chain;
 use sui_types::balance_change::BalanceChange;
 use sui_types::base_types::ObjectID;
+use sui_types::base_types::SequenceNumber;
 use sui_types::committee::EpochId;
 use sui_types::crypto::AuthorityStrongQuorumSignInfo;
 use sui_types::digests::CheckpointDigest;
@@ -48,14 +59,18 @@ use sui_types::messages_checkpoint::CheckpointSummary;
 use sui_types::object::Object;
 use sui_types::signature::GenericSignature;
 use sui_types::storage::ObjectKey;
+use sui_types::storage::PackagePublishKey;
 use sui_types::transaction::SenderSignedData;
 use sui_types::transaction::Transaction;
 
 pub use crate::bigtable::client::BigTableClient;
+pub use crate::bigtable::client::ChannelHealthConfig;
 pub use crate::bigtable::client::PoolConfig;
+pub use crate::bigtable::client::ReadRowsRetryConfig;
 pub use crate::bigtable::client::bitmap_query::BigTableBitmapSource;
 pub use crate::bigtable::client::bitmap_query::BitmapIndexSpec;
 pub use crate::bigtable::proto::bigtable::v2::RowFilter;
+pub use crate::durable_progress::DurableProgress;
 pub use crate::handlers::BigTableHandler;
 pub use crate::handlers::BitmapIndexHandler;
 pub use crate::handlers::BitmapIndexProcessor;
@@ -64,17 +79,24 @@ pub use crate::handlers::CheckpointsPipeline;
 pub use crate::handlers::EpochEndPipeline;
 pub use crate::handlers::EpochStartPipeline;
 pub use crate::handlers::EventBitmapProcessor;
+pub use crate::handlers::EventBitmapV2Processor;
+pub use crate::handlers::ObjectTombstonesPipeline;
+pub use crate::handlers::ObjectVersionsByCheckpointPipeline;
 pub use crate::handlers::ObjectsPipeline;
+pub use crate::handlers::ObjectsV2Pipeline;
 pub use crate::handlers::PackagesByCheckpointPipeline;
 pub use crate::handlers::PackagesByIdPipeline;
 pub use crate::handlers::PackagesPipeline;
 pub use crate::handlers::ProtocolConfigsPipeline;
+pub use crate::handlers::ProtocolConfigsV2Pipeline;
 pub use crate::handlers::SystemPackagesPipeline;
 pub use crate::handlers::TransactionBitmapProcessor;
+pub use crate::handlers::TransactionBitmapV2Processor;
 pub use crate::handlers::TransactionsPipeline;
 pub use crate::handlers::TxSeqDigestPipeline;
 pub use crate::store::BigTableConnection;
 pub use crate::store::BigTableStore;
+pub use crate::tables::BitmapSchema;
 pub use config::BigtablePoolLayer;
 pub use config::CommitterLayer;
 pub use config::ConcurrentLayer;
@@ -90,6 +112,8 @@ pub use sui_inverted_index::ScanDirection;
 
 pub const BITMAP_INDEX_PIPELINE: &str =
     <BitmapIndexHandler<TransactionBitmapProcessor> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
+pub const BITMAP_INDEX_V2_PIPELINE: &str =
+    <BitmapIndexHandler<TransactionBitmapV2Processor> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
 pub const CHECKPOINTS_PIPELINE: &str =
     <BigTableHandler<CheckpointsPipeline> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
 pub const CHECKPOINTS_BY_DIGEST_PIPELINE: &str =
@@ -104,6 +128,8 @@ pub const EPOCH_END_PIPELINE: &str =
     <BigTableHandler<EpochEndPipeline> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
 pub const PROTOCOL_CONFIGS_PIPELINE: &str =
     <BigTableHandler<ProtocolConfigsPipeline> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
+pub const PROTOCOL_CONFIGS_V2_PIPELINE: &str =
+    <BigTableHandler<ProtocolConfigsV2Pipeline> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
 pub const PACKAGES_PIPELINE: &str =
     <BigTableHandler<PackagesPipeline> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
 pub const PACKAGES_BY_ID_PIPELINE: &str =
@@ -116,8 +142,17 @@ pub const TX_SEQ_DIGEST_PIPELINE: &str =
     <BigTableHandler<TxSeqDigestPipeline> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
 pub const EVENT_BITMAP_INDEX_PIPELINE: &str =
     <BitmapIndexHandler<EventBitmapProcessor> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
+pub const EVENT_BITMAP_INDEX_V2_PIPELINE: &str =
+    <BitmapIndexHandler<EventBitmapV2Processor> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
+pub const OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE: &str = <BigTableHandler<
+    ObjectVersionsByCheckpointPipeline,
+> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
+pub const OBJECT_TOMBSTONES_PIPELINE: &str =
+    <BigTableHandler<ObjectTombstonesPipeline> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
+pub const OBJECTS_V2_PIPELINE: &str =
+    <BigTableHandler<ObjectsV2Pipeline> as sui_indexer_alt_framework::pipeline::Processor>::NAME;
 
-/// All pipeline names known to the indexer.
+/// Pipelines the indexer always registers. Excludes [`ALPHA_PIPELINE_NAMES`].
 pub const ALL_PIPELINE_NAMES: [&str; 14] = [
     CHECKPOINTS_PIPELINE,
     CHECKPOINTS_BY_DIGEST_PIPELINE,
@@ -135,15 +170,39 @@ pub const ALL_PIPELINE_NAMES: [&str; 14] = [
     EVENT_BITMAP_INDEX_PIPELINE,
 ];
 
+/// Pipelines the indexer registers only when they are named in the `alpha_pipelines` argument of
+/// [`BigTableIndexer::new`], so deployments do not start writing their tables by default.
+pub const ALPHA_PIPELINE_NAMES: [&str; 6] = [
+    OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE,
+    OBJECT_TOMBSTONES_PIPELINE,
+    BITMAP_INDEX_V2_PIPELINE,
+    EVENT_BITMAP_INDEX_V2_PIPELINE,
+    PROTOCOL_CONFIGS_V2_PIPELINE,
+    OBJECTS_V2_PIPELINE,
+];
+
+/// The transaction and event bitmap index pipelines that write the tables of `schema`.
+pub const fn bitmap_index_pipelines(schema: BitmapSchema) -> [&'static str; 2] {
+    match schema {
+        BitmapSchema::V1 => [BITMAP_INDEX_PIPELINE, EVENT_BITMAP_INDEX_PIPELINE],
+        BitmapSchema::V2 => [BITMAP_INDEX_V2_PIPELINE, EVENT_BITMAP_INDEX_V2_PIPELINE],
+    }
+}
+
+/// Accepts the name of any pipeline the indexer knows, including alpha pipelines.
 pub fn validate_pipeline_name(value: &str) -> Result<&'static str, String> {
-    ALL_PIPELINE_NAMES
-        .iter()
-        .copied()
+    let known_pipelines = || {
+        ALL_PIPELINE_NAMES
+            .iter()
+            .chain(&ALPHA_PIPELINE_NAMES)
+            .copied()
+    };
+    known_pipelines()
         .find(|name| *name == value)
         .ok_or_else(|| {
             format!(
                 "unknown pipeline `{value}`; expected one of: {}",
-                ALL_PIPELINE_NAMES.join(", ")
+                known_pipelines().collect::<Vec<_>>().join(", ")
             )
         })
 }
@@ -168,13 +227,25 @@ pub struct BigTableIndexer {
     /// indexer's Service by [`Self::run`] so bitmap committer tasks are
     /// supervised for panic propagation and coordinated shutdown.
     store_service: Service,
+    /// Per pipeline, the highest committer watermark through which this process's data rows are
+    /// durable.
+    durable_progress: DurableProgress,
+    /// Watermark row key of every enabled pipeline, as recorded by `init_watermark` during
+    /// pipeline registration.
+    pipeline_tasks: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct CheckpointData {
     pub summary: Option<CheckpointSummary>,
+    /// From the `c` column. Rows written without it have only
+    /// [`Self::contents_without_signatures`].
     pub contents: Option<CheckpointContents>,
     pub signatures: Option<AuthorityStrongQuorumSignInfo>,
+    /// From the `cs` column: the contents without user signatures, which
+    /// [`tables::checkpoints::ContentsWithoutSignatures::with_signatures`] rebuilds from the
+    /// signatures in each transaction's `transactions` row.
+    pub contents_without_signatures: Option<tables::checkpoints::ContentsWithoutSignatures>,
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +285,14 @@ pub struct TxSeqDigestData {
     /// Zero-based position of this transaction within its checkpoint.
     pub tx_offset: u32,
     pub checkpoint_number: CheckpointSequenceNumber,
+}
+
+/// A transaction's position in the ledger: its checkpoint and its zero-based
+/// offset within that checkpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TxCheckpointPosition {
+    pub checkpoint_number: CheckpointSequenceNumber,
+    pub tx_offset: u32,
 }
 
 /// Epoch data returned by reader methods.
@@ -263,6 +342,17 @@ pub struct ProtocolConfigData {
     pub configs: std::collections::BTreeMap<String, prost_types::Value>,
 }
 
+/// Protocol config data returned by [`KeyValueStoreReader::get_protocol_configs_v2`].
+#[derive(Clone, Debug, Default)]
+pub struct ProtocolConfigV2Data {
+    /// Every protocol-config attribute (scalar and non-scalar) rendered to `prost_types::Value`.
+    /// Attributes unset at this protocol version are explicit `NullValue` entries, so the keyset
+    /// is stable across versions. Holds no feature flags.
+    pub attributes: std::collections::BTreeMap<String, prost_types::Value>,
+    /// Every feature flag and whether it is enabled at this protocol version.
+    pub feature_flags: std::collections::BTreeMap<String, bool>,
+}
+
 /// Serializable watermark for per-pipeline tracking in BigTable. BCS-encoded into the `w`
 /// column. The `BigTableConnection` write paths keep this column in sync alongside the new
 /// per-field schema (see `WatermarkV1`) so existing readers continue to work.
@@ -297,6 +387,8 @@ pub struct WatermarkV1 {
 
 #[async_trait]
 pub trait KeyValueStoreReader {
+    /// The live objects among `objects`. Keys with no object at that version, including keys at
+    /// which the object was deleted or wrapped, are left out.
     async fn get_objects(&mut self, objects: &[ObjectKey]) -> Result<Vec<Object>>;
     async fn get_transactions(
         &mut self,
@@ -317,13 +409,61 @@ pub trait KeyValueStoreReader {
         &mut self,
         pipelines: &[&str],
     ) -> Result<Option<WatermarkV1>>;
+    /// The object's newest version. `None` if the object has no versions, or if it was deleted or
+    /// wrapped at its newest version. Deletions and wraps are only recorded where the alpha
+    /// [`OBJECT_TOMBSTONES_PIPELINE`] has run; elsewhere a removed object resolves to its last
+    /// live version.
     async fn get_latest_object(&mut self, object_id: &ObjectID) -> Result<Option<Object>>;
+    /// The object's newest version at or below `version`, like the fullnode's
+    /// `find_object_lt_or_eq_version`. `None` if the object has no version at or below `version`,
+    /// or if it was deleted or wrapped at the newest one. Deletions and wraps are only recorded
+    /// where the alpha [`OBJECT_TOMBSTONES_PIPELINE`] has run.
+    async fn get_object_lt_or_eq_version(
+        &mut self,
+        object_id: ObjectID,
+        version: SequenceNumber,
+    ) -> Result<Option<Object>>;
+    /// Up to `limit` live versions of `object_id` whose version is in `versions`, in ascending
+    /// version order, or descending if `descending`. Versions at which the object was deleted or
+    /// wrapped are skipped by the server and do not count toward `limit`, so a short page means
+    /// the range is exhausted.
+    async fn get_live_object_versions(
+        &mut self,
+        object_id: ObjectID,
+        versions: RangeInclusive<SequenceNumber>,
+        limit: usize,
+        descending: bool,
+    ) -> Result<Vec<Object>>;
+    /// The version and status `object_id` had at the end of `checkpoint`, written by the latest
+    /// checkpoint at or before `checkpoint` that changed the object. `None` if no such checkpoint
+    /// exists. Served by the alpha [`OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE`].
+    async fn get_object_version_at_checkpoint(
+        &mut self,
+        object_id: ObjectID,
+        checkpoint: CheckpointSequenceNumber,
+    ) -> Result<Option<(SequenceNumber, ObjectStatus)>>;
+    /// The contents of `object_id` at the end of `checkpoint`. `None` if the object did not exist
+    /// yet, was deleted or wrapped, or its contents are not yet in the `objects` table. Callers
+    /// should bound `checkpoint` by the watermarks of both the alpha
+    /// [`OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE`] and [`OBJECTS_PIPELINE`].
+    async fn get_object_at_checkpoint(
+        &mut self,
+        object_id: ObjectID,
+        checkpoint: CheckpointSequenceNumber,
+    ) -> Result<Option<Object>>;
     async fn get_epoch(&mut self, epoch_id: EpochId) -> Result<Option<EpochData>>;
     async fn get_latest_epoch(&mut self) -> Result<Option<EpochData>>;
     async fn get_protocol_configs(
         &mut self,
         protocol_version: u64,
     ) -> Result<Option<ProtocolConfigData>>;
+    /// The attributes and feature flags of `protocol_version`. `None` if the chain never ran that
+    /// version, or if the alpha [`PROTOCOL_CONFIGS_V2_PIPELINE`] has not yet indexed the
+    /// checkpoint that started it.
+    async fn get_protocol_configs_v2(
+        &mut self,
+        protocol_version: u64,
+    ) -> Result<Option<ProtocolConfigV2Data>>;
     async fn get_events_for_transactions(
         &mut self,
         keys: &[TransactionDigest],
@@ -354,36 +494,41 @@ pub trait KeyValueStoreReader {
         cp_bound: u64,
     ) -> Result<Option<PackageData>>;
 
-    /// Paginate package versions for an original_id, filtered by cp_bound.
+    /// Paginate the versions in `versions` of an original_id, keeping those published at or
+    /// before `cp_bound`. Versions along one lineage are published in non-decreasing checkpoint
+    /// order, so an ascending scan ends at the first version published after `cp_bound`.
     async fn get_package_versions(
         &mut self,
         original_id: ObjectID,
         cp_bound: u64,
-        after_version: Option<u64>,
-        before_version: Option<u64>,
+        versions: Range<u64>,
         limit: usize,
         descending: bool,
     ) -> Result<Vec<PackageData>>;
 
-    /// Get packages created in a checkpoint range, ordered by checkpoint.
+    /// Get the versions of every package whose `packages_by_checkpoint` keys lie between `lower`
+    /// and `upper`, in key order (publish checkpoint, then original id, then version), or in
+    /// reverse when `descending` is set, at most `limit` of them. A listed version with no
+    /// `packages` row is an error rather than skipped.
     async fn get_packages_by_checkpoint_range(
         &mut self,
-        cp_after: Option<u64>,
-        cp_before: Option<u64>,
+        lower: Bound<PackagePublishKey>,
+        upper: Bound<PackagePublishKey>,
         limit: usize,
         descending: bool,
     ) -> Result<Vec<PackageData>>;
 
-    /// Get all system packages with their latest version at or before `cp_bound`.
-    async fn get_system_packages(
-        &mut self,
-        cp_bound: u64,
-        after_original_id: Option<ObjectID>,
-        limit: usize,
-    ) -> Result<Vec<PackageData>>;
+    /// The original IDs of the system packages recorded in the `system_packages` table, in
+    /// ascending order. A package gets its row when a transaction sent by `0x0` first outputs one
+    /// of its versions, and rows are never removed, so the IDs include every system package
+    /// created at or below the [`SYSTEM_PACKAGES_PIPELINE`] watermark read before this call. They
+    /// may also include packages created above it.
+    async fn get_system_package_ids(&mut self) -> Result<Vec<ObjectID>>;
 }
 
 impl BigTableIndexer {
+    /// Registers every pipeline in [`ALL_PIPELINE_NAMES`], plus the alpha pipelines named in
+    /// `alpha_pipelines`, which must all be in [`ALPHA_PIPELINE_NAMES`].
     pub async fn new(
         client: BigTableClient,
         indexer_args: IndexerArgs,
@@ -392,11 +537,29 @@ impl BigTableIndexer {
         committer: CommitterConfig,
         config: IndexerConfig,
         pipeline: PipelineLayer,
+        alpha_pipelines: &[&str],
         chain: Chain,
         registry: &Registry,
     ) -> Result<Self> {
+        if let Some(name) = alpha_pipelines
+            .iter()
+            .find(|name| !ALPHA_PIPELINE_NAMES.contains(name))
+        {
+            anyhow::bail!(
+                "`{name}` is not an alpha pipeline; alpha pipelines: {}",
+                ALPHA_PIPELINE_NAMES.join(", ")
+            );
+        }
+
         let ingestion_config: FrameworkIngestionConfig = ingestion_config.into();
         let ingestion_metrics = IngestionMetrics::new(Some("kvstore_alt_indexer"), registry);
+        let gap_fill_client = client_args
+            .streaming
+            .gap_fill_client(
+                ingestion_config.streaming_connection_timeout(),
+                ingestion_metrics.clone(),
+            )
+            .await?;
         let ingestion_client = IngestionClient::new(client_args.ingestion, ingestion_metrics)?;
         let streaming_client = client_args.streaming.streaming_url.map(|uri| {
             Arc::new(GrpcStreamingClient::new(
@@ -406,12 +569,14 @@ impl BigTableIndexer {
             )) as ArcStreamingClient
         });
         let latest_checkpoint_at_startup = ingestion_client.latest_checkpoint_number().await?;
+        let min_cohort_boundary = ingestion_config.min_cohort_boundary;
         let store = BigTableStore::new(client, latest_checkpoint_at_startup);
         let mut indexer = Indexer::with_ingestion_clients(
             store.clone(),
             indexer_args,
             ingestion_client,
             streaming_client,
+            gap_fill_client,
             ingestion_config,
             Some("kvstore_alt_indexer"),
             registry,
@@ -443,31 +608,37 @@ impl BigTableIndexer {
         };
         let mut store_runtime_builder = store.runtime_builder();
 
-        let tx_bitmap_rate_limiter = build_rate_limiter(
-            pipeline.transaction_bitmap_index.max_rows_per_second,
-            base_rps,
-            &global,
-        );
-        store_runtime_builder = store_runtime_builder
-            .with_bitmap_committer::<TransactionBitmapProcessor>(
-                pipeline.transaction_bitmap_index.max_rows_or_default(),
-                pipeline
-                    .transaction_bitmap_index
-                    .write_concurrency
-                    .unwrap_or(base.committer.write_concurrency),
-                tx_bitmap_rate_limiter,
-                Some(registry),
-            );
-        let tx_bitmap_handler = BitmapIndexHandler::new(TransactionBitmapProcessor);
-        indexer
-            .sequential_pipeline(
-                tx_bitmap_handler,
-                pipeline
-                    .transaction_bitmap_index
-                    .clone()
-                    .finish(base.clone()),
+        store_runtime_builder = add_bitmap_pipeline(
+            &mut indexer,
+            store_runtime_builder,
+            TransactionBitmapProcessor,
+            &pipeline.transaction_bitmap_index,
+            &base,
+            build_rate_limiter(
+                pipeline.transaction_bitmap_index.max_rows_per_second,
+                base_rps,
+                &global,
+            ),
+            registry,
+        )
+        .await?;
+        // The V2 pipeline shares the configuration of the V1 pipeline for the same index.
+        if alpha_pipelines.contains(&BITMAP_INDEX_V2_PIPELINE) {
+            store_runtime_builder = add_bitmap_pipeline(
+                &mut indexer,
+                store_runtime_builder,
+                TransactionBitmapV2Processor,
+                &pipeline.transaction_bitmap_index,
+                &base,
+                build_rate_limiter(
+                    pipeline.transaction_bitmap_index.max_rows_per_second,
+                    base_rps,
+                    &global,
+                ),
+                registry,
             )
             .await?;
+        }
         indexer
             .concurrent_pipeline(
                 BigTableHandler::new(
@@ -547,9 +718,26 @@ impl BigTableIndexer {
                         &global,
                     ),
                 ),
-                pipeline.protocol_configs.finish(base.clone()),
+                pipeline.protocol_configs.clone().finish(base.clone()),
             )
             .await?;
+        // The V2 pipeline shares the configuration of the V1 pipeline.
+        if alpha_pipelines.contains(&PROTOCOL_CONFIGS_V2_PIPELINE) {
+            indexer
+                .concurrent_pipeline(
+                    BigTableHandler::new(
+                        ProtocolConfigsV2Pipeline(chain),
+                        &pipeline.protocol_configs,
+                        build_rate_limiter(
+                            pipeline.protocol_configs.max_rows_per_second,
+                            base_rps,
+                            &global,
+                        ),
+                    ),
+                    pipeline.protocol_configs.finish(base.clone()),
+                )
+                .await?;
+        }
         indexer
             .concurrent_pipeline(
                 BigTableHandler::new(
@@ -616,36 +804,109 @@ impl BigTableIndexer {
                 pipeline.tx_seq_digest.finish(base.clone()),
             )
             .await?;
-        let ev_bitmap_rate_limiter = build_rate_limiter(
-            pipeline.event_bitmap_index.max_rows_per_second,
-            base_rps,
-            &global,
-        );
-        store_runtime_builder = store_runtime_builder
-            .with_bitmap_committer::<EventBitmapProcessor>(
-                pipeline.event_bitmap_index.max_rows_or_default(),
-                pipeline
-                    .event_bitmap_index
-                    .write_concurrency
-                    .unwrap_or(base.committer.write_concurrency),
-                ev_bitmap_rate_limiter,
-                Some(registry),
-            );
-        let ev_bitmap_handler = BitmapIndexHandler::new(EventBitmapProcessor);
-        indexer
-            .sequential_pipeline(
-                ev_bitmap_handler,
-                pipeline.event_bitmap_index.clone().finish(base.clone()),
+        store_runtime_builder = add_bitmap_pipeline(
+            &mut indexer,
+            store_runtime_builder,
+            EventBitmapProcessor,
+            &pipeline.event_bitmap_index,
+            &base,
+            build_rate_limiter(
+                pipeline.event_bitmap_index.max_rows_per_second,
+                base_rps,
+                &global,
+            ),
+            registry,
+        )
+        .await?;
+        if alpha_pipelines.contains(&EVENT_BITMAP_INDEX_V2_PIPELINE) {
+            store_runtime_builder = add_bitmap_pipeline(
+                &mut indexer,
+                store_runtime_builder,
+                EventBitmapV2Processor,
+                &pipeline.event_bitmap_index,
+                &base,
+                build_rate_limiter(
+                    pipeline.event_bitmap_index.max_rows_per_second,
+                    base_rps,
+                    &global,
+                ),
+                registry,
             )
             .await?;
+        }
+        if alpha_pipelines.contains(&OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE) {
+            indexer
+                .concurrent_pipeline(
+                    BigTableHandler::new(
+                        ObjectVersionsByCheckpointPipeline,
+                        &pipeline.object_versions_by_checkpoint,
+                        build_rate_limiter(
+                            pipeline.object_versions_by_checkpoint.max_rows_per_second,
+                            base_rps,
+                            &global,
+                        ),
+                    ),
+                    pipeline.object_versions_by_checkpoint.finish(base.clone()),
+                )
+                .await?;
+        }
+        if alpha_pipelines.contains(&OBJECT_TOMBSTONES_PIPELINE) {
+            indexer
+                .concurrent_pipeline(
+                    BigTableHandler::new(
+                        ObjectTombstonesPipeline,
+                        &pipeline.object_tombstones,
+                        build_rate_limiter(
+                            pipeline.object_tombstones.max_rows_per_second,
+                            base_rps,
+                            &global,
+                        ),
+                    ),
+                    pipeline.object_tombstones.finish(base.clone()),
+                )
+                .await?;
+        }
+        if alpha_pipelines.contains(&OBJECTS_V2_PIPELINE) {
+            indexer
+                .concurrent_pipeline(
+                    BigTableHandler::new(
+                        ObjectsV2Pipeline,
+                        &pipeline.objects_v2,
+                        build_rate_limiter(
+                            pipeline.objects_v2.max_rows_per_second,
+                            base_rps,
+                            &global,
+                        ),
+                    ),
+                    pipeline.objects_v2.finish(base.clone()),
+                )
+                .await?;
+        }
+        store.finalize_backfill_through(latest_checkpoint_at_startup, min_cohort_boundary);
         Ok(Self {
             indexer,
             store_service: store_runtime_builder.into_service(),
+            durable_progress: store.durable_progress(),
+            pipeline_tasks: store.pipeline_tasks(),
         })
     }
 
     pub fn pipeline_names(&self) -> Vec<&'static str> {
         self.indexer.pipelines().collect()
+    }
+
+    /// The watermark row key of every enabled pipeline, as recorded by `init_watermark` during
+    /// pipeline registration. These are the keys of [`Self::durable_progress`] and of the stored
+    /// watermark rows.
+    pub fn pipeline_tasks(&self) -> &[String] {
+        &self.pipeline_tasks
+    }
+
+    /// Per pipeline, the highest committer watermark through which this process's data rows are
+    /// durable, recorded before the watermark row itself is written. Subscribers observe each
+    /// pipeline's entry as it advances.
+    pub fn durable_progress(&self) -> DurableProgress {
+        self.durable_progress.clone()
     }
 
     /// Run the indexer and return a composed [`Service`] that supervises
@@ -656,6 +917,40 @@ impl BigTableIndexer {
     pub async fn run(self) -> Result<Service> {
         Ok(self.indexer.run().await?.merge(self.store_service))
     }
+}
+
+/// Registers the bitmap index pipeline `P`, configured by `layer`, together with its
+/// store-owned committer. A pipeline the indexer skips, because `--pipeline` excludes it, gets no
+/// committer: nothing would feed it, and its idle tasks would keep a bounded run from finishing.
+async fn add_bitmap_pipeline<P>(
+    indexer: &mut Indexer<BigTableStore>,
+    store_runtime_builder: BigTableStoreRuntimeBuilder,
+    processor: P,
+    layer: &SequentialLayer,
+    base: &ConcurrentConfig,
+    rate_limiter: Arc<CompositeRateLimiter>,
+    registry: &Registry,
+) -> Result<BigTableStoreRuntimeBuilder>
+where
+    P: BitmapIndexProcessor + Send + Sync + 'static,
+{
+    indexer
+        .sequential_pipeline(
+            BitmapIndexHandler::new(processor),
+            layer.clone().finish(base.clone()),
+        )
+        .await?;
+    if !indexer.pipelines().any(|p| p == P::NAME) {
+        return Ok(store_runtime_builder);
+    }
+    Ok(store_runtime_builder.with_bitmap_committer::<P>(
+        layer.max_rows_or_default(),
+        layer
+            .write_concurrency
+            .unwrap_or(base.committer.write_concurrency),
+        rate_limiter,
+        Some(registry),
+    ))
 }
 
 impl From<WatermarkV0> for sui_indexer_alt_framework_store_traits::CommitterWatermark {

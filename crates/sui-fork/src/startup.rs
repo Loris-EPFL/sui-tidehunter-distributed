@@ -15,7 +15,6 @@ use tracing::info;
 
 use simulacrum::Simulacrum;
 use simulacrum::store::in_mem_store::KeyStore;
-use sui_protocol_config::Chain;
 use sui_protocol_config::ProtocolVersion;
 use sui_rpc_api::RpcService;
 use sui_rpc_api::ServerVersion;
@@ -23,9 +22,6 @@ use sui_rpc_api::subscription::SubscriptionService;
 use sui_rpc_api::subscription::SubscriptionServiceHandle;
 use sui_swarm_config::network_config::NetworkConfig;
 use sui_swarm_config::network_config_builder::ConfigBuilder;
-use sui_types::digests::ChainIdentifier;
-use sui_types::digests::get_mainnet_chain_identifier;
-use sui_types::digests::get_testnet_chain_identifier;
 use sui_types::messages_checkpoint::CheckpointSequenceNumber;
 use sui_types::messages_checkpoint::VerifiedCheckpoint;
 use sui_types::storage::RpcStateReader;
@@ -115,20 +111,21 @@ pub async fn initialize(
     version: &str,
     data_dir: Option<PathBuf>,
     seed_input: SeedInput,
+    headers: Vec<String>,
 ) -> Result<(Context, SubscriptionServiceHandle)> {
     // 1. Prepare metadata and GraphQL, then open the RPC store before constructing ForkStore.
-    let gql = GraphQLClient::new(node.clone(), version)?;
-    let chain_identifier = gql.chain();
+    let gql = GraphQLClient::new(node.clone(), version, headers)?;
     let local = MetadataStore::new(&node, forked_at_checkpoint, data_dir)?;
     let network_name = node.network_name();
     crate::seed::ensure_seed_policy(&local, &seed_input)?;
 
-    // 2. Fetch the startup checkpoint, open the RPC store using its chain identity,
-    //    then construct the ForkStore with the RPC store already attached.
+    // 2. Fetch the startup checkpoint, open the RPC store under the live network's chain
+    //    identity, then construct the ForkStore with the RPC store already attached. The fork
+    //    keeps that identity so the CLI and package management treat it as the same network.
     let (checkpoint, checkpoint_contents) = gql
         .get_checkpoint(Some(forked_at_checkpoint))?
         .ok_or_else(|| anyhow!("checkpoint {} not found", forked_at_checkpoint))?;
-    let rpc_chain_identifier = fork_chain_identifier(chain_identifier, &checkpoint);
+    let rpc_chain_identifier = gql.chain_identifier()?;
     let services = ServiceManager::open(
         local.root(),
         network_name.clone(),
@@ -143,7 +140,8 @@ pub async fn initialize(
     // Seeding is eager and one-shot: the enumerations behind the manifest are
     // pinned at the fork checkpoint and cannot be re-run once the fork has
     // diverged, so the whole seed set is loaded here, before anything executes,
-    // and never again. On a resumed fork the load is a no-op.
+    // and never again. On a resumed fork the load only adds the system packages
+    // if the directory's seed load committed without them.
     load_seed_objects(&store, &seed_manifest)?;
 
     // Resume support: the Simulacrum must build its next checkpoint on the
@@ -196,20 +194,18 @@ pub async fn initialize(
     //    `Context` (producers push here on `advance_checkpoint`); the handle
     //    is wired into `RpcService` in `run` so subscribers can register.
     let registry = Registry::new();
-    let (checkpoint_sender, subscription_handle) =
-        SubscriptionService::build(&registry, None, None, None, None);
-
+    let initial_tip = services.initial_subscription_tip()?;
+    let (checkpoint_sender, subscription_handle) = SubscriptionService::build(
+        &registry,
+        Some(services.indexed_checkpoint_fn()),
+        None,
+        None,
+        None,
+        Some(initial_tip),
+    );
     let context = Context::new(simulacrum, services, checkpoint_sender, &registry).await?;
 
     Ok((context, subscription_handle))
-}
-
-fn fork_chain_identifier(chain: Chain, checkpoint: &VerifiedCheckpoint) -> ChainIdentifier {
-    match chain {
-        Chain::Mainnet => get_mainnet_chain_identifier(),
-        Chain::Testnet => get_testnet_chain_identifier(),
-        Chain::Unknown => ChainIdentifier::from(*checkpoint.digest()),
-    }
 }
 
 /// Return the checkpoint the Simulacrum should build on, which is the highest locally persisted

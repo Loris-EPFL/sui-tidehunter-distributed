@@ -1,36 +1,240 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use futures::FutureExt;
+use move_core_types::account_address::AccountAddress;
+use move_core_types::annotated_value::MoveTypeLayout;
+use move_core_types::language_storage::{StructTag, TypeTag};
+use mysten_common::ZipDebugEqIteratorExt;
 use prost_types::Struct;
+use sui_package_resolver::error::Error as ResolverError;
+use sui_package_resolver::{Limits as ResolverLimits, Package, SyncPackageStore, SyncResolver};
+use sui_protocol_config::{ProtocolConfig, max_across_protocol};
 use sui_rpc::{
     field::FieldMaskTree,
     merge::Merge,
-    proto::sui::rpc::v2::{Bcs, Display, Event, Object, TransactionEffects, TransactionEvents},
+    proto::sui::rpc::v2::{
+        Bcs, Display, Event, ExecutedTransaction, Object, TransactionEffects, TransactionEvents,
+        unchanged_consensus_object::UnchangedConsensusObjectKind,
+    },
 };
+use sui_types::base_types::{ObjectID, SequenceNumber};
 use sui_types::full_checkpoint_content::ObjectSet;
+use sui_types::is_system_package;
+use sui_types::storage::BackingPackageStore;
 
-use crate::{RpcService, reader::DisplayStore};
+use crate::RpcService;
+use crate::reader::{DisplayStore, StateReader};
+
+/// Upper bound on the summed serialized size of the packages in a [`PackageCache`]. A parsed
+/// framework package takes 7 to 11 times its serialized size in memory, so the cache holds
+/// roughly 150 MiB at capacity.
+const PACKAGE_CACHE_CAPACITY_BYTES: u64 = 16 * 1024 * 1024;
+
+fn resolver_limits() -> ResolverLimits {
+    static LIMITS: OnceLock<ResolverLimits> = OnceLock::new();
+
+    LIMITS
+        .get_or_init(|| ResolverLimits {
+            max_type_argument_depth: max_across_protocol(
+                ProtocolConfig::max_type_argument_depth_as_option,
+            )
+            .unwrap_or(u32::MAX) as usize,
+            max_type_argument_width: max_across_protocol(
+                ProtocolConfig::max_generic_instantiation_length_as_option,
+            )
+            .unwrap_or(u32::MAX as u64) as usize,
+            max_type_nodes: max_across_protocol(ProtocolConfig::max_type_nodes_as_option)
+                .unwrap_or(u32::MAX as u64) as usize,
+            max_move_value_depth: max_across_protocol(
+                ProtocolConfig::max_move_value_depth_as_option,
+            )
+            .unwrap_or(u32::MAX as u64) as usize,
+            max_type_resolution_work: sui_package_resolver::DEFAULT_MAX_TYPE_RESOLUTION_WORK,
+        })
+        .clone()
+}
+
+/// Parsed Move packages read from the backing store, shared by every render through one
+/// [`StateReader`].
+///
+/// Parsing a package deserializes all of its modules, which costs far more than rendering a
+/// value, so renders share parsed packages instead of parsing them per response. The contents at
+/// a package id never change, except for system packages, which a protocol upgrade replaces in
+/// place at the same id with a higher version. A cached system package is used only while the
+/// backing store holds the same version of it.
+#[derive(Clone)]
+pub(crate) struct PackageCache(moka::sync::Cache<AccountAddress, CachedPackage>);
+
+impl PackageCache {
+    pub(crate) fn new() -> Self {
+        Self(
+            moka::sync::Cache::builder()
+                .max_capacity(PACKAGE_CACHE_CAPACITY_BYTES)
+                .weigher(|_, cached: &CachedPackage| cached.serialized_size)
+                .build(),
+        )
+    }
+}
+
+#[derive(Clone)]
+struct CachedPackage {
+    version: SequenceNumber,
+    serialized_size: u32,
+    package: Arc<Package>,
+}
+
+impl CachedPackage {
+    fn read(object: &sui_types::object::Object) -> sui_package_resolver::Result<Self> {
+        let Some(move_package) = object.data.try_as_package() else {
+            return Err(ResolverError::NotAPackage(object.id().into()));
+        };
+        Ok(Self {
+            version: move_package.version(),
+            serialized_size: u32::try_from(move_package.size()).unwrap_or(u32::MAX),
+            package: Arc::new(Package::read_from_package(move_package)?),
+        })
+    }
+}
+
+/// The package store of one render. A package in the render's object overlay comes from the
+/// overlay, and any other package from the backing store through the shared [`PackageCache`].
+/// Each package is resolved once per render, so every value in a response sees the same version
+/// of it.
+struct RenderPackageStore<'a> {
+    overlay: Option<&'a ObjectSet>,
+    backing: Box<dyn BackingPackageStore + Send + Sync + 'a>,
+    cache: &'a PackageCache,
+    resolved: Mutex<HashMap<AccountAddress, Arc<Package>>>,
+}
+
+impl<'a> RenderPackageStore<'a> {
+    fn new(
+        overlay: Option<&'a ObjectSet>,
+        backing: Box<dyn BackingPackageStore + Send + Sync + 'a>,
+        cache: &'a PackageCache,
+    ) -> Self {
+        Self {
+            overlay,
+            backing,
+            cache,
+            resolved: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn resolve(&self, id: AccountAddress) -> sui_package_resolver::Result<Arc<Package>> {
+        let object_id = ObjectID::from(id);
+
+        // Overlay packages stay out of the shared cache: the overlay of a simulated transaction
+        // holds packages that never reach the backing store.
+        if let Some(object) = self
+            .overlay
+            .and_then(|overlay| overlay.get_latest(&object_id))
+        {
+            return Ok(CachedPackage::read(object)?.package);
+        }
+
+        let cached = self.cache.0.get(&id);
+        if let Some(cached) = &cached
+            && !is_system_package(id)
+        {
+            return Ok(cached.package.clone());
+        }
+
+        let package_object = self
+            .backing
+            .get_package_object(&object_id)
+            .map_err(|e| ResolverError::Store {
+                store: "BackingPackageStore",
+                error: e.to_string(),
+            })?
+            .ok_or(ResolverError::PackageNotFound(id))?;
+        let object = package_object.object();
+        if let Some(cached) = cached
+            && cached.version == object.version()
+        {
+            return Ok(cached.package);
+        }
+
+        let read = CachedPackage::read(object)?;
+        self.cache.0.insert(id, read.clone());
+        Ok(read.package)
+    }
+}
+
+impl SyncPackageStore for RenderPackageStore<'_> {
+    fn fetch(&self, id: AccountAddress) -> sui_package_resolver::Result<Arc<Package>> {
+        let mut resolved = self.resolved.lock().unwrap();
+        if let Some(package) = resolved.get(&id) {
+            return Ok(package.clone());
+        }
+        let package = self.resolve(id)?;
+        resolved.insert(id, package.clone());
+        Ok(package)
+    }
+}
+
+/// Resolves type layouts for one response against a fixed object overlay.
+pub(crate) struct RenderContext<'a> {
+    reader: &'a StateReader,
+    overlay: Option<&'a ObjectSet>,
+    layout_resolver: OnceLock<SyncResolver<RenderPackageStore<'a>>>,
+}
+
+impl<'a> RenderContext<'a> {
+    pub(crate) fn empty(reader: &'a StateReader) -> Self {
+        Self::new(reader, None)
+    }
+
+    pub(crate) fn new(reader: &'a StateReader, overlay: Option<&'a ObjectSet>) -> Self {
+        Self {
+            reader,
+            overlay,
+            layout_resolver: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn type_layout(
+        &self,
+        type_tag: TypeTag,
+    ) -> sui_package_resolver::Result<MoveTypeLayout> {
+        self.layout_resolver().type_layout(type_tag)
+    }
+
+    fn layout_resolver(&self) -> &SyncResolver<RenderPackageStore<'a>> {
+        self.layout_resolver.get_or_init(|| {
+            let store = RenderPackageStore::new(
+                self.overlay,
+                self.reader.inner().layout_package_store(),
+                self.reader.package_cache(),
+            );
+            SyncResolver::new_with_limits(store, resolver_limits())
+        })
+    }
+}
 
 impl RpcService {
-    pub fn render_object_to_proto(
+    pub(crate) fn render_object_to_proto(
         &self,
         object: &sui_types::object::Object,
         read_mask: &FieldMaskTree,
-        output_objects: &ObjectSet,
+        context: &RenderContext,
     ) -> Object {
         let mut message = Object::default();
 
         if read_mask.contains(Object::JSON_FIELD) {
             let move_object = object.data.try_as_move();
             message.json = move_object.and_then(|m| {
-                self.render_json(&m.type_().clone().into(), m.contents(), output_objects)
+                self.render_json(&m.type_().clone().into(), m.contents(), context)
                     .map(Box::new)
             });
         }
 
         if read_mask.contains(Object::DISPLAY_FIELD) {
-            message.display = self.render_object_display(object).map(Box::new);
+            message.display = self.render_object_display(object, context).map(Box::new);
         }
 
         message.merge(object, read_mask);
@@ -39,15 +243,14 @@ impl RpcService {
     }
 
     /// Render a Move value as JSON.
-    /// If output_objects is provided, packages from it will be checked first before the backing store.
-    pub fn render_json(
+    fn render_json(
         &self,
-        struct_tag: &move_core_types::language_storage::StructTag,
+        struct_tag: &StructTag,
         contents: &[u8],
-        output_objects: &ObjectSet,
+        context: &RenderContext,
     ) -> Option<prost_types::Value> {
         let mut budget = self.config.max_json_move_value_size();
-        self.render_json_with_budget(struct_tag, contents, output_objects, &mut budget)
+        self.render_json_with_budget(struct_tag, contents, context, &mut budget)
     }
 
     /// Render a Move value as JSON, drawing the size budget from a caller-owned
@@ -57,19 +260,16 @@ impl RpcService {
     /// per-render limit by the number of items. The budget is updated in place
     /// to reflect bytes consumed; once it reaches zero subsequent calls fail
     /// fast and return `None`.
-    pub fn render_json_with_budget(
+    fn render_json_with_budget(
         &self,
-        struct_tag: &move_core_types::language_storage::StructTag,
+        struct_tag: &StructTag,
         contents: &[u8],
-        output_objects: &ObjectSet,
+        context: &RenderContext,
         size_budget: &mut usize,
     ) -> Option<prost_types::Value> {
-        let layout = self
-            .reader
-            .inner()
-            .get_struct_layout_with_overlay(struct_tag, output_objects)
-            .ok()
-            .flatten()?;
+        let layout = context
+            .type_layout(TypeTag::Struct(Box::new(struct_tag.clone())))
+            .ok()?;
 
         sui_types::object::rpc_visitor::proto::ProtoVisitor::deserialize_value_with_budget(
             contents,
@@ -80,7 +280,11 @@ impl RpcService {
         .ok()
     }
 
-    pub fn render_object_display(&self, object: &sui_types::object::Object) -> Option<Display> {
+    fn render_object_display(
+        &self,
+        object: &sui_types::object::Object,
+        context: &RenderContext,
+    ) -> Option<Display> {
         let move_object = object.data.try_as_move()?;
         let object_type = &move_object.type_().clone().into();
         let contents = move_object.contents();
@@ -94,15 +298,12 @@ impl RpcService {
         let display_template =
             sui_display::v2::Display::parse(limits, display_object.fields()).ok()?;
 
-        let layout = self
-            .reader
-            .inner()
-            .get_struct_layout(object_type)
-            .ok()
-            .flatten()?;
+        let resolver = context.layout_resolver();
+        let layout = resolver.datatype_layout(object_type).ok()?.into_layout();
 
         let root = sui_display::v2::OwnedSlice::new(layout, contents.to_owned());
-        let interpreter = sui_display::v2::Interpreter::new(root, DisplayStore::new(&self.reader));
+        let interpreter =
+            sui_display::v2::Interpreter::new(root, DisplayStore::new(&self.reader, resolver));
 
         let mut display = Display::default();
 
@@ -149,11 +350,11 @@ impl RpcService {
         Some(display)
     }
 
-    pub fn render_events_to_proto(
+    pub(crate) fn render_events_to_proto(
         &self,
         events: &sui_types::effects::TransactionEvents,
         mask: &FieldMaskTree,
-        output_objects: &ObjectSet,
+        context: &RenderContext,
     ) -> TransactionEvents {
         let mut message = TransactionEvents::default();
 
@@ -171,18 +372,18 @@ impl RpcService {
             message.events = events
                 .data
                 .iter()
-                .map(|event| self.render_event_to_proto(event, &event_mask, output_objects))
+                .map(|event| self.render_event_to_proto(event, &event_mask, context))
                 .collect();
         }
 
         message
     }
 
-    pub fn render_event_to_proto(
+    pub(crate) fn render_event_to_proto(
         &self,
         event: &sui_types::event::Event,
         mask: &FieldMaskTree,
-        output_objects: &ObjectSet,
+        context: &RenderContext,
     ) -> Event {
         let mut message = Event::default();
 
@@ -210,7 +411,7 @@ impl RpcService {
 
         if mask.contains(Event::JSON_FIELD) {
             message.json = self
-                .render_json(&event.type_, &event.contents, output_objects)
+                .render_json(&event.type_, &event.contents, context)
                 .map(Box::new);
         }
 
@@ -283,59 +484,118 @@ impl RpcService {
         mask: &FieldMaskTree,
     ) -> TransactionEffects {
         // TODO consider inlining this function here to avoid needing to do the extra parsing below
-        let mut effects = TransactionEffects::merge_from(effects, mask);
+        let mut message = TransactionEffects::merge_from(effects, mask);
 
         if mask.contains(TransactionEffects::UNCHANGED_LOADED_RUNTIME_OBJECTS_FIELD) {
-            effects.unchanged_loaded_runtime_objects = unchanged_loaded_runtime_objects
+            message.unchanged_loaded_runtime_objects = unchanged_loaded_runtime_objects
                 .iter()
                 .map(Into::into)
                 .collect();
         }
 
-        if mask.contains(TransactionEffects::CHANGED_OBJECTS_FIELD) {
-            for changed_object in effects.changed_objects.iter_mut() {
-                let Ok(object_id) = changed_object
-                    .object_id()
-                    .parse::<sui_types::base_types::ObjectID>()
-                else {
-                    continue;
-                };
+        self.annotate_effects(&mut message, objects, mask);
 
-                if let Some(object) = objects.get(&sui_types::storage::ObjectKey(
-                    object_id,
-                    changed_object
-                        .input_version_opt()
-                        .unwrap_or_else(|| changed_object.output_version())
-                        .into(),
-                )) {
-                    changed_object.set_object_type(object_type_to_string(object.into()));
-                }
-            }
-        }
+        message
+    }
 
-        if mask.contains(TransactionEffects::UNCHANGED_CONSENSUS_OBJECTS_FIELD) {
-            for unchanged_consensus_object in effects.unchanged_consensus_objects.iter_mut() {
-                let Ok(object_id) = unchanged_consensus_object
-                    .object_id()
-                    .parse::<sui_types::base_types::ObjectID>()
-                else {
-                    continue;
-                };
-
-                if let Some(object) = objects.get(&sui_types::storage::ObjectKey(
-                    object_id,
-                    unchanged_consensus_object.version().into(),
-                )) {
-                    unchanged_consensus_object
-                        .set_object_type(object_type_to_string(object.into()));
-                }
-            }
-        }
+    /// Fill the effects fields that `TransactionEffects::merge_from` cannot: object types (see
+    /// `annotate_effects_object_types`) and the clever error of a Move abort.
+    pub fn annotate_effects(
+        &self,
+        effects: &mut TransactionEffects,
+        objects: &ObjectSet,
+        mask: &FieldMaskTree,
+    ) {
+        annotate_effects_object_types(effects, objects, mask);
 
         // Try to render clever error info
-        self.render_clever_error(&mut effects);
+        self.render_clever_error(effects);
+    }
 
-        effects
+    /// Fill the parts of an `ExecutedTransaction` merged from checkpoint data
+    /// that `merge_from` cannot: effects object types and clever errors (see
+    /// [`Self::annotate_effects`]) and event JSON, which needs the package
+    /// resolver. Event JSON draws from `json_budget`, which the caller shares
+    /// across every event in one response.
+    pub(crate) fn annotate_checkpoint_transaction(
+        &self,
+        message: &mut ExecutedTransaction,
+        transaction: &sui_types::full_checkpoint_content::ExecutedTransaction,
+        objects: &ObjectSet,
+        mask: &FieldMaskTree,
+        json_budget: &mut usize,
+        context: &RenderContext,
+    ) {
+        if let Some(effects_mask) = mask.subtree(ExecutedTransaction::EFFECTS_FIELD)
+            && let Some(effects) = message.effects.as_mut()
+        {
+            self.annotate_effects(effects, objects, &effects_mask);
+        }
+
+        if let Some(events_mask) = mask.subtree(ExecutedTransaction::EVENTS_FIELD)
+            && let Some(event_mask) = events_mask.subtree(TransactionEvents::EVENTS_FIELD)
+            && event_mask.contains(Event::JSON_FIELD)
+            && let Some(rendered) = message.events.as_mut()
+            && let Some(events) = &transaction.events
+        {
+            for (event_message, event) in rendered.events.iter_mut().zip_debug_eq(&events.data) {
+                event_message.json = self
+                    .render_json_with_budget(&event.type_, &event.contents, context, json_budget)
+                    .map(Box::new);
+            }
+        }
+    }
+}
+
+/// Set `object_type` on the changed objects and on the read-only-root unchanged consensus objects
+/// of `effects`, from the object version each one names in `objects`.
+///
+/// Only a read-only root names a version the transaction loaded. The consensus-stream-ended kinds
+/// name the version at which the stream ended, `Cancelled` a sentinel version, and `PerEpochConfig`
+/// no version. Callers pass object sets of different scope, up to a whole checkpoint's, and a
+/// checkpoint-wide set can hold such a version because another transaction in the checkpoint wrote
+/// it. Those entries therefore get no type from any caller.
+fn annotate_effects_object_types(
+    effects: &mut TransactionEffects,
+    objects: &ObjectSet,
+    mask: &FieldMaskTree,
+) {
+    if mask.contains(TransactionEffects::CHANGED_OBJECTS_FIELD) {
+        for changed_object in effects.changed_objects.iter_mut() {
+            let Ok(object_id) = changed_object.object_id().parse::<ObjectID>() else {
+                continue;
+            };
+
+            if let Some(object) = objects.get(&sui_types::storage::ObjectKey(
+                object_id,
+                changed_object
+                    .input_version_opt()
+                    .unwrap_or_else(|| changed_object.output_version())
+                    .into(),
+            )) {
+                changed_object.set_object_type(object_type_to_string(object.into()));
+            }
+        }
+    }
+
+    if mask.contains(TransactionEffects::UNCHANGED_CONSENSUS_OBJECTS_FIELD) {
+        // The `Merge` of effects fills every field of an unchanged consensus entry, so `kind` is
+        // set whichever of its fields the read mask selects.
+        for unchanged_consensus_object in effects.unchanged_consensus_objects.iter_mut() {
+            if unchanged_consensus_object.kind() != UnchangedConsensusObjectKind::ReadOnlyRoot {
+                continue;
+            }
+            let Ok(object_id) = unchanged_consensus_object.object_id().parse::<ObjectID>() else {
+                continue;
+            };
+
+            if let Some(object) = objects.get(&sui_types::storage::ObjectKey(
+                object_id,
+                unchanged_consensus_object.version().into(),
+            )) {
+                unchanged_consensus_object.set_object_type(object_type_to_string(object.into()));
+            }
+        }
     }
 }
 
@@ -345,5 +605,224 @@ fn object_type_to_string(object_type: sui_types::base_types::ObjectType) -> Stri
         sui_types::base_types::ObjectType::Struct(move_object_type) => {
             move_object_type.to_canonical_string(true)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use move_binary_format::CompiledModule;
+    use move_binary_format::file_format::basic_test_module;
+    use move_core_types::identifier::Identifier;
+    use prost_types::FieldMask;
+    use sui_rpc::field::FieldMaskUtil;
+    use sui_types::MOVE_STDLIB_ADDRESS;
+    use sui_types::base_types::TransactionDigest;
+    use sui_types::digests::ObjectDigest;
+    use sui_types::effects::UnchangedConsensusKind;
+    use sui_types::error::SuiResult;
+    use sui_types::execution_status::ExecutionStatus;
+    use sui_types::gas::GasCostSummary;
+    use sui_types::object::Object as StoredObject;
+    use sui_types::object::Owner;
+    use sui_types::storage::{ObjectKey, PackageObject};
+
+    use super::*;
+
+    /// A module `<address>::<name>` that defines `struct Bar { x: u64 }`.
+    fn module(address: AccountAddress, name: &str) -> CompiledModule {
+        let mut module = basic_test_module();
+        module.address_identifiers[0] = address;
+        module.identifiers[0] = Identifier::new(name).unwrap();
+        module
+    }
+
+    /// The `0x1` system package at `version`, with one module per name in `modules`.
+    fn stdlib_package(version: u64, modules: &[&str]) -> StoredObject {
+        let modules: Vec<_> = modules
+            .iter()
+            .map(|name| module(MOVE_STDLIB_ADDRESS, name))
+            .collect();
+        StoredObject::new_system_package(
+            &modules,
+            SequenceNumber::from_u64(version),
+            vec![],
+            TransactionDigest::genesis_marker(),
+        )
+    }
+
+    /// A non-system package at `0x42` with one module `a`.
+    fn user_package() -> StoredObject {
+        StoredObject::new_package_for_testing(
+            &[module(AccountAddress::from_suffix(0x42), "a")],
+            TransactionDigest::genesis_marker(),
+            [],
+        )
+        .unwrap()
+    }
+
+    /// A backing store holding the latest version of each package, which a test can replace.
+    #[derive(Default)]
+    struct TestPackageStore {
+        packages: Mutex<BTreeMap<ObjectID, StoredObject>>,
+        reads: AtomicUsize,
+    }
+
+    impl TestPackageStore {
+        fn put(&self, package: StoredObject) {
+            self.packages.lock().unwrap().insert(package.id(), package);
+        }
+    }
+
+    impl BackingPackageStore for TestPackageStore {
+        fn get_package_object(&self, package_id: &ObjectID) -> SuiResult<Option<PackageObject>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(self
+                .packages
+                .lock()
+                .unwrap()
+                .get(package_id)
+                .cloned()
+                .map(PackageObject::new))
+        }
+    }
+
+    /// Resolves the layout of `type_tag` in a render of its own, as one response does.
+    fn render_layout(
+        store: &TestPackageStore,
+        cache: &PackageCache,
+        overlay: Option<&ObjectSet>,
+        type_tag: &str,
+    ) -> sui_package_resolver::Result<MoveTypeLayout> {
+        SyncResolver::new(RenderPackageStore::new(overlay, Box::new(store), cache))
+            .type_layout(type_tag.parse().unwrap())
+    }
+
+    #[test]
+    fn render_uses_system_package_upgraded_in_store() {
+        let store = TestPackageStore::default();
+        let cache = PackageCache::new();
+        store.put(stdlib_package(1, &["a"]));
+        render_layout(&store, &cache, None, "0x1::a::Bar").unwrap();
+        render_layout(&store, &cache, None, "0x1::b::Bar").unwrap_err();
+
+        store.put(stdlib_package(2, &["a", "b"]));
+        render_layout(&store, &cache, None, "0x1::b::Bar").unwrap();
+    }
+
+    #[test]
+    fn renders_share_unchanged_system_package() {
+        let store = TestPackageStore::default();
+        let cache = PackageCache::new();
+        store.put(stdlib_package(1, &["a"]));
+        let fetch = || {
+            RenderPackageStore::new(None, Box::new(&store), &cache)
+                .fetch(MOVE_STDLIB_ADDRESS)
+                .unwrap()
+        };
+
+        assert!(Arc::ptr_eq(&fetch(), &fetch()));
+    }
+
+    #[test]
+    fn renders_share_parsed_non_system_package() {
+        let store = TestPackageStore::default();
+        let cache = PackageCache::new();
+        store.put(user_package());
+
+        render_layout(&store, &cache, None, "0x42::a::Bar").unwrap();
+        render_layout(&store, &cache, None, "0x42::a::Bar").unwrap();
+        assert_eq!(store.reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn render_prefers_latest_overlay_package_over_cached_package() {
+        let store = TestPackageStore::default();
+        let cache = PackageCache::new();
+        store.put(stdlib_package(1, &["a"]));
+        render_layout(&store, &cache, None, "0x1::a::Bar").unwrap();
+        // An end-of-epoch checkpoint holds both the version a system package upgrade read and
+        // the version it wrote.
+        let mut overlay = ObjectSet::default();
+        overlay.insert(stdlib_package(1, &["a"]));
+        overlay.insert(stdlib_package(2, &["a", "b"]));
+
+        render_layout(&store, &cache, Some(&overlay), "0x1::b::Bar").unwrap();
+    }
+
+    #[test]
+    fn overlay_package_stays_out_of_shared_cache() {
+        let store = TestPackageStore::default();
+        let cache = PackageCache::new();
+        let mut overlay = ObjectSet::default();
+        overlay.insert(user_package());
+
+        render_layout(&store, &cache, Some(&overlay), "0x42::a::Bar").unwrap();
+        render_layout(&store, &cache, None, "0x42::a::Bar").unwrap_err();
+    }
+
+    #[test]
+    fn only_read_only_root_unchanged_consensus_objects_get_object_type() {
+        let read_only_root = ObjectID::random();
+        let stream_ended = ObjectID::random();
+        let version = SequenceNumber::from_u64(7);
+        let effects = sui_types::effects::TransactionEffects::new_from_execution_v2(
+            ExecutionStatus::Success,
+            0,
+            GasCostSummary::default(),
+            vec![
+                (
+                    read_only_root,
+                    UnchangedConsensusKind::ReadOnlyRoot((version, ObjectDigest::MIN)),
+                ),
+                (
+                    stream_ended,
+                    UnchangedConsensusKind::MutateConsensusStreamEnded(version),
+                ),
+            ],
+            TransactionDigest::genesis_marker(),
+            SequenceNumber::from_u64(8),
+            BTreeMap::new(),
+            None,
+            None,
+            vec![],
+        );
+        // A checkpoint-wide set: it also holds the stream-ended object at the entry's version,
+        // as it does when another transaction in the checkpoint wrote that version.
+        let mut objects = ObjectSet::default();
+        for id in [read_only_root, stream_ended] {
+            objects.insert(StoredObject::with_id_owner_version_for_testing(
+                id,
+                version,
+                Owner::Shared {
+                    initial_shared_version: version,
+                },
+            ));
+        }
+        // The mask selects `object_type` without `kind`.
+        let mask = FieldMaskTree::from(FieldMask::from_str(
+            "unchanged_consensus_objects.object_type",
+        ));
+        let mut message = TransactionEffects::merge_from(&effects, &mask);
+
+        annotate_effects_object_types(&mut message, &objects, &mask);
+
+        let object_type = |id: ObjectID| {
+            message
+                .unchanged_consensus_objects
+                .iter()
+                .find(|object| object.object_id() == id.to_canonical_string(true))
+                .unwrap()
+                .object_type_opt()
+                .map(str::to_owned)
+        };
+        let read_only_root_object = objects.get(&ObjectKey(read_only_root, version)).unwrap();
+        assert_eq!(
+            object_type(read_only_root),
+            Some(object_type_to_string(read_only_root_object.into())),
+        );
+        assert_eq!(object_type(stream_ended), None);
     }
 }

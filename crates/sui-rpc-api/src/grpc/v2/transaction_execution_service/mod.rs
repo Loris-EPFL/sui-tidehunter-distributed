@@ -4,6 +4,7 @@
 use crate::ErrorReason;
 use crate::RpcError;
 use crate::RpcService;
+use crate::grpc::v2::render::RenderContext;
 use prost_types::FieldMask;
 use sui_rpc::field::FieldMaskTree;
 use sui_rpc::field::FieldMaskUtil;
@@ -16,9 +17,13 @@ use sui_rpc::proto::sui::rpc::v2::ObjectSet;
 use sui_rpc::proto::sui::rpc::v2::SimulateTransactionRequest;
 use sui_rpc::proto::sui::rpc::v2::SimulateTransactionResponse;
 use sui_rpc::proto::sui::rpc::v2::Transaction;
+use sui_rpc::proto::sui::rpc::v2::TransactionEffects;
 use sui_rpc::proto::sui::rpc::v2::UserSignature;
 use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_server::TransactionExecutionService;
 use sui_types::balance_change::derive_balance_changes_2;
+use sui_types::effects::TransactionEffectsAPI;
+use sui_types::effects::UnchangedConsensusKind;
+use sui_types::storage::ObjectKey;
 use sui_types::transaction_executor::TransactionExecutor;
 use tap::Pipe;
 
@@ -46,12 +51,22 @@ impl TransactionExecutionService for RpcService {
         request: tonic::Request<SimulateTransactionRequest>,
     ) -> Result<tonic::Response<SimulateTransactionResponse>, tonic::Status> {
         let service = self.clone();
+        if let Some(metrics) = &self.metrics {
+            metrics.observe_simulate_client_protocol_version(
+                crate::client_protocol_version::client_protocol_version_for_metrics(
+                    request.metadata(),
+                ),
+            );
+        }
+        let client_protocol_version = crate::client_protocol_version(request.metadata());
         let request = request.into_inner();
-        tokio::task::spawn_blocking(move || simulate::simulate_transaction(&service, request))
-            .await
-            .map_err(|e| tonic::Status::internal(format!("simulate_transaction task failed: {e}")))?
-            .map(tonic::Response::new)
-            .map_err(Into::into)
+        tokio::task::spawn_blocking(move || {
+            simulate::simulate_transaction(&service, request, client_protocol_version)
+        })
+        .await
+        .map_err(|e| tonic::Status::internal(format!("simulate_transaction task failed: {e}")))?
+        .map(tonic::Response::new)
+        .map_err(Into::into)
     }
 }
 
@@ -148,22 +163,20 @@ pub async fn execute_transaction(
     let executed_transaction = {
         // Build the objects set first so we can use it for event JSON rendering.
         // This allows resolving types from packages that were just published in this transaction.
-        let objects = {
-            let mut objects = sui_types::full_checkpoint_content::ObjectSet::default();
-            for o in input_objects
-                .into_iter()
-                .chain(output_objects.into_iter())
-                .flatten()
-            {
-                objects.insert(o);
-            }
-            objects
-        };
+        let mut objects = sui_types::full_checkpoint_content::ObjectSet::default();
+        for o in input_objects
+            .into_iter()
+            .chain(output_objects.into_iter())
+            .flatten()
+        {
+            objects.insert(o);
+        }
 
+        let render_context = RenderContext::new(&service.reader, Some(&objects));
         let events = read_mask
             .subtree(ExecutedTransaction::EVENTS_FIELD)
             .and_then(|mask| {
-                events.map(|events| service.render_events_to_proto(&events, &mask, &objects))
+                events.map(|events| service.render_events_to_proto(&events, &mask, &render_context))
             });
 
         let balance_changes = if read_mask.contains(ExecutedTransaction::BALANCE_CHANGES_FIELD) {
@@ -175,9 +188,53 @@ pub async fn execute_transaction(
             vec![]
         };
 
+        let object_messages = read_mask
+            .subtree(
+                ExecutedTransaction::path_builder()
+                    .objects()
+                    .objects()
+                    .finish(),
+            )
+            .map(|mask| {
+                ObjectSet::default().with_objects(
+                    objects
+                        .iter()
+                        .map(|o| service.render_object_to_proto(o, &mask, &render_context))
+                        .collect(),
+                )
+            });
+        drop(render_context);
+
         let effects = read_mask
             .subtree(ExecutedTransaction::EFFECTS_FIELD)
-            .map(|mask| service.render_effects_to_proto(&effects, &[], &objects, &mask));
+            .map(|mask| {
+                // The executor returns only the objects the transaction changed, so read-only
+                // consensus inputs are fetched for their unchanged entries' `object_type`, after
+                // the response's `objects` are rendered. A version the store no longer holds
+                // leaves its entry untyped.
+                if mask.contains(TransactionEffects::UNCHANGED_CONSENSUS_OBJECTS_FIELD) {
+                    let read_only_keys: Vec<_> = effects
+                        .unchanged_consensus_objects()
+                        .into_iter()
+                        .filter_map(|(object_id, kind)| match kind {
+                            UnchangedConsensusKind::ReadOnlyRoot((version, _)) => {
+                                Some(ObjectKey(object_id, version))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for object in service
+                        .reader
+                        .inner()
+                        .multi_get_objects_by_key(&read_only_keys)
+                        .into_iter()
+                        .flatten()
+                    {
+                        objects.insert(object);
+                    }
+                }
+                service.render_effects_to_proto(&effects, &[], &objects, &mask)
+            });
 
         let mut message = ExecutedTransaction::default();
         message.digest = read_mask
@@ -198,21 +255,7 @@ pub async fn execute_transaction(
         message.effects = effects;
         message.events = events;
         message.balance_changes = balance_changes;
-        message.objects = read_mask
-            .subtree(
-                ExecutedTransaction::path_builder()
-                    .objects()
-                    .objects()
-                    .finish(),
-            )
-            .map(|mask| {
-                ObjectSet::default().with_objects(
-                    objects
-                        .iter()
-                        .map(|o| service.render_object_to_proto(o, &mask, &objects))
-                        .collect(),
-                )
-            });
+        message.objects = object_messages;
         message
     };
 

@@ -11,29 +11,29 @@ use crate::{
         make_module_natives,
     },
     pop_arg,
+    shared::views::{SizeConfig, ValueView},
 };
-use move_binary_format::{errors::PartialVMResult, safe_unwrap};
+use move_binary_format::{errors::PartialVMResult, safe_assert, safe_assert_eq, safe_unwrap};
 use move_core_types::{
-    gas_algebra::{InternalGas, InternalGasPerByte, NumBytes},
-    vm_status::sub_status::NFE_BCS_SERIALIZATION_FAILURE,
+    gas_algebra::InternalGas, vm_status::sub_status::NFE_BCS_SERIALIZATION_FAILURE,
 };
 use smallvec::smallvec;
 use std::{collections::VecDeque, sync::Arc};
 /***************************************************************************************************
  * native fun to_bytes
  *
- *   gas cost: size_of(val_type) * input_unit_cost +        | get type layout
- *             size_of(val) * input_unit_cost +             | serialize value
- *             max(size_of(output), 1) * output_unit_cost
+ *   gas cost: layout_cost(val_type) +
+ *             size_of(input) * input_unit_cost +
+ *             max(size_of(output), legacy_min_output_size) * output_unit_cost
  *
- *             If any of the first two steps fails, a partial cost + an additional failure_cost
- *             will be charged.
+ *             Layout or serialization failures additionally attempt to charge failure_cost.
  *
  **************************************************************************************************/
 #[derive(Debug, Clone)]
 pub struct ToBytesGasParameters {
-    pub per_byte_serialized: InternalGasPerByte,
-    pub legacy_min_output_size: NumBytes,
+    pub per_input_abstract_unit: Option<InternalGas>,
+    pub per_byte_serialized: InternalGas,
+    pub legacy_min_output_size: u64,
     pub failure: InternalGas,
 }
 
@@ -45,8 +45,8 @@ fn native_to_bytes(
     mut ty_args: Vec<Type>,
     mut args: VecDeque<Value>,
 ) -> PartialVMResult<NativeResult> {
-    debug_assert!(ty_args.len() == 1);
-    debug_assert!(args.len() == 1);
+    safe_assert_eq!(ty_args.len(), 1);
+    safe_assert_eq!(args.len(), 1);
 
     // pop type and value
     let ref_to_val = pop_arg!(args, Reference);
@@ -65,9 +65,36 @@ fn native_to_bytes(
             ));
         }
     };
-    // serialize value
-    let val = ref_to_val.read_ref()?;
-    let serialized_value = match val.typed_serialize(&layout) {
+    if let Some(per_input_abstract_unit) = gas_params.per_input_abstract_unit {
+        let size = ref_to_val.abstract_memory_size(&SizeConfig {
+            traverse_references: true,
+            include_vector_size: true,
+        })?;
+        native_charge_gas_early_exit!(
+            context,
+            per_input_abstract_unit.saturating_mul(u64::from(size))
+        );
+    }
+
+    let serialized_value = match ref_to_val {
+        Reference::Value(mem_box) => mem_box.try_borrow()?.typed_serialize(&layout),
+        indexed @ Reference::Indexed(_) => {
+            let value = indexed.read_ref()?;
+            safe_assert!(matches!(
+                &value,
+                Value::U8(_)
+                    | Value::U16(_)
+                    | Value::U32(_)
+                    | Value::U64(_)
+                    | Value::U128(_)
+                    | Value::U256(_)
+                    | Value::Bool(_)
+                    | Value::Address(_)
+            ));
+            value.typed_serialize(&layout)
+        }
+    };
+    let serialized_value = match serialized_value {
         Some(serialized_value) => serialized_value,
         None => {
             // If we run out of gas when charging for failure, we don't want the `OUT_OF_GAS` error
@@ -81,11 +108,10 @@ fn native_to_bytes(
     };
     native_charge_gas_early_exit!(
         context,
-        gas_params.per_byte_serialized
-            * std::cmp::max(
-                NumBytes::new(serialized_value.len() as u64),
-                gas_params.legacy_min_output_size,
-            )
+        gas_params.per_byte_serialized.saturating_mul(std::cmp::max(
+            serialized_value.len() as u64,
+            gas_params.legacy_min_output_size,
+        ))
     );
 
     Ok(NativeResult::ok(
@@ -97,7 +123,8 @@ fn native_to_bytes(
 pub fn make_native_to_bytes(gas_params: ToBytesGasParameters) -> NativeFunction {
     Arc::new(
         move |context, ty_args, args| -> PartialVMResult<NativeResult> {
-            native_to_bytes(&gas_params, context, ty_args, args)
+            let result = native_to_bytes(&gas_params, context, ty_args, args);
+            NativeResult::map_out_of_gas(context.gas_budget(), result)
         },
     )
 }

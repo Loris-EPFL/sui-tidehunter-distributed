@@ -4,24 +4,20 @@
 use std::collections::VecDeque;
 
 use sui_rpc::proto::sui::rpc::v2::Watermark;
-use sui_rpc_cursor::Position;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::sync::DropGuard;
 
 use crate::RpcError;
-use crate::ledger_history::query_options::RangeExhaustion;
+use crate::ledger_history::watermark::RangeEnd;
 use crate::ledger_history::watermark::ScanTerminal;
 use crate::metrics::ListStreamMetrics;
 
 /// Chunk terminal for a scan that either exhausted its request scan budget
-/// (authoritative frontier watermark, built lazily) or ended at the resolved
-/// range boundary. Chunks only run over nonempty intervals, so the range
-/// terminal is never `interval_empty`.
+/// (authoritative frontier watermark, built lazily) or ended at `range_end`.
 pub(crate) fn scan_limit_or_range<Frontier>(
     request_scan_limit_reached: bool,
-    exhaustion: RangeExhaustion,
-    position: Position,
+    range_end: RangeEnd,
     frontier_watermark: Frontier,
 ) -> Result<ScanTerminal, RpcError>
 where
@@ -32,13 +28,13 @@ where
             watermark: frontier_watermark()?,
         })
     } else {
-        Ok(ScanTerminal::from_range_exhaustion(
-            exhaustion, position, false,
-        ))
+        Ok(range_end.terminal())
     }
 }
 
-pub(crate) struct ScanChunkDone<State, Item> {
+/// One completed chunk. `Terminal` records why the scan ended so far; the ledger List APIs use
+/// [`ScanTerminal`].
+pub(crate) struct ScanChunkDone<State, Item, Terminal = ScanTerminal> {
     /// Frames to yield: rendered item frames plus, only when the chunk produced
     /// no items, at most one scan watermark frame.
     pub(crate) items: Vec<Item>,
@@ -46,7 +42,7 @@ pub(crate) struct ScanChunkDone<State, Item> {
     /// Drives the request item limit, not `items.len()`.
     pub(crate) produced: usize,
     pub(crate) next_state: Option<State>,
-    pub(crate) terminal: ScanTerminal,
+    pub(crate) terminal: Terminal,
     pub(crate) remaining_scan_budget: usize,
 }
 
@@ -57,7 +53,7 @@ pub(crate) struct ChunkArgs {
     pub(crate) cancel: CancellationToken,
 }
 
-pub(super) fn cancelled() -> RpcError {
+pub(crate) fn cancelled() -> RpcError {
     RpcError::new(tonic::Code::Cancelled, "request cancelled")
 }
 pub(crate) fn spawn_list_chunk<T, F>(
@@ -81,6 +77,10 @@ where
     }
 }
 
+/// A spawned chunk worker.
+type ChunkTask<State, Item, Terminal> =
+    JoinHandle<Result<ScanChunkDone<State, Item, Terminal>, RpcError>>;
+
 /// Bridges the async gRPC stream to blocking RocksDB reads.
 ///
 /// Each request has at most one blocking chunk worker in flight. A worker builds
@@ -89,34 +89,32 @@ where
 /// scheduled before the async stream drains the completed chunk's buffered
 /// items, letting slow clients delay response delivery without holding a Rocks
 /// iterator or blocking thread open.
-pub(crate) struct ChunkedScan<State, Item, Spawn>
+pub(crate) struct ChunkedScan<State, Item, Spawn, Terminal = ScanTerminal>
 where
     State: Send + 'static,
     Item: Send + 'static,
-    Spawn: FnMut(State, ChunkArgs) -> JoinHandle<Result<ScanChunkDone<State, Item>, RpcError>>
-        + Send
-        + 'static,
+    Terminal: Send + 'static,
+    Spawn: FnMut(State, ChunkArgs) -> ChunkTask<State, Item, Terminal> + Send + 'static,
 {
-    current: Option<JoinHandle<Result<ScanChunkDone<State, Item>, RpcError>>>,
+    current: Option<ChunkTask<State, Item, Terminal>>,
     buffered: VecDeque<Item>,
     spawn: Spawn,
     produced: usize,
     initial_scan_budget: usize,
     scan_budget: usize,
-    terminal: Option<ScanTerminal>,
+    terminal: Option<Terminal>,
     limit_items: usize,
     chunk_max: usize,
     cancel: CancellationToken,
     _cancel_guard: DropGuard,
 }
 
-impl<State, Item, Spawn> ChunkedScan<State, Item, Spawn>
+impl<State, Item, Spawn, Terminal> ChunkedScan<State, Item, Spawn, Terminal>
 where
     State: Send + 'static,
     Item: Send + 'static,
-    Spawn: FnMut(State, ChunkArgs) -> JoinHandle<Result<ScanChunkDone<State, Item>, RpcError>>
-        + Send
-        + 'static,
+    Terminal: Send + 'static,
+    Spawn: FnMut(State, ChunkArgs) -> ChunkTask<State, Item, Terminal> + Send + 'static,
 {
     pub(crate) fn new(
         initial_state: State,
@@ -171,7 +169,7 @@ where
         }
     }
 
-    pub(crate) fn into_terminal(self) -> Option<ScanTerminal> {
+    pub(crate) fn into_terminal(self) -> Option<Terminal> {
         self.terminal
     }
 
@@ -195,7 +193,7 @@ where
         self.cancel.clone()
     }
 
-    fn apply_done(&mut self, done: ScanChunkDone<State, Item>) {
+    fn apply_done(&mut self, done: ScanChunkDone<State, Item, Terminal>) {
         self.terminal = Some(done.terminal);
         self.scan_budget = done.remaining_scan_budget;
         self.produced = self.produced.saturating_add(done.produced);
@@ -224,6 +222,9 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::ledger_history::cursor::LedgerPoint;
+    use crate::ledger_history::cursor::Position;
+    use crate::ledger_history::query_options::RangeExhaustion;
     use crate::ledger_history::watermark::NaturalRangeEnd;
     use std::time::Instant;
 
@@ -259,10 +260,11 @@ mod tests {
                     terminal: ScanTerminal::from_range_exhaustion(
                         RangeExhaustion::CheckpointBound,
                         Position::Transactions {
-                            checkpoint: 0,
                             tx_seq: 0,
+                            public_position: LedgerPoint::GENESIS,
                         },
-                        false,
+                        LedgerPoint::GENESIS,
+                        None,
                     ),
                     remaining_scan_budget: scan_budget - 1,
                 })
@@ -280,10 +282,11 @@ mod tests {
             Some(ScanTerminal::NaturalRange {
                 end: NaturalRangeEnd::CheckpointBound,
                 position: Position::Transactions {
-                    checkpoint: 0,
                     tx_seq: 0,
+                    public_position: LedgerPoint::GENESIS,
                 },
-                interval_empty: false,
+                cursor_position: LedgerPoint::GENESIS,
+                claimed_checkpoint: None,
             })
         );
         assert_eq!(
@@ -306,10 +309,11 @@ mod tests {
                     terminal: ScanTerminal::from_range_exhaustion(
                         RangeExhaustion::CheckpointBound,
                         Position::Transactions {
-                            checkpoint: 0,
                             tx_seq: 0,
+                            public_position: LedgerPoint::GENESIS,
                         },
-                        false,
+                        LedgerPoint::GENESIS,
+                        None,
                     ),
                     remaining_scan_budget: args.scan_budget,
                 })
@@ -442,10 +446,11 @@ mod tests {
                     terminal: ScanTerminal::from_range_exhaustion(
                         RangeExhaustion::CheckpointBound,
                         Position::Transactions {
-                            checkpoint: 0,
                             tx_seq: 0,
+                            public_position: LedgerPoint::GENESIS,
                         },
-                        false,
+                        LedgerPoint::GENESIS,
+                        None,
                     ),
                     remaining_scan_budget: args.scan_budget - buckets_evaluated,
                 })

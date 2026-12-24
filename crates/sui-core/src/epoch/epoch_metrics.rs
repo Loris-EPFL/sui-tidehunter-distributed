@@ -81,8 +81,12 @@ pub struct EpochMetrics {
     /// Buffer stake current in effect for this epoch
     pub effective_buffer_stake: IntGauge,
 
-    /// Set to 1 if the random beacon DKG protocol failed for the most recent epoch.
+    /// Set to 1 while the random beacon DKG protocol is unavailable after its timeout.
     pub epoch_random_beacon_dkg_failed: IntGauge,
+
+    /// Set to 1 if the random beacon DKG protocol completed after its timeout.
+    /// Process-local: not restored after a mid-epoch restart.
+    pub epoch_random_beacon_dkg_completed_after_timeout: IntGauge,
 
     /// The number of shares held by this node after the random beacon DKG protocol completed.
     pub epoch_random_beacon_dkg_num_shares: IntGauge,
@@ -130,6 +134,12 @@ pub struct EpochMetrics {
     /// point in their lifetime.
     /// Note: This metric is disabled by default as it may have very large cardinality.
     pub epoch_execution_time_observer_object_utilization: CounterVec,
+
+    /// Utilization of the objects listed in
+    /// `ExecutionTimeObserverConfig::object_utilization_metric_tracked_ids`, labeled by full
+    /// object ID and configured name, reported regardless of whether the object is
+    /// overutilized.
+    pub epoch_execution_time_observer_tracked_object_utilization: CounterVec,
 
     /// The number of execution time observations loaded at start of epoch.
     pub epoch_execution_time_observations_loaded: IntGauge,
@@ -223,7 +233,13 @@ impl EpochMetrics {
             ).unwrap(),
             epoch_random_beacon_dkg_failed: register_int_gauge_with_registry!(
                 "epoch_random_beacon_dkg_failed",
-                "Set to 1 if the random beacon DKG protocol failed for the most recent epoch.",
+                "Set to 1 while the random beacon DKG protocol is unavailable after its timeout.",
+                registry
+            )
+            .unwrap(),
+            epoch_random_beacon_dkg_completed_after_timeout: register_int_gauge_with_registry!(
+                "epoch_random_beacon_dkg_completed_after_timeout",
+                "Set to 1 if the random beacon DKG protocol completed after its timeout.",
                 registry
             )
             .unwrap(),
@@ -305,6 +321,13 @@ impl EpochMetrics {
                 "epoch_execution_time_observer_object_utilization",
                 "Per-object utilization for objects that were overutilized at least once at some point in their lifetime",
                 &["object_id"],
+                registry
+            )
+            .unwrap(),
+            epoch_execution_time_observer_tracked_object_utilization: register_counter_vec_with_registry!(
+                "epoch_execution_time_observer_tracked_object_utilization",
+                "Utilization of objects explicitly listed in the execution time observer config, labeled by full object ID and configured name",
+                &["object_id", "name"],
                 registry
             )
             .unwrap(),

@@ -3,6 +3,7 @@
 
 use self::{
     address::{AddressFromBytesCostParams, AddressFromU256CostParams, AddressToU256CostParams},
+    clock::ClockBorrowCostParams,
     config::ConfigReadSettingImplCostParams,
     crypto::{bls12381, ecdsa_k1, ecdsa_r1, ecvrf, ed25519, groth16, hash, hmac},
     crypto::{
@@ -27,7 +28,9 @@ use self::{
         DynamicFieldHashTypeAndKeyCostParams, DynamicFieldRemoveChildObjectCostParams,
     },
     event::EventEmitCostParams,
-    object::{BorrowUidCostParams, DeleteImplCostParams, RecordNewIdCostParams},
+    object::{
+        BorrowUidCostParams, DeleteImplCostParams, IsSharedInputCostParams, RecordNewIdCostParams,
+    },
     package::PackageVersioningOriginalPackageIdImplCostParams,
     scratch::{
         ScratchAddCostParams, ScratchExistsCostParams, ScratchExistsWithTypeCostParams,
@@ -55,6 +58,7 @@ use better_any::{Tid, TidAble};
 use crypto::nitro_attestation::{self, NitroAttestationCostParams};
 use crypto::vdf::{self, VDFCostParams};
 use move_binary_format::errors::{PartialVMError, PartialVMResult};
+use move_binary_format::partial_vm_error;
 use move_binary_format::safe_unwrap;
 use move_core_types::{
     annotated_value as A,
@@ -62,7 +66,6 @@ use move_core_types::{
     identifier::Identifier,
     language_storage::{StructTag, TypeTag},
     runtime_value as R,
-    vm_status::StatusCode,
 };
 use move_vm_runtime::natives::{
     extensions::NativeExtensionMarker,
@@ -84,6 +87,7 @@ use transfer::TransferReceiveObjectInternalCostParams;
 
 mod accumulator;
 mod address;
+mod clock;
 mod config;
 mod crypto;
 mod dynamic_field;
@@ -111,6 +115,9 @@ pub struct NativesCostTable {
     pub address_from_bytes_cost_params: AddressFromBytesCostParams,
     pub address_to_u256_cost_params: AddressToU256CostParams,
     pub address_from_u256_cost_params: AddressFromU256CostParams,
+
+    // Clock: cost params for the Move native function `native_borrow(): &Clock`
+    pub clock_borrow_cost_params: ClockBorrowCostParams,
 
     // Config
     pub config_read_setting_impl_cost_params: ConfigReadSettingImplCostParams,
@@ -146,6 +153,7 @@ pub struct NativesCostTable {
     pub borrow_uid_cost_params: BorrowUidCostParams,
     pub delete_impl_cost_params: DeleteImplCostParams,
     pub record_new_id_cost_params: RecordNewIdCostParams,
+    pub is_shared_input_cost_params: IsSharedInputCostParams,
 
     // Transfer
     pub transfer_transfer_internal_cost_params: TransferInternalCostParams,
@@ -243,6 +251,11 @@ impl NativesCostTable {
                 address_from_u256_cost_base: protocol_config.address_from_u256_cost_base().into(),
             },
 
+            clock_borrow_cost_params: ClockBorrowCostParams {
+                clock_borrow_cost_base: protocol_config
+                    .clock_borrow_cost_base_as_option()
+                    .map(Into::into),
+            },
             config_read_setting_impl_cost_params: ConfigReadSettingImplCostParams {
                 config_read_setting_impl_cost_base: protocol_config
                     .config_read_setting_impl_cost_base_as_option()
@@ -402,6 +415,11 @@ impl NativesCostTable {
                     .into(),
                 object_record_new_uid_from_hash_cost_base: protocol_config
                     .object_record_new_uid_from_hash_cost_base_as_option()
+                    .map(Into::into),
+            },
+            is_shared_input_cost_params: IsSharedInputCostParams {
+                object_is_shared_input_cost_base: protocol_config
+                    .object_is_shared_input_cost_base_as_option()
                     .map(Into::into),
             },
 
@@ -888,12 +906,26 @@ pub fn make_stdlib_gas_params_for_protocol_config(
             debug_assert!(
                 protocol_config.version.as_u64() < 53 || protocol_config.$name().is_some()
             );
+            protocol_config
+                .$name()
+                .map(Into::into)
+                .unwrap_or(0u64.into())
+        }};
+    }
+    macro_rules! get_gas_cost_or_default_since {
+        ($name: ident, $version: expr) => {{
+            debug_assert!(
+                protocol_config.version.as_u64() < $version || protocol_config.$name().is_some()
+            );
             protocol_config.$name().map(Into::into).unwrap_or(0.into())
         }};
     }
     GasParameters::new(
         MSN::bcs::GasParameters {
             to_bytes: MSN::bcs::ToBytesGasParameters {
+                per_input_abstract_unit: protocol_config
+                    .bcs_per_input_abstract_unit_cost_as_option()
+                    .map(Into::into),
                 per_byte_serialized: get_gas_cost_or_default!(
                     bcs_per_byte_serialized_cost_as_option
                 ),
@@ -983,6 +1015,37 @@ pub fn make_stdlib_gas_params_for_protocol_config(
             swap: MSN::vector::SwapGasParameters {
                 base: get_gas_cost_or_default!(vector_swap_base_cost_as_option),
             },
+            reverse: MSN::vector::ReverseGasParameters {
+                base: get_gas_cost_or_default_since!(vector_reverse_base_cost_as_option, 140),
+                per_elem: get_gas_cost_or_default_since!(
+                    vector_reverse_per_elem_cost_as_option,
+                    140
+                ),
+            },
+            keep_range: MSN::vector::KeepRangeGasParameters {
+                base: get_gas_cost_or_default_since!(vector_keep_range_base_cost_as_option, 140),
+                per_dropped_elem: get_gas_cost_or_default_since!(
+                    vector_keep_range_per_dropped_elem_cost_as_option,
+                    140
+                ),
+                per_moved_elem: get_gas_cost_or_default_since!(
+                    vector_keep_range_per_moved_elem_cost_as_option,
+                    140
+                ),
+            },
+            copy_range: MSN::vector::CopyRangeGasParameters {
+                base: get_gas_cost_or_default_since!(vector_copy_range_base_cost_as_option, 140),
+                per_abstract_memory_unit: protocol_config
+                    .vector_copy_range_per_abstract_memory_unit_cost_as_option()
+                    .map(Into::into),
+            },
+            replace_range: MSN::vector::ReplaceRangeGasParameters {
+                base: get_gas_cost_or_default_since!(vector_replace_range_base_cost_as_option, 140),
+                per_elem: get_gas_cost_or_default_since!(
+                    vector_replace_range_per_elem_cost_as_option,
+                    140
+                ),
+            },
         },
     )
 }
@@ -1022,6 +1085,12 @@ pub fn all_natives(silent: bool, protocol_config: &ProtocolConfig) -> NativeFunc
             "dynamic_field",
             "hash_type_and_key",
             make_native!(dynamic_field::hash_type_and_key),
+        ),
+        ("clock", "native_borrow", make_native!(clock::borrow)),
+        (
+            "clock",
+            "native_set_timestamp_ms_for_testing",
+            make_native!(clock::set_timestamp_ms_for_testing),
         ),
         (
             "config",
@@ -1205,6 +1274,11 @@ pub fn all_natives(silent: bool, protocol_config: &ProtocolConfig) -> NativeFunc
             make_native!(object::record_new_uid_from_hash),
         ),
         (
+            "object",
+            "is_shared_input_impl",
+            make_native!(object::is_shared_input_impl),
+        ),
+        (
             "test_scenario",
             "take_from_address_by_id",
             make_native!(test_scenario::take_from_address_by_id),
@@ -1268,6 +1342,16 @@ pub fn all_natives(silent: bool, protocol_config: &ProtocolConfig) -> NativeFunc
             "test_scenario",
             "deallocate_receiving_ticket_for_object",
             make_native!(test_scenario::deallocate_receiving_ticket_for_object),
+        ),
+        (
+            "test_scenario",
+            "settled_funds",
+            make_native!(test_scenario::settled_funds),
+        ),
+        (
+            "test_scenario",
+            "reserve_funds_from_address",
+            make_native!(test_scenario::reserve_funds_from_address),
         ),
         (
             "transfer",
@@ -1488,10 +1572,10 @@ pub(crate) fn get_tag_and_layouts(
     let tag = match context.type_to_type_tag(ty)? {
         TypeTag::Struct(s) => s,
         _ => {
-            return Err(
-                PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
-                    .with_message("Sui verifier guarantees this is a struct".to_string()),
-            );
+            return Err(partial_vm_error!(
+                UNKNOWN_INVARIANT_VIOLATION_ERROR,
+                "Sui verifier guarantees this is a struct"
+            ));
         }
     };
     let Some(layout) = context.type_to_type_layout(ty)? else {
@@ -1508,7 +1592,11 @@ macro_rules! make_native {
     ($native: expr) => {
         Arc::new(
             move |context, ty_args, args| -> PartialVMResult<NativeResult> {
-                $native(context, ty_args, args)
+                let result = $native(context, ty_args, args);
+                // Layout helpers propagate OUT_OF_GAS as a VM error. Returning that error
+                // directly would bypass the interpreter's NativeResult.cost charging path.
+                // Convert it to a native OOG result that charges the full native gas budget.
+                NativeResult::map_out_of_gas(context.gas_budget(), result)
             },
         )
     };
@@ -1541,11 +1629,8 @@ macro_rules! charge_cache_or_load_gas {
         match $cache_info {
             CacheInfo::CachedObject | CacheInfo::CachedValue => (),
             CacheInfo::Loaded(bytes_opt) => {
-                let config = get_extension!($context, ObjectRuntime)?.protocol_config;
-                if config.object_runtime_charge_cache_load_gas() {
-                    let bytes = bytes_opt.unwrap_or(0).max(1);
-                    native_charge_gas_early_exit!($context, InternalGas::new(bytes as u64));
-                }
+                let bytes = bytes_opt.unwrap_or(0).max(1);
+                native_charge_gas_early_exit!($context, InternalGas::new(bytes as u64));
             }
         }
     }};
@@ -1563,4 +1648,35 @@ pub(crate) fn abstract_size(
         include_vector_size: true,
         traverse_references: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sui_protocol_config::{Chain, ProtocolVersion};
+
+    #[test]
+    fn vector_bulk_native_gas_mapping_is_protocol_gated() {
+        let before = ProtocolConfig::get_for_version(ProtocolVersion::new(139), Chain::Unknown);
+        let before = make_stdlib_gas_params_for_protocol_config(&before);
+        assert_eq!(before.vector.reverse.base, 0.into());
+        assert_eq!(before.vector.reverse.per_elem, 0.into());
+        assert_eq!(before.vector.keep_range.base, 0.into());
+        assert_eq!(before.vector.keep_range.per_dropped_elem, 0.into());
+        assert_eq!(before.vector.keep_range.per_moved_elem, 0.into());
+        assert_eq!(before.vector.copy_range.base, 0.into());
+        assert_eq!(before.vector.replace_range.base, 0.into());
+        assert_eq!(before.vector.replace_range.per_elem, 0.into());
+
+        let active = ProtocolConfig::get_for_version(ProtocolVersion::new(140), Chain::Unknown);
+        let active = make_stdlib_gas_params_for_protocol_config(&active);
+        assert_eq!(active.vector.reverse.base, 52.into());
+        assert_eq!(active.vector.reverse.per_elem, 8.into());
+        assert_eq!(active.vector.keep_range.base, 52.into());
+        assert_eq!(active.vector.keep_range.per_dropped_elem, 1.into());
+        assert_eq!(active.vector.keep_range.per_moved_elem, 8.into());
+        assert_eq!(active.vector.copy_range.base, 52.into());
+        assert_eq!(active.vector.replace_range.base, 52.into());
+        assert_eq!(active.vector.replace_range.per_elem, 8.into());
+    }
 }

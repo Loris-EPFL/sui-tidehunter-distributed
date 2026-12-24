@@ -62,11 +62,14 @@ mod checked {
                 rethrow_serialization_type_layout_errors: protocol_config
                     .rethrow_serialization_type_layout_errors(),
                 max_type_to_layout_nodes: protocol_config.max_type_to_layout_nodes_as_option(),
+                layout_node_cost: None,
+                layout_node_cost_large_layout_threshold: None,
                 variant_nodes: protocol_config.variant_nodes(),
                 deprecate_global_storage_ops_during_deserialization: protocol_config
                     .deprecate_global_storage_ops_during_deserialization(),
                 normalize_depth_formula: protocol_config.normalize_depth_formula(),
                 charge_ld_const_abstract_size: protocol_config.charge_ld_const_abstract_size(),
+                type_instantiation_charge_threshold: None,
             },
         )
         .map_err(|_| SuiErrorKind::ExecutionInvariantViolation.into())

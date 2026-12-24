@@ -5,6 +5,7 @@ pub(crate) mod causal_order;
 pub mod checkpoint_executor;
 mod checkpoint_output;
 mod control_cache;
+mod locally_built_checkpoints;
 mod metrics;
 
 use crate::accumulators::{self, AccumulatorSettlementTxBuilder};
@@ -14,6 +15,9 @@ use crate::checkpoints::causal_order::CausalOrder;
 use crate::checkpoints::checkpoint_output::CertifiedCheckpointOutput;
 pub use crate::checkpoints::checkpoint_output::{
     CheckpointOutput, LogCheckpointOutput, SendCheckpointToStateSync, SubmitCheckpointToConsensus,
+};
+pub use crate::checkpoints::locally_built_checkpoints::{
+    LocallyBuiltCheckpointPublisher, LocallyExecutedTransactionPublisher,
 };
 pub use crate::checkpoints::metrics::CheckpointMetrics;
 use crate::consensus_manager::ReplayWaiter;
@@ -91,7 +95,7 @@ use typed_store::DBMapUtils;
 use typed_store::Map;
 use typed_store::{
     TypedStoreError,
-    rocks::{DBMap, MetricConf},
+    rocks::{DBBatch, DBMap, MetricConf},
 };
 
 const TRANSACTION_FORK_DETECTED_KEY: u8 = 0;
@@ -391,9 +395,44 @@ pub struct CheckpointStore {
     pruner_watermarks: Arc<PrunerWatermarks>,
     synced_checkpoint_notify_read: NotifyRead<CheckpointSequenceNumber, VerifiedCheckpoint>,
     executed_checkpoint_notify_read: NotifyRead<CheckpointSequenceNumber, VerifiedCheckpoint>,
+    highest_verified_checkpoint_tx: watch::Sender<CheckpointSequenceNumber>,
     /// The running binary's version, set once at node startup. Embedded in fork markers so
     /// recovery can refuse to clear a fork with the same binary version that produced it.
     binary_version: OnceLock<String>,
+}
+
+/// Pruning's deletions and the pruned watermark in one durable batch. Writing
+/// it goes through the control cache, so that no cached summary survives.
+#[must_use]
+pub(crate) struct CheckpointPruneBatch<'a> {
+    store: &'a CheckpointStore,
+    batch: DBBatch,
+    highest_pruned: (CheckpointSequenceNumber, CheckpointDigest),
+    checkpoints: Vec<CheckpointDigest>,
+}
+
+impl CheckpointPruneBatch<'_> {
+    pub(crate) fn write(self) -> Result<(), TypedStoreError> {
+        let Self {
+            store,
+            batch,
+            highest_pruned,
+            checkpoints,
+        } = self;
+        let mut cache = store.control_cache.lock();
+        if let Err(error) = cache.persist(
+            CheckpointWatermark::HighestPruned,
+            Some(highest_pruned),
+            || batch.write(),
+        ) {
+            store.sequence_read_cache.lock().clear();
+            return Err(error);
+        }
+        for digest in checkpoints {
+            cache.remove_summary(&digest);
+        }
+        Ok(())
+    }
 }
 
 impl CheckpointStore {
@@ -442,8 +481,16 @@ impl CheckpointStore {
                 .read(watermark, || tables.watermarks.get(&watermark))
                 .expect("loading durable checkpoint watermark");
         }
+        let highest_verified = cache
+            .read(CheckpointWatermark::HighestVerified, || {
+                tables.watermarks.get(&CheckpointWatermark::HighestVerified)
+            })
+            .expect("loading durable checkpoint watermark")
+            .map(|(seq, _)| seq)
+            .unwrap_or_default();
         let store = Arc::new(Self {
             tables,
+            highest_verified_checkpoint_tx: watch::channel(highest_verified).0,
             control_cache: Mutex::new(cache),
             sequence_read_cache: Mutex::new(control_cache::SequenceReadCache::default()),
             sequence_cache_hits: std::sync::atomic::AtomicU64::new(0),
@@ -465,6 +512,14 @@ impl CheckpointStore {
                 .expect("loading durable checkpoint watermark summary");
         }
         store
+    }
+
+    /// Watches the sequence number of the highest checkpoint whose summary is verified, which
+    /// can run ahead of the checkpoints whose contents are synced or executed.
+    pub fn subscribe_highest_verified_checkpoint(
+        &self,
+    ) -> watch::Receiver<CheckpointSequenceNumber> {
+        self.highest_verified_checkpoint_tx.subscribe()
     }
 
     pub fn set_binary_version(&self, version: &str) {
@@ -1100,6 +1155,15 @@ impl CheckpointStore {
                 "Updating highest verified checkpoint",
             );
             self.persist_watermark(&mut cache, CheckpointWatermark::HighestVerified, checkpoint)?;
+            self.highest_verified_checkpoint_tx
+                .send_if_modified(|highest| {
+                    if *checkpoint.sequence_number() > *highest {
+                        *highest = *checkpoint.sequence_number();
+                        true
+                    } else {
+                        false
+                    }
+                });
         }
 
         Ok(())
@@ -1265,37 +1329,33 @@ impl CheckpointStore {
         result
     }
 
-    /// Keeps pruning's digest deletions and pruned-watermark publication in one
-    /// durable batch while preventing cached summaries from surviving deletion.
-    pub(crate) fn prune_checkpoint_data(
+    /// The batch that deletes the pruned checkpoints' data and advances
+    /// `HighestPruned`. Nothing happens until [`CheckpointPruneBatch::write`].
+    pub(crate) fn checkpoint_prune_batch(
         &self,
         checkpoint_number: CheckpointSequenceNumber,
         checkpoints: Vec<CheckpointDigest>,
-        contents: Vec<CheckpointContentsDigest>,
-    ) -> Result<(), TypedStoreError> {
-        let mut cache = self.control_cache.lock();
+        contents: &[CheckpointContents],
+    ) -> Result<CheckpointPruneBatch<'_>, TypedStoreError> {
         let mut batch = self.tables.certified_checkpoints.batch();
-        batch.delete_batch(&self.tables.checkpoint_content, &contents)?;
+        let content_digests = contents.iter().map(|content| content.digest());
+        batch.delete_batch(&self.tables.checkpoint_content, content_digests.clone())?;
         batch.delete_batch(
             &self.tables.checkpoint_sequence_by_contents_digest,
-            &contents,
+            content_digests,
         )?;
         batch.delete_batch(&self.tables.checkpoint_by_digest, &checkpoints)?;
-        let value = (checkpoint_number, CheckpointDigest::random());
+        let highest_pruned = (checkpoint_number, CheckpointDigest::random());
         batch.insert_batch(
             &self.tables.watermarks,
-            [(CheckpointWatermark::HighestPruned, value)],
+            [(CheckpointWatermark::HighestPruned, highest_pruned)],
         )?;
-        if let Err(error) = cache.persist(CheckpointWatermark::HighestPruned, Some(value), || {
-            batch.write()
-        }) {
-            self.sequence_read_cache.lock().clear();
-            return Err(error);
-        }
-        for digest in checkpoints {
-            cache.remove_summary(&digest);
-        }
-        Ok(())
+        Ok(CheckpointPruneBatch {
+            store: self,
+            batch,
+            highest_pruned,
+            checkpoints,
+        })
     }
 
     pub fn insert_checkpoint_contents(
@@ -1335,6 +1395,25 @@ impl CheckpointStore {
             [(contents.digest(), &contents)],
         )?;
 
+        batch.write()
+    }
+
+    /// Like [`Self::insert_verified_checkpoint_contents`], but does not store full contents.
+    pub fn insert_checkpoint_contents_digests(
+        &self,
+        checkpoint: &VerifiedCheckpoint,
+        contents: &CheckpointContents,
+    ) -> Result<(), TypedStoreError> {
+        assert_eq!(&checkpoint.content_digest, contents.digest());
+        let mut batch = self.tables.checkpoint_content.batch();
+        batch.insert_batch(
+            &self.tables.checkpoint_sequence_by_contents_digest,
+            [(&checkpoint.content_digest, checkpoint.sequence_number())],
+        )?;
+        batch.insert_batch(
+            &self.tables.checkpoint_content,
+            [(contents.digest(), contents)],
+        )?;
         batch.write()
     }
 
@@ -1671,9 +1750,7 @@ impl CheckpointStateHasher {
                 info!("Object state hasher was dropped, stopping checkpoint accumulation");
                 break;
             };
-            hasher
-                .accumulate_checkpoint(&effects, seq, &epoch_store)
-                .expect("epoch ended while accumulating checkpoint");
+            hasher.accumulate_checkpoint(&effects, seq, &epoch_store);
         }
     }
 }
@@ -1810,11 +1887,7 @@ impl CheckpointBuilder {
             .expect("epoch should not have ended")
             .and_then(|s| s.checkpoint_height);
 
-        for (height, pending) in self
-            .epoch_store
-            .get_pending_checkpoints(last_height)
-            .expect("unexpected epoch store error")
-        {
+        for (height, pending) in self.epoch_store.get_pending_checkpoints(last_height) {
             debug!(checkpoint_commit_height = height, "Making checkpoint");
 
             let seq = self.make_checkpoint(pending).await?;
@@ -1939,7 +2012,11 @@ impl CheckpointBuilder {
 
             let _scope = monitored_scope("CheckpointBuilder::causal_sort");
             let ccp_digest = consensus_commit_prologue.map(|(d, _)| d);
-            let mut sorted = CausalOrder::causal_sort_with_ccp(root_effects, ccp_digest);
+            let mut sorted = CausalOrder::order_for_checkpoint(
+                root_effects,
+                ccp_digest,
+                self.epoch_store.protocol_config(),
+            );
 
             if let Some(settlement_key) = &checkpoint_roots.settlement_root {
                 let checkpoint_seq = pending.details.checkpoint_seq;
@@ -2284,7 +2361,7 @@ impl CheckpointBuilder {
 
             self.epoch_store
                 .consensus_messages_processed_notify(transaction_keys)
-                .await?;
+                .await;
         }
 
         let signatures = self
@@ -2375,11 +2452,8 @@ impl CheckpointBuilder {
                     .global_state_hasher
                     .upgrade()
                     .expect("No checkpoints should be getting built after local configuration");
-                let acc = state_acc.accumulate_checkpoint(
-                    &effects,
-                    sequence_number,
-                    &self.epoch_store,
-                )?;
+                let acc =
+                    state_acc.accumulate_checkpoint(&effects, sequence_number, &self.epoch_store);
 
                 state_acc
                     .wait_for_previous_running_root(&self.epoch_store, sequence_number)
@@ -3372,7 +3446,13 @@ impl CheckpointService {
         // crash would occur because we may be missing transactions that are below the
         // highest_synced_checkpoint watermark, which can cause a crash in
         // `CheckpointExecutor::extract_randomness_rounds`.
-        if tokio::time::timeout(Duration::from_secs(120), async move {
+        let rebuild_timeout = if mysten_common::in_antithesis() {
+            // Antithesis can pause nodes and executor threads throughout restart recovery.
+            Duration::from_secs(240)
+        } else {
+            Duration::from_secs(120)
+        };
+        if tokio::time::timeout(rebuild_timeout, async move {
             tokio::select! {
                 _ = builder_finished_rx => { debug!("CheckpointBuilder finished"); }
                 _ = self.wait_for_rebuilt_checkpoints() => (),
@@ -3418,7 +3498,7 @@ impl CheckpointService {
         use crate::authority::authority_per_epoch_store::consensus_quarantine::ConsensusCommitOutput;
 
         let mut output = ConsensusCommitOutput::new(0);
-        epoch_store.write_pending_checkpoint(&mut output, &checkpoint)?;
+        epoch_store.write_pending_checkpoint(&mut output, &checkpoint);
         output.set_default_commit_stats_for_testing();
         epoch_store.push_consensus_output_for_tests(output);
         self.notify_checkpoint()?;
@@ -3784,7 +3864,9 @@ mod tests {
             checkpoint.digest()
         );
         store
-            .prune_checkpoint_data(7, vec![*checkpoint.digest()], vec![])
+            .checkpoint_prune_batch(7, vec![*checkpoint.digest()], &[])
+            .unwrap()
+            .write()
             .unwrap();
         assert!(
             store
@@ -4073,7 +4155,9 @@ mod tests {
 
         loader_started.wait();
         store
-            .prune_checkpoint_data(41, vec![*checkpoint.digest()], vec![])
+            .checkpoint_prune_batch(41, vec![*checkpoint.digest()], &[])
+            .unwrap()
+            .write()
             .unwrap();
         allow_loader_return.wait();
         assert_eq!(worker.join().unwrap().digest(), checkpoint.digest());
@@ -4386,9 +4470,10 @@ mod tests {
     pub async fn checkpoint_builder_test() {
         telemetry_subscribers::init_for_testing();
 
-        let mut protocol_config =
-            ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+        let mut protocol_config = ProtocolConfig::get_for_version(140.into(), Chain::Unknown);
         protocol_config.disable_accumulators_for_testing();
+        // This fixture supplies historical effects dependencies rather than consensus input order.
+        protocol_config.set_disable_effects_tx_dependencies_for_testing(false);
         let state = TestAuthorityBuilder::new()
             .with_protocol_config(protocol_config)
             .build()
@@ -4654,6 +4739,10 @@ mod tests {
         }
 
         fn transaction_executed_in_last_epoch(&self, _: &TransactionDigest, _: EpochId) -> bool {
+            unimplemented!()
+        }
+
+        fn get_highest_pruned_effects_checkpoint(&self) -> Option<CheckpointSequenceNumber> {
             unimplemented!()
         }
     }

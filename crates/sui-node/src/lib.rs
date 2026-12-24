@@ -13,7 +13,9 @@ use anyhow::anyhow;
 use arc_swap::ArcSwap;
 use fastcrypto_zkp::bn254::zk_login::JwkId;
 use fastcrypto_zkp::bn254::zk_login::OIDCProvider;
+use futures::FutureExt;
 use futures::future::BoxFuture;
+use mysten_common::debug_fatal;
 use mysten_common::in_test_configuration;
 use prometheus::Registry;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -42,16 +44,15 @@ use sui_core::execution_cache::build_execution_cache;
 use sui_core::randomness_round_receiver::{RandomnessRoundReceiver, RandomnessRoundReceiverHandle};
 use sui_network::endpoint_manager::{AddressSource, EndpointId};
 use sui_network::validator::server::SUI_TLS_SERVER_NAME;
-use sui_types::full_checkpoint_content::Checkpoint;
+use sui_types::full_checkpoint_content::{Checkpoint, LocallyBuiltCheckpoint};
 use sui_types::node_role::NodeRole;
 
 use sui_core::global_state_hasher::GlobalStateHashMetrics;
 use sui_core::storage::RestReadStore;
-use sui_json_rpc::bridge_api::BridgeReadApi;
-use sui_json_rpc_api::JsonRpcMetrics;
 use sui_network::randomness;
 use sui_rpc_api::ServerVersion;
 use sui_rpc_api::subscription::SubscriptionService;
+use sui_rpc_api::subscription::SubscriptionTip;
 use sui_types::base_types::ConciseableName;
 use sui_types::crypto::RandomnessRound;
 use sui_types::digests::{
@@ -60,7 +61,6 @@ use sui_types::digests::{
 use sui_types::messages_consensus::AuthorityCapabilitiesV2;
 use sui_types::sui_system_state::SuiSystemState;
 use tap::tap::TapFallible;
-use tokio::sync::oneshot;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tower::ServiceBuilder;
@@ -87,7 +87,7 @@ use mysten_service::server_timing::server_timing_middleware;
 use sui_config::node::{DBCheckpointConfig, RunWithRange};
 use sui_config::node::{ForkCrashBehavior, ForkRecoveryConfig};
 use sui_config::transaction_deny_config::TransactionDenyRules;
-use sui_config::{ConsensusConfig, NodeConfig};
+use sui_config::{ConsensusConfig, NodeConfig, RpcConfig};
 use sui_core::authority::authority_per_epoch_store::AuthorityPerEpochStore;
 use sui_core::authority::authority_store_tables::AuthorityPerpetualTables;
 use sui_core::authority::epoch_start_configuration::EpochStartConfigTrait;
@@ -98,7 +98,8 @@ use sui_core::authority_server::{UserSubmissionPath, ValidatorService, Validator
 use sui_core::checkpoints::checkpoint_executor::metrics::CheckpointExecutorMetrics;
 use sui_core::checkpoints::checkpoint_executor::{CheckpointExecutor, StopReason};
 use sui_core::checkpoints::{
-    CheckpointMetrics, CheckpointOutput, CheckpointService, CheckpointStore, LogCheckpointOutput,
+    CheckpointMetrics, CheckpointOutput, CheckpointService, CheckpointStore,
+    LocallyBuiltCheckpointPublisher, LocallyExecutedTransactionPublisher, LogCheckpointOutput,
     SendCheckpointToStateSync, SubmitCheckpointToConsensus,
 };
 use sui_core::consensus_adapter::{ConsensusAdapter, ConsensusAdapterMetrics};
@@ -111,7 +112,6 @@ use sui_core::epoch::consensus_store_pruner::ConsensusStorePruner;
 use sui_core::epoch::epoch_metrics::EpochMetrics;
 use sui_core::epoch::reconfiguration::ReconfigurationInitiator;
 use sui_core::global_state_hasher::GlobalStateHasher;
-use sui_core::jsonrpc_index::IndexStore;
 use sui_core::module_cache_metrics::ResolverMetrics;
 use sui_core::overload_monitor::overload_monitor;
 use sui_core::rpc_store_embed::EmbeddedRpcStore;
@@ -123,14 +123,6 @@ use sui_core::{
     authority::{AuthorityState, AuthorityStore},
     authority_client::NetworkAuthorityClient,
 };
-use sui_json_rpc::JsonRpcServerBuilder;
-use sui_json_rpc::coin_api::CoinReadApi;
-use sui_json_rpc::governance_api::GovernanceReadApi;
-use sui_json_rpc::indexer_api::IndexerApi;
-use sui_json_rpc::move_utils::MoveUtils;
-use sui_json_rpc::read_api::ReadApi;
-use sui_json_rpc::transaction_builder_api::TransactionBuilderApi;
-use sui_json_rpc::transaction_execution_api::TransactionExecutionApi;
 use sui_macros::fail_point;
 use sui_macros::{fail_point_arg, fail_point_async, replay_log};
 use sui_network::api::ValidatorServer;
@@ -138,13 +130,8 @@ use sui_network::discovery;
 use sui_network::endpoint_manager::EndpointManager;
 use sui_network::state_sync;
 use sui_network::validator::server::ServerBuilder;
-use sui_protocol_config::{Chain, ProtocolConfig, ProtocolVersion};
+use sui_protocol_config::{ProtocolConfig, ProtocolVersion};
 use sui_snapshot::uploader::StateSnapshotUploader;
-use sui_storage::{
-    http_key_value_store::HttpKVStore,
-    key_value_store::{FallbackTransactionKVStore, TransactionKeyValueStore},
-    key_value_store_metrics::KeyValueStoreMetrics,
-};
 use sui_types::base_types::{AuthorityName, EpochId};
 use sui_types::committee::Committee;
 use sui_types::crypto::KeypairTraits;
@@ -167,7 +154,7 @@ mod handle;
 pub mod metrics;
 
 pub struct ValidatorComponents {
-    validator_server_handle: Option<SpawnOnce>,
+    validator_server_handle: Option<ValidatorGrpcServer>,
     validator_overload_monitor_handle: Option<JoinHandle<()>>,
     consensus_manager: Arc<ConsensusManager>,
     consensus_store_pruner: ConsensusStorePruner,
@@ -254,12 +241,25 @@ use sui_core::{
 };
 
 const DEFAULT_GRPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+const VALIDATOR_GRPC_SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long after reconfiguration every reference to the previous epoch's store must be gone.
+/// The longest legitimate holder is an RPC handler on a fullnode waiting up to the local
+/// execution timeout (10s) for a transaction to be checkpointed. Simtests use a shorter period
+/// so that the check is exercised even by tests with short epochs.
+fn epoch_store_release_grace_period() -> Duration {
+    if cfg!(msim) {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(60)
+    }
+}
 
 pub struct SuiNode {
     config: NodeConfig,
     validator_components: Mutex<Option<ValidatorComponents>>,
 
-    /// The http servers responsible for serving RPC traffic (gRPC and JSON-RPC)
+    /// The http servers responsible for serving RPC traffic.
     #[allow(unused)]
     http_servers: HttpServers,
 
@@ -313,6 +313,11 @@ pub struct SuiNode {
 
     subscription_service_checkpoint_sender: Option<tokio::sync::broadcast::Sender<Arc<Checkpoint>>>,
 
+    /// Publishes the checkpoints this validator builds to its RPC server's
+    /// subscriptions; present when `rpc.enable-validator-rpc` is set.
+    /// Handed to the checkpoint service of every epoch.
+    locally_built_checkpoint_publisher: Option<LocallyBuiltCheckpointPublisher>,
+
     /// The embedded `sui-rpc-store`, present when the node is a fullnode
     /// with indexing enabled. Held for the node's lifetime so its tip
     /// indexer keeps running (dropping it aborts the indexer). Exposed
@@ -339,6 +344,7 @@ impl SuiNode {
             config,
             registry_service,
             ServerVersion::new("sui-node", "unknown"),
+            None,
         )
         .await
     }
@@ -478,15 +484,31 @@ impl SuiNode {
         }
     }
 
-    pub async fn start_async(
+    /// Returns a boxed future so that node startup is compiled in this crate rather than in every
+    /// binary that starts a node.
+    ///
+    /// RPC servers and the tasks behind them run on `rpc_runtime` when it is given, and on the
+    /// current runtime otherwise.
+    pub fn start_async(
         config: NodeConfig,
         registry_service: RegistryService,
         server_version: ServerVersion,
+        rpc_runtime: Option<tokio::runtime::Handle>,
+    ) -> BoxFuture<'static, Result<Arc<SuiNode>>> {
+        Self::start_async_impl(config, registry_service, server_version, rpc_runtime).boxed()
+    }
+
+    async fn start_async_impl(
+        config: NodeConfig,
+        registry_service: RegistryService,
+        server_version: ServerVersion,
+        rpc_runtime: Option<tokio::runtime::Handle>,
     ) -> Result<Arc<SuiNode>> {
         // Fail fast on config errors before starting any node components.
         if let Some(prober_config) = &config.address_prober {
             prober_config.validate()?;
         }
+        config.consensus_transaction_pool.validate()?;
 
         let mut config = config.clone();
         if config.supported_protocol_versions.is_none() {
@@ -572,13 +594,23 @@ impl SuiNode {
             .enable_db_write_stall
             .unwrap_or(node_role.runs_consensus());
         // The tidehunter objects compactor retains only the latest version per
-        // ObjectID and is mutually exclusive with the object pruner. Enable it
-        // for validators (which always disable the pruner), and also for any
-        // node configured with `num_epochs_to_retain = 0` — that aggressive
-        // setting is what the compactor replaces. The pruner is force-disabled
-        // in `AuthorityStorePruner::new` whenever this is true.
-        let enable_objects_compactor = node_role.is_validator()
-            || config.authority_store_pruning_config.num_epochs_to_retain == 0;
+        // ObjectID and is mutually exclusive with the object pruner, which
+        // `AuthorityStorePruner::new` force-disables whenever it runs.
+        let enable_objects_compactor = AuthorityPerpetualTablesOptions::objects_compactor_enabled(
+            node_role.is_validator(),
+            config.authority_store_pruning_config.num_epochs_to_retain,
+        );
+        let enable_rpc_indexing =
+            node_role.is_fullnode() && config.rpc().is_some_and(|rpc| rpc.enable_indexing());
+        // The compactor drops object versions without regard to the embedded rpc-store, whose
+        // indexes expect every object version they reference to remain readable.
+        anyhow::ensure!(
+            !(enable_objects_compactor && enable_rpc_indexing),
+            "authority-store-pruning-config.num-epochs-to-retain = 0 attaches the tidehunter \
+             objects compactor, which drops non-latest object versions that rpc indexes \
+             (rpc.enable-indexing = true) depend on. Set num-epochs-to-retain > 0 on a full node \
+             that serves rpc indexes, or set rpc.enable-indexing = false."
+        );
         let perpetual_tables_options = AuthorityPerpetualTablesOptions {
             enable_write_stall,
             enable_objects_compactor,
@@ -593,11 +625,15 @@ impl SuiNode {
             .expect("Database read should not fail at init.");
 
         let backpressure_manager =
-            BackpressureManager::new_from_checkpoint_store(&checkpoint_store);
+            BackpressureManager::new_from_checkpoint_store(&checkpoint_store, &prometheus_registry);
 
-        let store =
-            AuthorityStore::open(perpetual_tables, &genesis, &config, &prometheus_registry).await?;
-
+        let store = AuthorityStore::open(
+            perpetual_tables.clone(),
+            &genesis,
+            &config,
+            &prometheus_registry,
+        )
+        .await?;
         let cur_epoch = store.get_recovery_epoch_at_restart()?;
         let committee = committee_store
             .get_committee(&cur_epoch)?
@@ -659,6 +695,7 @@ impl SuiNode {
             cache_metrics,
             signature_verifier_metrics,
             &config.expensive_safety_check_config,
+            &config,
             (chain_id, chain),
             highest_executed_checkpoint,
             previous_epoch_last_checkpoint,
@@ -720,19 +757,12 @@ impl SuiNode {
             checkpoint_store.clone(),
         );
 
-        let index_store = if node_role.is_fullnode() && config.enable_index_processing {
-            info!("creating jsonrpc index store");
-            Some(Arc::new(IndexStore::new(
-                config.db_path().join("indexes"),
-                &prometheus_registry,
-                epoch_store
-                    .protocol_config()
-                    .max_move_identifier_len_as_option(),
-                config.remove_deprecated_tables,
-            )))
-        } else {
-            None
-        };
+        if node_role.is_fullnode() {
+            // Fullnodes upgraded from a version that still ran the legacy
+            // index backends may have their now-dead on-disk directories
+            // lying around; remove them so they stop wasting disk.
+            remove_legacy_index_stores(&config.db_path());
+        }
 
         let chain_identifier = epoch_store.get_chain_identifier();
 
@@ -741,33 +771,28 @@ impl SuiNode {
         // column families (indexed independently of the authority store) and
         // serves the index read paths from the embedded store. Raw chain data
         // is still served from the perpetual store.
-        let mut embedded_rpc_store =
-            if node_role.is_fullnode() && config.rpc().is_some_and(|rpc| rpc.enable_indexing()) {
-                info!("creating embedded rpc-store");
-                // The embedded `sui-rpc-store` replaced the legacy `rpc-index`
-                // backend; remove its now-dead on-disk directory if a prior
-                // version left one behind.
-                remove_legacy_rpc_index_store(&config.db_path());
-                // The tip indexer pulls checkpoints from the node's local
-                // checkpoint / perpetual stores via a dedicated read handle.
-                let ingestion_source = RocksDbStore::new(
-                    cache_traits.clone(),
-                    committee_store.clone(),
-                    checkpoint_store.clone(),
-                );
-                let embedded_rpc_store = EmbeddedRpcStore::bootstrap(
-                    &config,
-                    &store,
-                    &checkpoint_store,
-                    ingestion_source,
-                    chain_identifier,
-                    &prometheus_registry,
-                )
-                .await?;
-                Some(embedded_rpc_store)
-            } else {
-                None
-            };
+        let mut embedded_rpc_store = if enable_rpc_indexing {
+            info!("creating embedded rpc-store");
+            // The tip indexer pulls checkpoints from the node's local
+            // checkpoint / perpetual stores via a dedicated read handle.
+            let ingestion_source = RocksDbStore::new(
+                cache_traits.clone(),
+                committee_store.clone(),
+                checkpoint_store.clone(),
+            );
+            let embedded_rpc_store = EmbeddedRpcStore::bootstrap(
+                &config,
+                &store,
+                &checkpoint_store,
+                ingestion_source,
+                chain_identifier,
+                &prometheus_registry,
+            )
+            .await?;
+            Some(embedded_rpc_store)
+        } else {
+            None
+        };
 
         info!("creating archive reader");
         // Create network
@@ -851,11 +876,9 @@ impl SuiNode {
             cache_traits.clone(),
             epoch_store.clone(),
             committee_store.clone(),
-            index_store.clone(),
             embedded_rpc_store.as_ref().map(|embedded| embedded.store()),
             checkpoint_store.clone(),
             &prometheus_registry,
-            genesis.objects(),
             &db_checkpoint_config,
             config.clone(),
             chain_identifier,
@@ -902,17 +925,34 @@ impl SuiNode {
             None
         };
 
-        let (http_servers, subscription_service_checkpoint_sender) = build_http_servers(
-            state.clone(),
-            state_sync_store,
-            &transaction_orchestrator.clone(),
-            &config,
-            &prometheus_registry,
-            server_version,
-            node_role,
-            embedded_rpc_store.as_ref(),
-        )
-        .await?;
+        let (http_servers, subscription_service_checkpoint_sender, locally_built_checkpoint_sender) =
+            build_http_servers(
+                state.clone(),
+                state_sync_store,
+                &perpetual_tables,
+                &transaction_orchestrator.clone(),
+                &config,
+                &prometheus_registry,
+                server_version,
+                node_role,
+                embedded_rpc_store.as_ref(),
+                rpc_runtime.as_ref(),
+            )
+            .await?;
+        let locally_built_checkpoint_publisher = match locally_built_checkpoint_sender {
+            Some(sender) => {
+                let highest_executed_checkpoint =
+                    checkpoint_store.get_highest_executed_checkpoint_seq_number()?;
+                Some(on_rpc_runtime(rpc_runtime.as_ref(), || {
+                    LocallyBuiltCheckpointPublisher::spawn(
+                        state.clone(),
+                        highest_executed_checkpoint,
+                        sender,
+                    )
+                }))
+            }
+            None => None,
+        };
 
         // Start the embedded rpc-store's tip indexer. It follows the tip
         // via the checkpoint executor's broadcast stream and backfills
@@ -954,7 +994,7 @@ impl SuiNode {
             .set(config.supported_protocol_versions.unwrap().max.as_u64() as i64);
 
         let consensus_adapter_metrics = OnceLock::new();
-        let transaction_pool_context = config.consensus_transaction_pool.as_ref().map(|_| {
+        let transaction_pool_context = config.consensus_transaction_pool.enabled.then(|| {
             Arc::new(TransactionPoolContext::new(
                 Arc::new(AdmissionQueueMetrics::new(
                     &registry_service.default_registry(),
@@ -964,6 +1004,7 @@ impl SuiNode {
                         ConsensusAdapterMetrics::new(&registry_service.default_registry())
                     })
                     .clone(),
+                state.get_cache_writer().clone(),
             ))
         });
         let node_role = epoch_store.node_role();
@@ -990,6 +1031,7 @@ impl SuiNode {
                 checkpoint_metrics.clone(),
                 node_role,
                 randomness_receiver_handle.clone(),
+                locally_built_checkpoint_publisher.clone(),
             )
             .await?;
 
@@ -1082,6 +1124,7 @@ impl SuiNode {
 
             auth_agg,
             subscription_service_checkpoint_sender,
+            locally_built_checkpoint_publisher,
             embedded_rpc_store,
         };
 
@@ -1259,8 +1302,10 @@ impl SuiNode {
         let (discovery, discovery_server, endpoint_manager) = discovery_builder.build();
         let discovery_sender = discovery.sender();
 
+        let mut state_sync_config = config.p2p_config.state_sync.clone().unwrap_or_default();
+        state_sync_config.set_default_checkpoint_content_hedge_delay(config.intended_node_role());
         let (state_sync, state_sync_router) = state_sync::Builder::new()
-            .config(config.p2p_config.state_sync.clone().unwrap_or_default())
+            .config(state_sync_config)
             .store(state_sync_store)
             .archive_config(config.archive_reader_config())
             .discovery_sender(discovery_sender)
@@ -1422,6 +1467,7 @@ impl SuiNode {
         checkpoint_metrics: Arc<CheckpointMetrics>,
         node_role: NodeRole,
         randomness_receiver_handle: Arc<RandomnessRoundReceiverHandle>,
+        locally_built_checkpoint_publisher: Option<LocallyBuiltCheckpointPublisher>,
     ) -> Result<ValidatorComponents> {
         let mut config_clone = config.clone();
         let consensus_config = config_clone
@@ -1519,6 +1565,7 @@ impl SuiNode {
             admission_queue,
             transaction_pool_context,
             node_role,
+            locally_built_checkpoint_publisher,
         )
         .await
     }
@@ -1554,6 +1601,7 @@ impl SuiNode {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_epoch_specific_validator_components(
         config: &NodeConfig,
         state: Arc<AuthorityState>,
@@ -1567,7 +1615,7 @@ impl SuiNode {
         consensus_store_pruner: ConsensusStorePruner,
         state_hasher: Weak<GlobalStateHasher>,
         backpressure_manager: Arc<BackpressureManager>,
-        validator_server_handle: Option<SpawnOnce>,
+        validator_server_handle: Option<ValidatorGrpcServer>,
         validator_overload_monitor_handle: Option<JoinHandle<()>>,
         checkpoint_metrics: Arc<CheckpointMetrics>,
         sui_node_metrics: Arc<SuiNodeMetrics>,
@@ -1575,6 +1623,7 @@ impl SuiNode {
         admission_queue: Option<AdmissionQueueContext>,
         transaction_pool_context: Option<Arc<TransactionPoolContext>>,
         node_role: NodeRole,
+        locally_built_checkpoint_publisher: Option<LocallyBuiltCheckpointPublisher>,
     ) -> Result<ValidatorComponents> {
         let checkpoint_service = Self::build_checkpoint_service(
             config,
@@ -1586,7 +1635,27 @@ impl SuiNode {
             state_hasher,
             checkpoint_metrics.clone(),
             node_role,
+            locally_built_checkpoint_publisher,
         );
+
+        // The checkpoint executor waits for checkpoints built before a restart to be rebuilt,
+        // and rebuilding them requires the consensus handler to reprocess commits. Backpressure
+        // is suppressed from the start of each epoch until the rebuild completes.
+        backpressure_manager.set_checkpoint_rebuild_pending(true);
+        {
+            let checkpoint_service = checkpoint_service.clone();
+            let backpressure_manager = backpressure_manager.clone();
+            let epoch_store = epoch_store.clone();
+            spawn_monitored_task!(async move {
+                epoch_store
+                    .within_alive_epoch(async move {
+                        checkpoint_service.wait_for_rebuilt_checkpoints().await;
+                        backpressure_manager.set_checkpoint_rebuild_pending(false);
+                    })
+                    .await
+                    .ok();
+            });
+        }
 
         // Clear the VSS public key from the previous epoch so any randomness round
         // signatures buffer in the channel until the new DKG completes.
@@ -1640,6 +1709,10 @@ impl SuiNode {
 
         info!("Starting consensus manager asynchronously");
 
+        // Subscribe before starting consensus so that the replay waiter cannot miss the
+        // one-shot consumer monitor broadcast if consensus starts immediately.
+        let replay_waiter = consensus_manager.replay_waiter();
+
         // Spawn consensus startup asynchronously to avoid blocking other components
         tokio::spawn({
             let config = config.clone();
@@ -1663,8 +1736,6 @@ impl SuiNode {
                     .await;
             }
         });
-        let replay_waiter = consensus_manager.replay_waiter();
-
         info!("Spawning checkpoint service");
         let replay_waiter = if std::env::var("DISABLE_REPLAY_WAITER").is_ok() {
             None
@@ -1712,6 +1783,7 @@ impl SuiNode {
         state_hasher: Weak<GlobalStateHasher>,
         checkpoint_metrics: Arc<CheckpointMetrics>,
         node_role: NodeRole,
+        locally_built_checkpoint_publisher: Option<LocallyBuiltCheckpointPublisher>,
     ) -> Arc<CheckpointService> {
         let checkpoint_output: Box<dyn CheckpointOutput> = if node_role.is_validator() {
             Box::new(SubmitCheckpointToConsensus::new(
@@ -1722,6 +1794,10 @@ impl SuiNode {
             ))
         } else {
             Box::new(LogCheckpointOutput::new(checkpoint_metrics.clone()))
+        };
+        let checkpoint_output = match locally_built_checkpoint_publisher {
+            Some(publisher) => publisher.wrap_output(checkpoint_output),
+            None => checkpoint_output,
         };
 
         let certified_checkpoint_output = SendCheckpointToStateSync::new(state_sync_handle);
@@ -1767,7 +1843,7 @@ impl SuiNode {
         prometheus_registry: &Registry,
         inflight_slot_freed_notify: Arc<tokio::sync::Notify>,
         transaction_pool_context: Option<Arc<TransactionPoolContext>>,
-    ) -> Result<(SpawnOnce, Option<AdmissionQueueContext>)> {
+    ) -> Result<(ValidatorGrpcServer, Option<AdmissionQueueContext>)> {
         let overload_config = &config.authority_overload_config;
         let admission_queue =
             if transaction_pool_context.is_none() && overload_config.admission_queue_enabled {
@@ -1815,22 +1891,15 @@ impl SuiNode {
 
         let network_address = config.network_address().clone();
 
-        let (ready_tx, ready_rx) = oneshot::channel();
-
-        let spawn_once = SpawnOnce::new(ready_rx, async move {
+        let server = ValidatorGrpcServer::new(async move {
             let server = server_builder
                 .bind(&network_address, Some(tls_config))
                 .await
                 .unwrap_or_else(|err| panic!("Failed to bind to {network_address}: {err}"));
-            let local_addr = server.local_addr();
-            info!("Listening to traffic on {local_addr}");
-            ready_tx.send(()).unwrap();
-            if let Err(err) = server.serve().await {
-                info!("Server stopped: {err}");
-            }
-            info!("Server stopped");
+            info!("Listening to traffic on {}", server.local_addr());
+            server.into_handle()
         });
-        Ok((spawn_once, admission_queue))
+        Ok((server, admission_queue))
     }
 
     pub fn state(&self) -> Arc<AuthorityState> {
@@ -1961,6 +2030,7 @@ impl SuiNode {
                 self.config.checkpoint_executor_config.clone(),
                 checkpoint_executor_metrics.clone(),
                 self.subscription_service_checkpoint_sender.clone(),
+                self.locally_built_checkpoint_publisher.clone(),
             );
 
             let run_with_range = self.config.run_with_range;
@@ -2063,6 +2133,10 @@ impl SuiNode {
             }
 
             let stop_condition = checkpoint_executor.run_epoch(run_with_range).await;
+
+            if stop_condition == StopReason::RuntimeShutdown {
+                return Ok(());
+            }
 
             if stop_condition == StopReason::RunWithRangeCondition {
                 SuiNode::shutdown(&self).await;
@@ -2177,6 +2251,18 @@ impl SuiNode {
                 consensus_manager.shutdown().await;
                 info!("Consensus has shut down.");
 
+                // A node that left the committee must stop serving validator RPCs. The server
+                // owns per-epoch state (e.g. the admission queue), so leaving it running would
+                // also keep the previous epoch's store alive for the rest of the process.
+                let validator_server_handle = match validator_server_handle {
+                    Some(server) if !new_role.is_validator() => {
+                        info!("Node is no longer a validator, shutting down validator gRPC server");
+                        server.shutdown().await;
+                        None
+                    }
+                    other => other,
+                };
+
                 if let Some(handle) = &self.address_prober {
                     handle.leave_committee();
                 }
@@ -2220,6 +2306,7 @@ impl SuiNode {
                         admission_queue,
                         transaction_pool_context.clone(),
                         new_role,
+                        self.locally_built_checkpoint_publisher.clone(),
                     )
                     .await?;
                     self.update_address_prober_epoch(
@@ -2231,6 +2318,8 @@ impl SuiNode {
                     info!(
                         "This node has new role {new_role} and no longer runs consensus after reconfiguration"
                     );
+                    self.backpressure_manager
+                        .set_checkpoint_rebuild_pending(false);
                     None
                 }
             } else {
@@ -2266,6 +2355,7 @@ impl SuiNode {
                         self.checkpoint_metrics.clone(),
                         new_role,
                         self.randomness_receiver_handle.clone(),
+                        self.locally_built_checkpoint_publisher.clone(),
                     )
                     .await?;
 
@@ -2294,10 +2384,6 @@ impl SuiNode {
             };
             *validator_components_lock_guard = new_validator_components;
 
-            // Force releasing current epoch store DB handle, because the
-            // Arc<AuthorityPerEpochStore> may linger.
-            cur_epoch_store.release_db_handles();
-
             if cfg!(msim)
                 && !matches!(
                     self.config
@@ -2314,7 +2400,14 @@ impl SuiNode {
                     .await?;
             }
 
+            let prev_epoch = epoch_store.epoch();
+            let prev_epoch_store = Arc::downgrade(&epoch_store);
+            drop(cur_epoch_store);
             epoch_store = new_epoch_store;
+            spawn_monitored_task!(Self::check_epoch_store_released(
+                prev_epoch_store,
+                prev_epoch
+            ));
             info!("Reconfiguration finished");
         }
     }
@@ -2333,6 +2426,26 @@ impl SuiNode {
             return Err(error.into());
         }
         Ok(())
+    }
+
+    /// Verifies that nothing holds on to the previous epoch's `AuthorityPerEpochStore` once
+    /// reconfiguration is complete. A lingering reference keeps that epoch's DB handles and
+    /// caches alive for the rest of the process lifetime.
+    async fn check_epoch_store_released(
+        prev_epoch_store: Weak<AuthorityPerEpochStore>,
+        prev_epoch: EpochId,
+    ) {
+        let grace_period = epoch_store_release_grace_period();
+        tokio::time::sleep(grace_period).await;
+        let strong_count = prev_epoch_store.strong_count();
+        if strong_count > 0 {
+            debug_fatal!(
+                "AuthorityPerEpochStore for epoch {prev_epoch} still has {strong_count} strong \
+                 references {grace_period:?} after reconfiguration"
+            );
+        } else {
+            info!(prev_epoch, "Previous epoch store released");
+        }
     }
 
     async fn shutdown(&self) {
@@ -2820,30 +2933,44 @@ impl SuiNode {
     }
 }
 
-enum SpawnOnce {
-    // Mutex is only needed to make SpawnOnce Send
-    Unstarted(oneshot::Receiver<()>, Mutex<BoxFuture<'static, ()>>),
-    #[allow(unused)]
-    Started(JoinHandle<()>),
+/// The validator gRPC server. Binding is deferred until `start()` so that the rest of the node
+/// can finish initializing first; once started, the server runs until `shutdown()` is called.
+enum ValidatorGrpcServer {
+    // Mutex is only needed to make the future Send
+    Unstarted(Mutex<BoxFuture<'static, sui_http::ServerHandle>>),
+    Started(sui_http::ServerHandle),
 }
 
-impl SpawnOnce {
-    pub fn new(
-        ready_rx: oneshot::Receiver<()>,
-        future: impl Future<Output = ()> + Send + 'static,
-    ) -> Self {
-        Self::Unstarted(ready_rx, Mutex::new(Box::pin(future)))
+impl ValidatorGrpcServer {
+    pub fn new(bind: impl Future<Output = sui_http::ServerHandle> + Send + 'static) -> Self {
+        Self::Unstarted(Mutex::new(Box::pin(bind)))
     }
 
     pub async fn start(self) -> Self {
         match self {
-            Self::Unstarted(ready_rx, future) => {
-                let future = future.into_inner();
-                let handle = tokio::spawn(future);
-                ready_rx.await.unwrap();
-                Self::Started(handle)
-            }
+            Self::Unstarted(bind) => Self::Started(bind.into_inner().await),
             Self::Started(_) => self,
+        }
+    }
+
+    /// Stops accepting requests and waits for in-flight ones to drain. The serving task is
+    /// owned by sui_http, so merely dropping this value leaves the server running.
+    pub async fn shutdown(self) {
+        if let Self::Started(handle) = self {
+            handle.trigger_shutdown();
+            match tokio::time::timeout(
+                VALIDATOR_GRPC_SERVER_SHUTDOWN_TIMEOUT,
+                handle.wait_for_shutdown(),
+            )
+            .await
+            {
+                Ok(()) => info!("Validator gRPC server stopped"),
+                // Shutdown was triggered, so the server still winds down in the background.
+                Err(e) => warn!(
+                    error = ?e,
+                    "Validator gRPC server did not stop within {VALIDATOR_GRPC_SERVER_SHUTDOWN_TIMEOUT:?}"
+                ),
+            }
         }
     }
 }
@@ -2887,191 +3014,83 @@ fn update_peer_addresses(
     }
 }
 
-fn build_kv_store(
-    state: &Arc<AuthorityState>,
-    config: &NodeConfig,
-    registry: &Registry,
-) -> Result<Arc<TransactionKeyValueStore>> {
-    let metrics = KeyValueStoreMetrics::new(registry);
-    let db_store = TransactionKeyValueStore::new("rocksdb", metrics.clone(), state.clone());
+/// On-disk directories of index backends that no longer exist: `rpc-index`
+/// was the `RpcIndexStore` that the embedded `sui-rpc-store` replaced, and
+/// `indexes` was the `IndexStore` behind the removed JSON-RPC service.
+const LEGACY_INDEX_STORE_DIRS: [&str; 2] = ["rpc-index", "indexes"];
 
-    let base_url = &config.transaction_kv_store_read_config.base_url;
-
-    if base_url.is_empty() {
-        info!("no http kv store url provided, using local db only");
-        return Ok(Arc::new(db_store));
-    }
-
-    let base_url: url::Url = base_url.parse().tap_err(|e| {
-        error!(
-            "failed to parse config.transaction_kv_store_config.base_url ({:?}) as url: {}",
-            base_url, e
-        )
-    })?;
-
-    let network_str = match state.get_chain_identifier().chain() {
-        Chain::Mainnet => "/mainnet",
-        _ => {
-            info!("using local db only for kv store");
-            return Ok(Arc::new(db_store));
-        }
-    };
-
-    let base_url = base_url.join(network_str)?.to_string();
-    let http_store = HttpKVStore::new_kv(
-        &base_url,
-        config.transaction_kv_store_read_config.cache_size,
-        metrics.clone(),
-    )?;
-    info!("using local key-value store with fallback to http key-value store");
-    Ok(Arc::new(FallbackTransactionKVStore::new_kv(
-        db_store,
-        http_store,
-        metrics,
-        "json_rpc_fallback",
-    )))
-}
-
-async fn build_json_rpc_router(
-    state: &Arc<AuthorityState>,
-    transaction_orchestrator: &Option<Arc<TransactionOrchestrator<NetworkAuthorityClient>>>,
-    config: &NodeConfig,
-    prometheus_registry: &Registry,
-) -> Result<axum::Router> {
-    let traffic_controller = state.traffic_controller.clone();
-    let mut server = JsonRpcServerBuilder::new(
-        env!("CARGO_PKG_VERSION"),
-        prometheus_registry,
-        traffic_controller,
-        config.policy_config.clone(),
-    );
-
-    let kv_store = build_kv_store(state, config, prometheus_registry)?;
-
-    let metrics = Arc::new(JsonRpcMetrics::new(prometheus_registry));
-    server.register_module(ReadApi::new(
-        state.clone(),
-        kv_store.clone(),
-        metrics.clone(),
-    ))?;
-    server.register_module(CoinReadApi::new(
-        state.clone(),
-        kv_store.clone(),
-        metrics.clone(),
-    ))?;
-
-    // if run_with_range is enabled we want to prevent any transactions
-    // run_with_range = None is normal operating conditions
-    if config.run_with_range.is_none() {
-        server.register_module(TransactionBuilderApi::new(state.clone()))?;
-    }
-    server.register_module(GovernanceReadApi::new(state.clone(), metrics.clone()))?;
-    server.register_module(BridgeReadApi::new(state.clone(), metrics.clone()))?;
-
-    if let Some(transaction_orchestrator) = transaction_orchestrator {
-        server.register_module(TransactionExecutionApi::new(
-            state.clone(),
-            transaction_orchestrator.clone(),
-            metrics.clone(),
-        ))?;
-    }
-
-    let name_service_config = if let (
-        Some(package_address),
-        Some(registry_id),
-        Some(reverse_registry_id),
-    ) = (
-        config.name_service_package_address,
-        config.name_service_registry_id,
-        config.name_service_reverse_registry_id,
-    ) {
-        sui_name_service::NameServiceConfig::new(package_address, registry_id, reverse_registry_id)
-    } else {
-        match state.get_chain_identifier().chain() {
-            Chain::Mainnet => sui_name_service::NameServiceConfig::mainnet(),
-            Chain::Testnet => sui_name_service::NameServiceConfig::testnet(),
-            Chain::Unknown => sui_name_service::NameServiceConfig::default(),
-        }
-    };
-
-    server.register_module(IndexerApi::new(
-        state.clone(),
-        ReadApi::new(state.clone(), kv_store.clone(), metrics.clone()),
-        kv_store,
-        name_service_config,
-        metrics,
-        config.indexer_max_subscriptions,
-    ))?;
-    server.register_module(MoveUtils::new(state.clone()))?;
-
-    let server_type = config.jsonrpc_server_type();
-
-    Ok(server.to_router(server_type).await?)
-}
-
-/// Remove the on-disk directory of the legacy `rpc-index` backend.
+/// Remove the on-disk directories of the legacy index backends.
 ///
-/// The embedded `sui-rpc-store` replaced the `RpcIndexStore` backend, which
-/// wrote to `<db_path>/rpc-index`; that data is now dead. Remove it on startup
-/// so a node upgraded from an older version does not leave it lingering and
-/// wasting disk. Best-effort: a node that never ran the legacy backend has
-/// nothing to remove, and a failure to remove stale data must not block
-/// startup.
-fn remove_legacy_rpc_index_store(db_path: &Path) {
-    let legacy_dir = db_path.join("rpc-index");
-    match std::fs::remove_dir_all(&legacy_dir) {
-        Ok(()) => info!(
-            "removed legacy rpc-index directory {}",
-            legacy_dir.display()
-        ),
-        // The common case: the node never ran the legacy backend, or it was
-        // already cleaned up on a prior startup.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => warn!(
-            "failed to remove legacy rpc-index directory {}: {e:?}",
-            legacy_dir.display()
-        ),
+/// Their data is dead, so remove it on startup so a node upgraded from an
+/// older version does not leave it lingering and wasting disk. Best-effort: a
+/// node that never ran a legacy backend has nothing to remove, and a failure
+/// to remove stale data must not block startup.
+fn remove_legacy_index_stores(db_path: &Path) {
+    for dir in LEGACY_INDEX_STORE_DIRS {
+        let legacy_dir = db_path.join(dir);
+        match std::fs::remove_dir_all(&legacy_dir) {
+            Ok(()) => info!("removed legacy {dir} directory {}", legacy_dir.display()),
+            // The common case: the node never ran the legacy backend, or it
+            // was already cleaned up on a prior startup.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(
+                "failed to remove legacy {dir} directory {}: {e:?}",
+                legacy_dir.display()
+            ),
+        }
     }
 }
 
 async fn build_http_servers(
     state: Arc<AuthorityState>,
     store: RocksDbStore,
+    perpetual_tables: &AuthorityPerpetualTables,
     transaction_orchestrator: &Option<Arc<TransactionOrchestrator<NetworkAuthorityClient>>>,
     config: &NodeConfig,
     prometheus_registry: &Registry,
     server_version: ServerVersion,
     node_role: NodeRole,
     embedded_rpc_store: Option<&EmbeddedRpcStore>,
+    rpc_runtime: Option<&tokio::runtime::Handle>,
 ) -> Result<(
     HttpServers,
     Option<tokio::sync::broadcast::Sender<Arc<Checkpoint>>>,
+    Option<tokio::sync::broadcast::Sender<Arc<LocallyBuiltCheckpoint>>>,
 )> {
-    // Validators do not expose these APIs
     if !node_role.is_fullnode() {
-        return Ok((HttpServers::default(), None));
+        // Validators only serve RPC when they opt in.
+        let Some(rpc_config) = config.rpc().filter(|rpc| rpc.enable_validator_rpc()) else {
+            return Ok((HttpServers::default(), None, None));
+        };
+        rpc_config.validate()?;
+        let (rpc_router, locally_built_checkpoint_sender) = build_validator_rpc_router(
+            state,
+            store,
+            perpetual_tables,
+            config,
+            prometheus_registry,
+            server_version,
+            rpc_runtime,
+        )
+        .await?;
+        return Ok((
+            on_rpc_runtime(rpc_runtime, || {
+                serve_rpc_router(config, rpc_config.http_address, rpc_router)
+            })?,
+            None,
+            Some(locally_built_checkpoint_sender),
+        ));
+    }
+
+    if let Some(rpc_config) = config.rpc() {
+        anyhow::ensure!(
+            !rpc_config.enable_validator_rpc(),
+            "rpc.enable-validator-rpc is only valid on validators"
+        );
+        rpc_config.validate()?;
     }
 
     info!("starting rpc service with config: {:?}", config.rpc);
-
-    let mut router = axum::Router::new();
-
-    // The JSON-RPC service can be disabled independently of the gRPC/REST
-    // service and of JSON-RPC indexing, so that a node can keep indexing
-    // without exposing the JSON-RPC endpoints.
-    if config.json_rpc_enabled() {
-        router = router.merge(
-            build_json_rpc_router(
-                &state,
-                transaction_orchestrator,
-                config,
-                prometheus_registry,
-            )
-            .await?,
-        );
-    } else {
-        info!("json-rpc service is disabled");
-    }
 
     // When the embedded rpc-store is active, gate checkpoint delivery on the
     // index so a client that waits for a checkpoint can immediately read its
@@ -3085,15 +3104,25 @@ async fn build_http_servers(
         .rpc
         .as_ref()
         .and_then(|rpc| rpc.subscription_max_subscribers);
-    let subscription_shards = config.rpc.as_ref().and_then(|rpc| rpc.subscription_shards);
+    let subscription_shards = config.rpc().map_or_else(
+        || RpcConfig::default().subscription_shards(),
+        RpcConfig::subscription_shards,
+    );
+    let initial_subscription_tip = state
+        .get_checkpoint_store()
+        .get_highest_executed_checkpoint()?
+        .map(|checkpoint| SubscriptionTip::from_summary(checkpoint.data()));
     let (subscription_service_checkpoint_sender, subscription_service_handle) =
-        SubscriptionService::build(
-            prometheus_registry,
-            indexed_checkpoint,
-            subscription_watermark_interval,
-            subscription_max_subscribers,
-            subscription_shards,
-        );
+        on_rpc_runtime(rpc_runtime, || {
+            SubscriptionService::build(
+                prometheus_registry,
+                indexed_checkpoint,
+                subscription_watermark_interval,
+                subscription_max_subscribers,
+                Some(subscription_shards),
+                initial_subscription_tip,
+            )
+        });
     let rpc_router = {
         // Serve the index read paths from the embedded rpc-store when it
         // is enabled. Raw chain data comes from the perpetual / checkpoint
@@ -3110,7 +3139,6 @@ async fn build_http_servers(
         rpc_service.with_server_version(server_version);
 
         if let Some(config) = config.rpc.clone() {
-            config.validate()?;
             rpc_service.with_config(config);
         }
 
@@ -3131,42 +3159,41 @@ async fn build_http_servers(
         rpc_service.into_router().await
     };
 
-    let layers = ServiceBuilder::new()
-        .map_request(|mut request: axum::http::Request<_>| {
-            if let Some(connect_info) = request.extensions().get::<sui_http::ConnectInfo>() {
-                let axum_connect_info = axum::extract::ConnectInfo(connect_info.remote_addr);
-                request.extensions_mut().insert(axum_connect_info);
-            }
-            request
-        })
-        .layer(axum::middleware::from_fn(server_timing_middleware))
-        // Setup a permissive CORS policy
-        .layer(
-            tower_http::cors::CorsLayer::new()
-                .allow_methods([http::Method::GET, http::Method::POST])
-                .allow_origin(tower_http::cors::Any)
-                .allow_headers(tower_http::cors::Any)
-                .expose_headers(tower_http::cors::Any),
+    let http_address = config.fullnode_http_address();
+    if let Some(json_rpc_address) = config.json_rpc_address {
+        warn!(
+            %json_rpc_address,
+            "json-rpc-address is deprecated and will be removed; set rpc.http-address instead, \
+             which takes precedence"
         );
+    }
 
-    router = router.merge(rpc_router).layer(layers);
+    Ok((
+        on_rpc_runtime(rpc_runtime, || {
+            serve_rpc_router(config, Some(http_address), rpc_router)
+        })?,
+        Some(subscription_service_checkpoint_sender),
+        None,
+    ))
+}
 
-    // On top of sui-http's hardened defaults (bounded concurrent streams;
-    // transport keepalives stay disabled by default), bound connection
-    // lifetime: GOAWAY at the configured age and force-close after the grace
-    // period. The hard close is the only server-side mechanism that reclaims
-    // streams wedged behind HTTP/2 flow-control windows that a stalled peer
-    // never reopens, and connection age also bounds how long a vanished peer
-    // can pin connection state, which keepalives would otherwise detect.
-    let server_config = {
-        let rpc_config = config.rpc().cloned().unwrap_or_default();
-        let mut server_config = sui_http::Config::default()
-            .max_connection_age_grace(rpc_config.max_connection_age_grace());
-        if let Some(age) = rpc_config.max_connection_age() {
-            server_config = server_config.max_connection_age(age);
-        }
-        server_config
-    };
+/// Runs `spawn` with `rpc_runtime`, when given, as the current runtime, so that the RPC tasks it
+/// spawns run there. `spawn` is synchronous because a runtime context cannot be held across an
+/// await point.
+fn on_rpc_runtime<T>(rpc_runtime: Option<&tokio::runtime::Handle>, spawn: impl FnOnce() -> T) -> T {
+    let _rpc_runtime_context = rpc_runtime.map(tokio::runtime::Handle::enter);
+    spawn()
+}
+
+/// Serves `rpc_router` over plain HTTP on `http_address` when it is given, and
+/// over TLS on `rpc.https-address` when `rpc.tls` is set.
+fn serve_rpc_router(
+    config: &NodeConfig,
+    http_address: Option<std::net::SocketAddr>,
+    rpc_router: axum::Router,
+) -> Result<HttpServers> {
+    let router = with_rpc_http_layers(rpc_router);
+    let server_config = rpc_server_config(config);
 
     let https = if let Some((tls_config, https_address)) = config
         .rpc()
@@ -3190,24 +3217,116 @@ async fn build_http_servers(
         None
     };
 
-    let http = sui_http::Builder::new()
-        .config(server_config)
-        .serve(&config.json_rpc_address, router)
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let http = http_address
+        .map(|http_address| -> Result<_> {
+            let http = sui_http::Builder::new()
+                .config(server_config)
+                .serve(http_address, router)
+                .map_err(|e| anyhow::anyhow!(e))?;
 
-    info!(
-        http_address =? http.local_addr(),
-        "HTTP rpc server listening on {}",
-        http.local_addr()
-    );
+            info!(
+                http_address =? http.local_addr(),
+                "HTTP rpc server listening on {}",
+                http.local_addr()
+            );
 
-    Ok((
-        HttpServers {
-            http: Some(http),
-            https,
-        },
-        Some(subscription_service_checkpoint_sender),
-    ))
+            Ok(http)
+        })
+        .transpose()?;
+
+    Ok(HttpServers { http, https })
+}
+
+/// Builds the RPC router a validator serves, which streams each checkpoint as
+/// soon as the validator builds it and each transaction and its events as soon
+/// as the validator executes it; see `RpcConfig::enable_validator_rpc` for
+/// what it serves. Returns the router and the sender that feeds it locally
+/// built checkpoints.
+async fn build_validator_rpc_router(
+    state: Arc<AuthorityState>,
+    store: RocksDbStore,
+    perpetual_tables: &AuthorityPerpetualTables,
+    config: &NodeConfig,
+    prometheus_registry: &Registry,
+    server_version: ServerVersion,
+    rpc_runtime: Option<&tokio::runtime::Handle>,
+) -> Result<(
+    axum::Router,
+    tokio::sync::broadcast::Sender<Arc<LocallyBuiltCheckpoint>>,
+)> {
+    let rpc_config = config.rpc().cloned().unwrap_or_default();
+    info!("starting validator rpc service with config: {rpc_config:?}");
+
+    let initial_subscription_tip = state
+        .get_checkpoint_store()
+        .get_highest_executed_checkpoint()?
+        .map(|checkpoint| SubscriptionTip::from_summary(checkpoint.data()));
+    let highest_committed_checkpoint = perpetual_tables.get_highest_committed_checkpoint()?;
+    let (channels, subscription_service_handle) = on_rpc_runtime(rpc_runtime, || {
+        SubscriptionService::build_for_locally_built_checkpoints(
+            prometheus_registry,
+            rpc_config.subscription_watermark_interval,
+            rpc_config.subscription_max_subscribers,
+            Some(rpc_config.subscription_shards()),
+            initial_subscription_tip,
+            highest_committed_checkpoint,
+        )
+    });
+    state.set_locally_executed_transaction_publisher(LocallyExecutedTransactionPublisher::new(
+        channels.executed_tx_sender,
+        channels.active_tx_and_event_subscribers,
+        channels.next_untouched_checkpoint,
+        channels.drained_seq,
+        prometheus_registry,
+    ));
+
+    let mut rpc_service = sui_rpc_api::RpcService::new(Arc::new(RestReadStore::new(state, store)));
+    rpc_service.with_server_version(server_version);
+    rpc_service.with_config(rpc_config);
+    rpc_service.with_metrics(prometheus_registry);
+    rpc_service.with_subscription_service(subscription_service_handle);
+    rpc_service.with_validator_role();
+
+    Ok((rpc_service.into_router().await, channels.checkpoint_sender))
+}
+
+fn with_rpc_http_layers(router: axum::Router) -> axum::Router {
+    let layers = ServiceBuilder::new()
+        .map_request(|mut request: axum::http::Request<_>| {
+            if let Some(connect_info) = request.extensions().get::<sui_http::ConnectInfo>() {
+                let axum_connect_info = axum::extract::ConnectInfo(connect_info.remote_addr);
+                request.extensions_mut().insert(axum_connect_info);
+            }
+            request
+        })
+        .layer(axum::middleware::from_fn(server_timing_middleware))
+        // Setup a permissive CORS policy
+        .layer(
+            tower_http::cors::CorsLayer::new()
+                .allow_methods([http::Method::GET, http::Method::POST])
+                .allow_origin(tower_http::cors::Any)
+                .allow_headers(tower_http::cors::Any)
+                .expose_headers(tower_http::cors::Any),
+        );
+
+    router.layer(layers)
+}
+
+/// On top of sui-http's hardened defaults (bounded concurrent streams;
+/// transport keepalives stay disabled by default), bound connection
+/// lifetime: GOAWAY at the configured age and force-close after the grace
+/// period. The hard close is the only server-side mechanism that reclaims
+/// streams wedged behind HTTP/2 flow-control windows that a stalled peer
+/// never reopens, and connection age also bounds how long a vanished peer
+/// can pin connection state, which keepalives would otherwise detect.
+fn rpc_server_config(config: &NodeConfig) -> sui_http::Config {
+    let rpc_config = config.rpc().cloned().unwrap_or_default();
+    let mut server_config =
+        sui_http::Config::default().max_connection_age_grace(rpc_config.max_connection_age_grace());
+    if let Some(age) = rpc_config.max_connection_age() {
+        server_config = server_config.max_connection_age(age);
+    }
+    server_config
 }
 
 /// Action to take with our deny-config network vote at a startup or epoch-change
@@ -3343,29 +3462,33 @@ mod tests {
         );
     }
 
-    // A present legacy `rpc-index` directory is removed, while its siblings
-    // (notably the still-used jsonrpc `indexes` store) are left untouched, and a
+    // Present legacy `rpc-index` and `indexes` directories are removed, while
+    // their siblings (such as the perpetual `store`) are left untouched, and a
     // missing directory is a no-op.
     #[test]
-    fn removes_only_the_legacy_rpc_index_directory() {
+    fn removes_only_the_legacy_index_directories() {
         let db = tempfile::tempdir().unwrap();
-        let legacy = db.path().join("rpc-index");
-        let sibling = db.path().join("indexes");
-        std::fs::create_dir(&legacy).unwrap();
-        std::fs::create_dir(&sibling).unwrap();
-        std::fs::write(legacy.join("CURRENT"), b"stale").unwrap();
+        let rpc_index = db.path().join("rpc-index");
+        let indexes = db.path().join("indexes");
+        let sibling = db.path().join("store");
+        for dir in [&rpc_index, &indexes, &sibling] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("CURRENT"), b"stale").unwrap();
+        }
 
-        remove_legacy_rpc_index_store(db.path());
+        remove_legacy_index_stores(db.path());
         assert!(
-            !legacy.exists(),
+            !rpc_index.exists(),
             "legacy rpc-index directory should be gone"
         );
+        assert!(!indexes.exists(), "legacy indexes directory should be gone");
         assert!(sibling.exists(), "sibling stores must be left untouched");
 
         // Idempotent: a second run (nothing to remove) does not error or touch
         // the siblings.
-        remove_legacy_rpc_index_store(db.path());
-        assert!(!legacy.exists());
+        remove_legacy_index_stores(db.path());
+        assert!(!rpc_index.exists());
+        assert!(!indexes.exists());
         assert!(sibling.exists());
     }
 

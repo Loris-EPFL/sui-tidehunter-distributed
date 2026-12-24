@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod ledger_service;
+pub use ledger_service::protocol_config_from_parts;
 pub use ledger_service::protocol_config_to_proto;
 pub mod move_package_service;
 mod name_service;
 mod signature_verification_service;
 mod state_service;
-mod subscription_service;
+pub(crate) mod subscription_render_cache;
+pub(crate) mod subscription_service;
 mod transaction_execution_service;
 
-mod render;
+pub(crate) mod render;

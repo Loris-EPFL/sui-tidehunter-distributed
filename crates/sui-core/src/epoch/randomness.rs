@@ -7,7 +7,7 @@ use fastcrypto::error::{FastCryptoError, FastCryptoResult};
 use fastcrypto::groups::bls12381;
 use fastcrypto::serde_helpers::ToFromByteArray;
 use fastcrypto::traits::{KeyPair, ToFromBytes};
-use fastcrypto_tbls::{dkg_v1, dkg_v1::Output, nodes, nodes::PartyId};
+use fastcrypto_threshold::{dkg_v1, dkg_v1::Output, nodes, nodes::PartyId};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use mysten_common::debug_fatal;
@@ -18,12 +18,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
-use sui_macros::fail_point_if;
+use sui_macros::{fail_point, fail_point_if};
 use sui_network::randomness;
+use sui_protocol_config::assert_reachable_gated;
 use sui_types::base_types::AuthorityName;
 use sui_types::committee::{Committee, EpochId, StakeUnit};
 use sui_types::crypto::{AuthorityKeyPair, RandomnessRound};
-use sui_types::error::{SuiErrorKind, SuiResult};
+use sui_types::error::{SuiError, SuiErrorKind, SuiResult};
 use sui_types::messages_consensus::{
     ConsensusTransaction, Round, TimestampMs, VersionedDkgConfirmation, VersionedDkgMessage,
 };
@@ -116,7 +117,7 @@ impl DkgRole {
         authority_key_pair: Option<&AuthorityKeyPair>,
         nodes: nodes::Nodes<EncG>,
         t: u16,
-        random_oracle: fastcrypto_tbls::random_oracle::RandomOracle,
+        random_oracle: fastcrypto_threshold::random_oracle::RandomOracle,
     ) -> Option<Self> {
         let total_weight = nodes.total_weight();
         let num_nodes = nodes.num_nodes();
@@ -132,7 +133,7 @@ impl DkgRole {
             )
             .expect("should work to convert BLS key to Scalar");
             let party = match dkg_v1::Party::<PkG, EncG>::new(
-                fastcrypto_tbls::ecies_v1::PrivateKey::<bls12381::G2Element>::from(
+                fastcrypto_threshold::ecies_v1::PrivateKey::<bls12381::G2Element>::from(
                     randomness_private_key,
                 ),
                 nodes,
@@ -282,6 +283,22 @@ impl DkgRole {
     }
 }
 
+/// Error from advancing DKG. Runtime shutdown is a separate variant so that a cancelled blocking
+/// task is never handled like a failed DKG step.
+#[derive(Debug)]
+pub(crate) enum AdvanceDkgError {
+    Sui(SuiError),
+    /// The runtime is shutting down and cancelled DKG message processing. The commit being
+    /// processed must be abandoned without persisting its output.
+    RuntimeShutdown,
+}
+
+impl From<SuiError> for AdvanceDkgError {
+    fn from(e: SuiError) -> Self {
+        Self::Sui(e)
+    }
+}
+
 // State machine for randomness DKG and generation.
 //
 // DKG protocol:
@@ -316,6 +333,7 @@ pub struct RandomnessManager {
     used_messages: OnceCell<VersionedUsedProcessedMessages>,
     confirmations: BTreeMap<PartyId, VersionedDkgConfirmation>,
     dkg_output: OnceCell<Option<dkg_v1::Output<PkG, EncG>>>,
+    dkg_timeout_reported: bool,
 
     // State for randomness generation.
     next_randomness_round: RandomnessRound,
@@ -342,17 +360,13 @@ impl RandomnessManager {
                 return None;
             }
         };
-        let tables = match epoch_store.tables() {
-            Ok(tables) => tables,
-            Err(_) => {
-                error!(
-                    "could not construct RandomnessManager: AuthorityPerEpochStore tables already gone"
-                );
-                return None;
-            }
-        };
+        let tables = epoch_store.tables();
         let protocol_config = epoch_store.protocol_config();
         epoch_store.metrics.epoch_random_beacon_dkg_failed.set(0);
+        epoch_store
+            .metrics
+            .epoch_random_beacon_dkg_completed_after_timeout
+            .set(0);
         epoch_store
             .metrics
             .epoch_random_beacon_dkg_num_shares
@@ -410,7 +424,7 @@ impl RandomnessManager {
                 return None;
             }
         };
-        let random_oracle = fastcrypto_tbls::random_oracle::RandomOracle::new(&format!(
+        let random_oracle = fastcrypto_threshold::random_oracle::RandomOracle::new(&format!(
             "dkg {} {}",
             Hex::encode(epoch_store.get_chain_identifier().as_bytes()),
             committee.epoch()
@@ -441,6 +455,7 @@ impl RandomnessManager {
             used_messages: OnceCell::new(),
             confirmations: BTreeMap::new(),
             dkg_output: OnceCell::new(),
+            dkg_timeout_reported: false,
             next_randomness_round: RandomnessRound(0),
             highest_completed_round: Arc::new(Mutex::new(highest_completed_round)),
             randomness_receiver_handle,
@@ -478,7 +493,7 @@ impl RandomnessManager {
                 }
             }
             Some(None) => {
-                // DKG previously completed as a failure (recorded only in `dkg_output_v2`).
+                // This terminal failure is only written when late DKG completion is disabled.
                 // Restore that terminal state so DKG isn't re-run and randomness stays disabled
                 // for the epoch.
                 error!(
@@ -570,14 +585,53 @@ impl RandomnessManager {
             DkgRole::Party(party) => party,
         };
 
-        if self.used_messages.initialized() || self.dkg_output.initialized() {
-            // DKG already started (or completed or failed).
+        if self.dkg_output.initialized() {
+            return Ok(()); // DKG already completed.
+        }
+
+        let epoch_store = self.epoch_store()?;
+        if self.used_messages.initialized() {
+            if !epoch_store
+                .protocol_config()
+                .allow_dkg_completion_after_timeout()
+            {
+                return Ok(());
+            }
+
+            // If our own Confirmation was already sequenced by consensus, it was durably
+            // delivered to all validators; re-sending it cannot help DKG progress.
+            if self.confirmations.contains_key(&party.id) {
+                return Ok(());
+            }
+
+            // Our Confirmation was lost if we restarted after merging messages but before it
+            // was sequenced by consensus. Re-send the persisted copy; it is written in the
+            // same batch as `used_messages`, so it must be present here.
+            if let Some(confirmation) = epoch_store
+                .tables()
+                .dkg_own_confirmation
+                .get(&SINGLETON_KEY)
+                .expect("typed_store should not fail")
+            {
+                info!(
+                    "random beacon: re-sending DKG Confirmation with {} complaints",
+                    confirmation.num_of_complaints()
+                );
+                assert_reachable_gated!(
+                    "random beacon: re-sent own DKG Confirmation after restart",
+                    |pc| pc.allow_dkg_completion_after_timeout()
+                );
+                self.submit_dkg_confirmation(&epoch_store, &confirmation)?;
+            } else {
+                debug_fatal!(
+                    "random beacon: `used_messages` is initialized but own DKG Confirmation was not persisted"
+                );
+            }
             return Ok(());
         }
 
         let _ = self.dkg_start_time.set(Instant::now());
 
-        let epoch_store = self.epoch_store()?;
         let dkg_version = epoch_store.protocol_config().dkg_version();
         info!("random beacon: starting DKG, version {dkg_version}");
 
@@ -629,7 +683,7 @@ impl RandomnessManager {
         &mut self,
         consensus_output: &mut ConsensusCommitOutput,
         round: Round,
-    ) -> SuiResult {
+    ) -> Result<(), AdvanceDkgError> {
         let epoch_store = self.epoch_store()?;
 
         self.try_merge_messages(consensus_output, &epoch_store)
@@ -637,12 +691,11 @@ impl RandomnessManager {
         self.try_complete_dkg(consensus_output, round, &epoch_store)?;
 
         // If we ran out of time, mark DKG as failed.
-        if !self.dkg_output.initialized()
-            && round
-                > epoch_store
-                    .protocol_config()
-                    .random_beacon_dkg_timeout_round()
-                    .into()
+        if !epoch_store
+            .protocol_config()
+            .allow_dkg_completion_after_timeout()
+            && !self.dkg_output.initialized()
+            && Self::is_past_dkg_timeout_round(round, epoch_store.protocol_config())
         {
             error!(
                 "random beacon: DKG timed out. Randomness disabled for this epoch. All randomness-using transactions will fail."
@@ -663,7 +716,7 @@ impl RandomnessManager {
         &mut self,
         consensus_output: &mut ConsensusCommitOutput,
         epoch_store: &Arc<AuthorityPerEpochStore>,
-    ) -> SuiResult {
+    ) -> Result<(), AdvanceDkgError> {
         if self.dkg_output.initialized() || self.used_messages.initialized() {
             return Ok(());
         }
@@ -673,7 +726,14 @@ impl RandomnessManager {
             .into_values()
             .collect();
         while let Some(res) = handles.next().await {
-            if let Ok(Some(processed)) = res {
+            let processed = match res {
+                Ok(processed) => processed,
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                // Only runtime shutdown cancels the task. Treating it like an invalid message
+                // would persist DKG state that is missing this message.
+                Err(_) => return Err(AdvanceDkgError::RuntimeShutdown),
+            };
+            if let Some(processed) = processed {
                 self.processed_messages
                     .insert(processed.sender(), processed.clone());
                 consensus_output.insert_dkg_processed_message(processed);
@@ -705,21 +765,10 @@ impl RandomnessManager {
                 consensus_output.insert_dkg_used_messages(used_msgs);
 
                 if let Some(conf) = conf {
-                    let transaction = ConsensusTransaction::new_randomness_dkg_confirmation(
-                        epoch_store.name,
-                        &conf,
-                    );
-
-                    #[allow(unused_mut)]
-                    let mut fail_point_skip_sending = false;
-                    fail_point_if!("rb-dkg", || {
-                        // maybe skip sending in simtests
-                        fail_point_skip_sending = true;
-                    });
-                    if !fail_point_skip_sending {
-                        self.consensus_adapter
-                            .submit_to_consensus(&[transaction], epoch_store)?;
-                    }
+                    // Persist our own confirmation alongside `used_messages` so it can be
+                    // re-sent if we restart before it is sequenced by consensus.
+                    consensus_output.set_dkg_own_confirmation(conf.clone());
+                    self.submit_dkg_confirmation(epoch_store, &conf)?;
 
                     let elapsed = self.dkg_start_time.get().map(|t| t.elapsed().as_millis());
                     if let Some(elapsed) = elapsed {
@@ -771,11 +820,20 @@ impl RandomnessManager {
                         .set_public_key(output.vss_pk.c0());
 
                     let epoch_elapsed = epoch_store.epoch_open_time.elapsed().as_millis();
+                    let completed_after_timeout =
+                        Self::is_past_dkg_timeout_round(round, epoch_store.protocol_config());
                     epoch_store
                         .metrics
                         .epoch_random_beacon_dkg_epoch_start_completion_time_ms
                         .set(epoch_elapsed as i64);
                     epoch_store.metrics.epoch_random_beacon_dkg_failed.set(0);
+                    epoch_store
+                        .metrics
+                        .epoch_random_beacon_dkg_completed_after_timeout
+                        .set(i64::from(completed_after_timeout));
+                    if completed_after_timeout {
+                        fail_point!("rb-dkg-completed-after-timeout");
+                    }
 
                     match self.role.as_ref() {
                         DkgRole::Party(party) => {
@@ -786,7 +844,8 @@ impl RandomnessManager {
                             info!(
                                 "random beacon: DKG complete for Party epoch={epoch} commit_round={round} \
                                  num_messages={num_messages} num_confirmations={num_confirmations} \
-                                 num_shares={num_shares} epoch_elapsed_ms={epoch_elapsed} dkg_elapsed_ms={elapsed:?}"
+                                 num_shares={num_shares} epoch_elapsed_ms={epoch_elapsed} dkg_elapsed_ms={elapsed:?} \
+                                 completed_after_timeout={completed_after_timeout}"
                             );
                             epoch_store
                                 .metrics
@@ -812,7 +871,8 @@ impl RandomnessManager {
                             info!(
                                 "random beacon: DKG complete for Observer epoch={epoch} commit_round={round} \
                                  num_messages={num_messages} num_confirmations={num_confirmations} \
-                                 epoch_elapsed_ms={epoch_elapsed}"
+                                 epoch_elapsed_ms={epoch_elapsed} \
+                                 completed_after_timeout={completed_after_timeout}"
                             );
                         }
                     }
@@ -960,9 +1020,71 @@ impl RandomnessManager {
     pub fn dkg_status(&self) -> DkgStatus {
         match self.dkg_output.get() {
             Some(Some(_)) => DkgStatus::Successful,
-            Some(None) => DkgStatus::Failed,
+            Some(None) => DkgStatus::TimedOut,
             None => DkgStatus::Pending,
         }
+    }
+
+    /// Returns true if `round` is past the DKG timeout round. This comparison is
+    /// consensus-critical: all validators must agree on the exact commit round at which
+    /// DKG times out.
+    fn is_past_dkg_timeout_round(
+        round: Round,
+        protocol_config: &sui_protocol_config::ProtocolConfig,
+    ) -> bool {
+        round > protocol_config.random_beacon_dkg_timeout_round().into()
+    }
+
+    /// Returns the DKG status as observed at the given consensus commit round. When
+    /// `allow_dkg_completion_after_timeout` is enabled, an incomplete DKG reports `TimedOut`
+    /// for commits past the timeout round while the protocol keeps running, so a later commit
+    /// may observe `Successful`.
+    pub fn dkg_status_for_commit_round(&mut self, round: Round) -> DkgStatus {
+        let status = self.dkg_status();
+        if status != DkgStatus::Pending {
+            return status;
+        }
+
+        let epoch_store = self
+            .epoch_store()
+            .expect("epoch store must be alive while computing DKG status for a commit");
+        if !epoch_store
+            .protocol_config()
+            .allow_dkg_completion_after_timeout()
+            || !Self::is_past_dkg_timeout_round(round, epoch_store.protocol_config())
+        {
+            return status;
+        }
+
+        if !self.dkg_timeout_reported {
+            error!(
+                "random beacon: DKG timed out; randomness-using transactions will be canceled unless/until DKG completes"
+            );
+            epoch_store.metrics.epoch_random_beacon_dkg_failed.set(1);
+            self.dkg_timeout_reported = true;
+        }
+        DkgStatus::TimedOut
+    }
+
+    fn submit_dkg_confirmation(
+        &self,
+        epoch_store: &Arc<AuthorityPerEpochStore>,
+        confirmation: &VersionedDkgConfirmation,
+    ) -> SuiResult {
+        let transaction =
+            ConsensusTransaction::new_randomness_dkg_confirmation(epoch_store.name, confirmation);
+
+        #[allow(unused_mut)]
+        let mut fail_point_skip_sending = false;
+        fail_point_if!("rb-dkg", || {
+            // maybe skip sending in simtests
+            fail_point_skip_sending = true;
+        });
+        if !fail_point_skip_sending {
+            self.consensus_adapter
+                .submit_to_consensus(&[transaction], epoch_store)?;
+        }
+        Ok(())
     }
 
     /// Generates a new RandomnessReporter for reporting observed rounds to this RandomnessManager.
@@ -995,7 +1117,7 @@ impl RandomnessManager {
     ) -> Vec<(
         u16,
         AuthorityName,
-        fastcrypto_tbls::ecies_v1::PublicKey<bls12381::G2Element>,
+        fastcrypto_threshold::ecies_v1::PublicKey<bls12381::G2Element>,
         StakeUnit,
     )> {
         committee
@@ -1018,7 +1140,7 @@ impl RandomnessManager {
                 (
                     index,
                     *name,
-                    fastcrypto_tbls::ecies_v1::PublicKey::from(pk),
+                    fastcrypto_threshold::ecies_v1::PublicKey::from(pk),
                     *stake,
                 )
             })
@@ -1048,7 +1170,7 @@ impl RandomnessReporter {
         if Some(round) > *highest_completed_round {
             *highest_completed_round = Some(round);
             epoch_store
-                .tables()?
+                .tables()
                 .randomness_highest_completed_round
                 .insert(&SINGLETON_KEY, &round)?;
             self.network_handle
@@ -1061,7 +1183,9 @@ impl RandomnessReporter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DkgStatus {
     Pending,
-    Failed,
+    /// DKG did not complete by the timeout round. If `allow_dkg_completion_after_timeout`
+    /// is enabled, DKG may still complete later and reach `Successful`.
+    TimedOut,
     Successful,
 }
 
@@ -1082,15 +1206,32 @@ mod tests {
     use consensus_types::block::BlockRef;
     use fastcrypto::groups::bls12381;
     use fastcrypto::serde_helpers::ToFromByteArray;
-    use fastcrypto_tbls::{mocked_dkg, nodes};
+    use fastcrypto_threshold::{mocked_dkg, nodes};
     use std::num::NonZeroUsize;
+    use sui_macros::sim_test;
     use sui_protocol_config::ProtocolConfig;
     use sui_protocol_config::{Chain, ProtocolVersion};
     use sui_types::{base_types::AuthorityName, messages_consensus::ConsensusTransactionKind};
     use tokio::sync::mpsc;
+    use tokio::sync::mpsc::error::TrySendError;
     use typed_store::Map;
 
     use arc_swap::Guard;
+
+    /// Forwards a mock consensus submission to the test channel.
+    ///
+    /// The consensus adapter submits from a spawned task. Under the simulator that task can run
+    /// after the test body has returned and dropped the `DkgTestSetup` that owns the receiver.
+    /// The test has nothing left to assert at that point, so a closed channel is not a failure.
+    fn forward_submission(
+        tx_consensus: &mpsc::Sender<Vec<ConsensusTransaction>>,
+        transactions: &[ConsensusTransaction],
+    ) {
+        match tx_consensus.try_send(transactions.to_vec()) {
+            Ok(()) | Err(TrySendError::Closed(_)) => {}
+            Err(TrySendError::Full(_)) => panic!("test consensus channel is full"),
+        }
+    }
 
     /// Test harness that sets up validators (and optionally an observer) with mock consensus,
     /// ready for DKG message exchange.
@@ -1105,15 +1246,21 @@ mod tests {
 
     impl DkgTestSetup {
         async fn new(include_observer: bool) -> Self {
+            let mut protocol_config =
+                ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+            protocol_config.set_random_beacon_dkg_version_for_testing(1);
+            Self::new_with_protocol_config(include_observer, protocol_config).await
+        }
+
+        async fn new_with_protocol_config(
+            include_observer: bool,
+            protocol_config: ProtocolConfig,
+        ) -> Self {
             let network_config =
                 sui_swarm_config::network_config_builder::ConfigBuilder::new_with_temp_dir()
                     .committee_size(NonZeroUsize::new(4).unwrap())
                     .with_reference_gas_price(500)
                     .build();
-
-            let mut protocol_config =
-                ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
-            protocol_config.set_random_beacon_dkg_version_for_testing(1);
 
             let num_validators = network_config.validator_configs.len();
             let mut epoch_stores = Vec::new();
@@ -1126,7 +1273,7 @@ mod tests {
                 mock_consensus_client
                     .expect_submit()
                     .withf(move |transactions: &[ConsensusTransaction], _epoch_store| {
-                        tx_consensus.try_send(transactions.to_vec()).unwrap();
+                        forward_submission(&tx_consensus, transactions);
                         true
                     })
                     .returning(|_, _| {
@@ -1213,7 +1360,7 @@ mod tests {
             mock_consensus_client
                 .expect_submit()
                 .withf(move |transactions: &[ConsensusTransaction], _epoch_store| {
-                    tx_consensus.try_send(transactions.to_vec()).unwrap();
+                    forward_submission(&tx_consensus, transactions);
                     true
                 })
                 .returning(|_, _| {
@@ -1324,8 +1471,7 @@ mod tests {
             }
         }
 
-        /// Collects DKG confirmations from validators and distributes them to all managers.
-        async fn collect_and_distribute_confirmations(&mut self) {
+        async fn collect_confirmations(&mut self) -> Vec<VersionedDkgConfirmation> {
             let mut dkg_confirmations = Vec::new();
             for _ in 0..self.num_validators {
                 let mut dkg_confirmation = self.rx_consensus.recv().await.unwrap();
@@ -1339,6 +1485,14 @@ mod tests {
                     _ => panic!("wrong type of message sent"),
                 }
             }
+            dkg_confirmations
+        }
+
+        async fn distribute_confirmations_and_advance(
+            &mut self,
+            dkg_confirmations: &[VersionedDkgConfirmation],
+            advance_round: Round,
+        ) {
             for i in 0..self.randomness_managers.len() {
                 let mut output = ConsensusCommitOutput::new(0);
                 output.record_consensus_commit_stats(ExecutionIndicesWithStatsV2 {
@@ -1354,7 +1508,7 @@ mod tests {
                         .unwrap();
                 }
                 self.randomness_managers[i]
-                    .advance_dkg(&mut output, 0)
+                    .advance_dkg(&mut output, advance_round)
                     .await
                     .unwrap();
                 let mut batch = self.epoch_stores[i].db_batch_for_test();
@@ -1363,6 +1517,13 @@ mod tests {
                     .unwrap();
                 batch.write().unwrap();
             }
+        }
+
+        /// Collects DKG confirmations from validators and distributes them to all managers.
+        async fn collect_and_distribute_confirmations(&mut self, advance_round: Round) {
+            let dkg_confirmations = self.collect_confirmations().await;
+            self.distribute_confirmations_and_advance(&dkg_confirmations, advance_round)
+                .await;
         }
     }
 
@@ -1375,26 +1536,38 @@ mod tests {
         setup
             .distribute_messages_and_advance(&dkg_messages, 0)
             .await;
-        setup.collect_and_distribute_confirmations().await;
+        setup.collect_and_distribute_confirmations(0).await;
 
         for rm in &setup.randomness_managers {
             assert_eq!(DkgStatus::Successful, rm.dkg_status());
         }
     }
 
-    #[tokio::test]
+    #[sim_test]
     async fn test_dkg_expiration() {
         telemetry_subscribers::init_for_testing();
 
-        let mut setup = DkgTestSetup::new(false).await;
+        let mut protocol_config =
+            ProtocolConfig::get_for_version(ProtocolVersion::max(), Chain::Unknown);
+        protocol_config.set_random_beacon_dkg_version_for_testing(1);
+        protocol_config.set_allow_dkg_completion_after_timeout_for_testing(false);
+        let mut setup = DkgTestSetup::new_with_protocol_config(false, protocol_config).await;
         let dkg_messages = setup.start_dkg_and_collect_messages().await;
+
+        // With late completion disabled, `dkg_status_for_commit_round` passes through the raw
+        // status; timeout failure is only marked by `advance_dkg`.
+        assert_eq!(
+            DkgStatus::Pending,
+            setup.randomness_managers[0].dkg_status_for_commit_round(u64::MAX)
+        );
+
         // Pass u64::MAX as round to trigger DKG timeout.
         setup
             .distribute_messages_and_advance(&dkg_messages, u64::MAX)
             .await;
 
         for rm in &setup.randomness_managers {
-            assert_eq!(DkgStatus::Failed, rm.dkg_status());
+            assert_eq!(DkgStatus::TimedOut, rm.dkg_status());
         }
 
         let recovered_count = setup.recover_validator_randomness_managers().await;
@@ -1404,8 +1577,121 @@ mod tests {
         // from the same epoch stores must report DKG as failed (not pending), exercising the
         // `dkg_output_v2` failure-load path in `try_new`.
         for rm in &setup.randomness_managers {
-            assert_eq!(DkgStatus::Failed, rm.dkg_status());
+            assert_eq!(DkgStatus::TimedOut, rm.dkg_status());
         }
+    }
+
+    #[tokio::test]
+    async fn test_dkg_completes_after_timeout() {
+        telemetry_subscribers::init_for_testing();
+
+        let mut setup = DkgTestSetup::new(false).await;
+        let timeout: Round = setup.epoch_stores[0]
+            .protocol_config()
+            .random_beacon_dkg_timeout_round()
+            .into();
+        let dkg_messages = setup.start_dkg_and_collect_messages().await;
+        setup
+            .distribute_messages_and_advance(&dkg_messages, timeout + 1)
+            .await;
+
+        for rm in &mut setup.randomness_managers {
+            assert_eq!(DkgStatus::Pending, rm.dkg_status());
+            assert_eq!(
+                DkgStatus::TimedOut,
+                rm.dkg_status_for_commit_round(timeout + 1)
+            );
+        }
+
+        setup
+            .collect_and_distribute_confirmations(timeout + 2)
+            .await;
+        for rm in &setup.randomness_managers {
+            assert_eq!(DkgStatus::Successful, rm.dkg_status());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dkg_timeout_then_restart_then_complete() {
+        telemetry_subscribers::init_for_testing();
+
+        let mut setup = DkgTestSetup::new(false).await;
+        let timeout: Round = setup.epoch_stores[0]
+            .protocol_config()
+            .random_beacon_dkg_timeout_round()
+            .into();
+        let dkg_messages = setup.start_dkg_and_collect_messages().await;
+        setup
+            .distribute_messages_and_advance(&dkg_messages, timeout + 1)
+            .await;
+
+        let recovered_count = setup.recover_validator_randomness_managers().await;
+        assert_eq!(setup.num_validators, recovered_count);
+        for rm in &mut setup.randomness_managers {
+            assert_eq!(DkgStatus::Pending, rm.dkg_status());
+            assert!(rm.used_messages.initialized());
+            assert_eq!(
+                DkgStatus::TimedOut,
+                rm.dkg_status_for_commit_round(timeout + 1)
+            );
+        }
+
+        setup
+            .collect_and_distribute_confirmations(timeout + 2)
+            .await;
+        for rm in &setup.randomness_managers {
+            assert_eq!(DkgStatus::Successful, rm.dkg_status());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dkg_confirmation_resent_after_restart() {
+        telemetry_subscribers::init_for_testing();
+
+        let mut setup = DkgTestSetup::new(false).await;
+        let dkg_messages = setup.start_dkg_and_collect_messages().await;
+        setup
+            .distribute_messages_and_advance(&dkg_messages, 0)
+            .await;
+        let original_confirmations = setup.collect_confirmations().await;
+        assert_eq!(setup.num_validators, original_confirmations.len());
+
+        let recovered_count = setup.recover_validator_randomness_managers().await;
+        assert_eq!(setup.num_validators, recovered_count);
+        for randomness_manager in &mut setup.randomness_managers {
+            randomness_manager.start_dkg().await.unwrap();
+        }
+
+        let resent_confirmations = setup.collect_confirmations().await;
+        assert_eq!(setup.num_validators, resent_confirmations.len());
+        // The persisted copy must be identical to the originally-sent confirmation.
+        assert_eq!(original_confirmations, resent_confirmations);
+        setup
+            .distribute_confirmations_and_advance(&resent_confirmations, 0)
+            .await;
+        for rm in &setup.randomness_managers {
+            assert_eq!(DkgStatus::Successful, rm.dkg_status());
+        }
+    }
+
+    #[sim_test]
+    async fn test_dkg_status_for_commit_round() {
+        telemetry_subscribers::init_for_testing();
+
+        let mut setup = DkgTestSetup::new(false).await;
+        let timeout: Round = setup.epoch_stores[0]
+            .protocol_config()
+            .random_beacon_dkg_timeout_round()
+            .into();
+        let rm = &mut setup.randomness_managers[0];
+        assert_eq!(DkgStatus::Pending, rm.dkg_status_for_commit_round(timeout));
+        assert_eq!(
+            DkgStatus::TimedOut,
+            rm.dkg_status_for_commit_round(timeout + 1)
+        );
+        rm.dkg_output.set(None).unwrap();
+        assert_eq!(DkgStatus::TimedOut, rm.dkg_status_for_commit_round(0));
+        // Flag-off passthrough is covered by test_dkg_expiration.
     }
 
     #[tokio::test]
@@ -1458,7 +1744,7 @@ mod tests {
             assert!(rm.used_messages.initialized());
         }
 
-        setup.collect_and_distribute_confirmations().await;
+        setup.collect_and_distribute_confirmations(0).await;
 
         for rm in &setup.randomness_managers {
             assert_eq!(DkgStatus::Successful, rm.dkg_status());
@@ -1483,7 +1769,7 @@ mod tests {
             assert_eq!(DkgStatus::Pending, rm.dkg_status());
         }
 
-        setup.collect_and_distribute_confirmations().await;
+        setup.collect_and_distribute_confirmations(0).await;
 
         for rm in &setup.randomness_managers {
             assert_eq!(DkgStatus::Successful, rm.dkg_status());
@@ -1524,7 +1810,7 @@ mod tests {
                 .expect("should work to convert BLS key to G2Element");
                 nodes::Node::<EncG> {
                     id: i as u16,
-                    pk: fastcrypto_tbls::ecies_v1::PublicKey::from(pk),
+                    pk: fastcrypto_threshold::ecies_v1::PublicKey::from(pk),
                     weight: 1,
                 }
             })
@@ -1545,7 +1831,7 @@ mod tests {
 
         let (nodes, t) = build_dkg_nodes(&network_config);
         let random_oracle =
-            fastcrypto_tbls::random_oracle::RandomOracle::new("test_dkg_role_party");
+            fastcrypto_threshold::random_oracle::RandomOracle::new("test_dkg_role_party");
 
         let role = DkgRole::try_new(
             Some(network_config.validator_configs[0].protocol_key_pair()),
@@ -1557,7 +1843,7 @@ mod tests {
         assert!(role.unwrap().is_party());
     }
 
-    #[tokio::test]
+    #[sim_test]
     async fn test_randomness_manager_crash_recovery_v1() {
         telemetry_subscribers::init_for_testing();
 
@@ -1609,7 +1895,7 @@ mod tests {
             bcs::to_bytes(&expected_dkg_output).expect("DKG output serialization should not fail");
         let expected_public_key = expected_dkg_output.vss_pk.c0();
 
-        let tables = epoch_store.tables().unwrap();
+        let tables = epoch_store.tables();
         tables
             .dkg_output_v2
             .insert(&SINGLETON_KEY, &Some(expected_dkg_output))
@@ -1686,7 +1972,7 @@ mod tests {
 
         let (nodes, t) = build_dkg_nodes(&network_config);
         let random_oracle =
-            fastcrypto_tbls::random_oracle::RandomOracle::new("test_dkg_role_observer");
+            fastcrypto_threshold::random_oracle::RandomOracle::new("test_dkg_role_observer");
 
         let role = DkgRole::try_new(None, nodes, t, random_oracle);
         assert!(role.is_some());

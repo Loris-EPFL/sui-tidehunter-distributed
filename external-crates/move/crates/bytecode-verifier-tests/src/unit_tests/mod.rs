@@ -13,6 +13,7 @@ pub mod bounds_tests;
 pub mod code_unit_tests;
 pub mod constants_tests;
 pub mod control_flow_tests;
+pub mod dependency_tests;
 pub mod duplication_tests;
 pub mod generic_ops_tests;
 pub mod large_type_test;
@@ -65,6 +66,7 @@ pub(crate) fn production_config() -> (VerifierConfig, MeterConfig) {
             max_generic_instantiation_type_nodes_per_function: Some(10_000),
             max_generic_instantiation_type_nodes_per_module: Some(500_000),
             include_function_signatures_in_instantiation_limits: true,
+            disable_id_leak_verifier: false,
         },
         MeterConfig::old_default(),
     )

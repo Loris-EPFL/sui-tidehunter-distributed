@@ -8,10 +8,10 @@ use std::{
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use sui_types::{
-    base_types::AuthorityName,
-    error::ErrorCategory,
-    messages_grpc::{SubmitTxRequest, SubmitTxResult, TxType},
-    transaction::TransactionDataAPI as _,
+    base_types::{AuthorityName, ObjectID},
+    error::{ErrorCategory, SuiError, SuiErrorKind},
+    messages_grpc::{PingType, SubmitTxRequest, SubmitTxResult, TxType},
+    transaction::{MAX_UNPAID_ALLOWED_PROPOSERS, TransactionDataAPI as _},
 };
 use tokio::time::timeout;
 use tracing::instrument;
@@ -20,15 +20,18 @@ use crate::{
     authority_aggregator::AuthorityAggregator,
     authority_client::AuthorityAPI,
     safe_client::SafeClient,
+    staggered_submission::{stagger_order, stagger_proposer_slots, stagger_seed},
     transaction_driver::{
         SubmitTransactionOptions, TransactionDriverMetrics,
         error::{
             AggregatedEffectsDigests, TransactionDriverError, TransactionRequestError,
             aggregate_request_errors,
         },
-        request_retrier::RequestRetrier,
+        request_retrier::{RequestRetrier, StaggerTargets},
     },
-    validator_client_monitor::{OperationFeedback, OperationType, ValidatorClientMonitor},
+    validator_client_monitor::{
+        OperationFeedback, OperationType, TransactionClass, ValidatorClientMonitor,
+    },
 };
 
 #[cfg(test)]
@@ -76,6 +79,13 @@ impl TransactionSubmitter {
         });
 
         // Pings carry no transaction, so they are neither restricted nor unrestricted.
+        let tx_class = request.transaction.as_ref().map(|_| {
+            if allowed_proposers.is_some() {
+                TransactionClass::Restricted
+            } else {
+                TransactionClass::Unrestricted
+            }
+        });
         if request.transaction.is_some() {
             self.metrics
                 .submitted_txns_with_allowed_proposers
@@ -96,12 +106,45 @@ impl TransactionSubmitter {
             .submit_amplification_factor
             .observe(amplification_factor as f64);
 
+        // While validators stagger unrestricted transactions, target the transaction's
+        // own free-slot validators: they propose it immediately, everyone else would
+        // hold it. Harmless if the view is stale — a mistargeted submission is still
+        // sequenced, only slower.
+        let stagger_targets = request
+            .transaction
+            .as_ref()
+            .filter(|_| allowed_proposers.is_none() && client_monitor.staggering_active())
+            .map(|tx| {
+                // The same inputs the validators seed the schedule with.
+                let gas_payment: Vec<ObjectID> = tx
+                    .transaction_data()
+                    .gas_data()
+                    .payment
+                    .iter()
+                    .map(|(id, _, _)| *id)
+                    .collect();
+                let seed = stagger_seed(
+                    &gas_payment,
+                    &[tx.digest()],
+                    authority_aggregator.committee.epoch(),
+                );
+                let order = stagger_order(&seed, &authority_aggregator.committee);
+                let proposer_slots =
+                    stagger_proposer_slots(&order, &authority_aggregator.committee) as usize;
+                StaggerTargets {
+                    order,
+                    free_slots: MAX_UNPAID_ALLOWED_PROPOSERS.max(amplification_factor) as usize,
+                    proposer_slots,
+                }
+            });
+
         let mut retrier = RequestRetrier::new(
             authority_aggregator,
             client_monitor,
             options.allowed_validators.clone(),
             options.blocked_validators.clone(),
             allowed_proposers,
+            stagger_targets,
         );
 
         let ping_label = if request.ping_type.is_some() {
@@ -144,6 +187,7 @@ impl TransactionSubmitter {
                             &request,
                             options,
                             client_monitor,
+                            tx_class,
                             name,
                             display_name.clone(),
                         );
@@ -202,7 +246,17 @@ impl TransactionSubmitter {
                             return Ok((name, result));
                         }
                         Some((name, display_name, Err(e))) => {
-                            let error_type: &str = e.categorize().into();
+                            // Each staggered-submission rejection gets its own label, so that
+                            // dashboards can tell schedule rejections from hold-quota
+                            // exhaustion, and both from other overload.
+                            let error_type = match &e {
+                                TransactionRequestError::RejectedAtValidator(error)
+                                    if is_staggered_rejection(error) =>
+                                {
+                                    error.to_variant_name()
+                                }
+                                _ => e.categorize().into(),
+                            };
                             self.metrics
                                 .validator_submit_transaction_errors
                                 .with_label_values(&[
@@ -252,6 +306,7 @@ impl TransactionSubmitter {
         request: &SubmitTxRequest,
         options: &SubmitTransactionOptions,
         client_monitor: &Arc<ValidatorClientMonitor<A>>,
+        tx_class: Option<TransactionClass>,
         validator: AuthorityName,
         display_name: String,
     ) -> Result<SubmitTxResult, TransactionRequestError>
@@ -270,6 +325,7 @@ impl TransactionSubmitter {
                 authority_name: validator,
                 display_name: display_name.clone(),
                 operation: OperationType::Submit,
+                tx_class,
                 ping_type: request.ping_type,
                 result: Err(()),
             });
@@ -280,15 +336,14 @@ impl TransactionSubmitter {
             TransactionRequestError::TimedOutSubmittingTransaction
         })?
         .map_err(|error| {
-            if is_validator_error(error.categorize()) {
-                client_monitor.record_interaction_result(OperationFeedback {
-                    authority_name: validator,
-                    display_name: display_name.clone(),
-                    operation: OperationType::Submit,
-                    ping_type: request.ping_type,
-                    result: Err(()),
-                });
-            }
+            record_rejection(
+                client_monitor,
+                &error,
+                validator,
+                &display_name,
+                tx_class,
+                request.ping_type,
+            );
             TransactionRequestError::RejectedAtValidator(error)
         })?;
 
@@ -302,15 +357,14 @@ impl TransactionSubmitter {
 
         // Since only one transaction is submitted, it is ok to return error when the submission is rejected.
         if let SubmitTxResult::Rejected { error } = &result {
-            if is_validator_error(error.categorize()) {
-                client_monitor.record_interaction_result(OperationFeedback {
-                    authority_name: validator,
-                    display_name,
-                    operation: OperationType::Submit,
-                    ping_type: request.ping_type,
-                    result: Err(()),
-                });
-            }
+            record_rejection(
+                client_monitor,
+                error,
+                validator,
+                &display_name,
+                tx_class,
+                request.ping_type,
+            );
             return Err(TransactionRequestError::RejectedAtValidator(error.clone()));
         }
 
@@ -319,6 +373,7 @@ impl TransactionSubmitter {
             authority_name: validator,
             display_name,
             operation: OperationType::Submit,
+            tx_class,
             ping_type: request.ping_type,
             result: Ok(latency),
         });
@@ -326,13 +381,90 @@ impl TransactionSubmitter {
     }
 }
 
-// Whether the failure is caused by the peer validator, as opposed to the user or this node.
-fn is_validator_error(category: ErrorCategory) -> bool {
+/// Reports a submission rejected by `validator` to the client monitor.
+///
+/// A staggered-submission rejection means the schedule is working, not that the
+/// validator is faulty: it declines a transaction for which it is not a proposer, or
+/// one it would hold while its held submissions are at capacity. These errors therefore
+/// never count against the validator. A full hold quota is a capacity limit, but it
+/// limits only transactions without a proposer list. The monitor keeps one reliability
+/// score per validator for both transaction classes, so counting the error would also
+/// lower the validator's rank for restricted transactions, which the quota protects.
+///
+/// Validators return these errors only while staggering is active, so the first such
+/// rejection is the driver's earliest sign that validators started staggering. The driver
+/// then requests a health round through `ValidatorClientMonitor::request_health_check`,
+/// and its staggering view turns on once f+1 stake reports staggering.
+fn record_rejection<A: Clone>(
+    client_monitor: &ValidatorClientMonitor<A>,
+    error: &SuiError,
+    validator: AuthorityName,
+    display_name: &str,
+    tx_class: Option<TransactionClass>,
+    ping_type: Option<PingType>,
+) {
+    if is_staggered_rejection(error) {
+        client_monitor.request_health_check();
+    } else if is_validator_error(error) {
+        client_monitor.record_interaction_result(OperationFeedback {
+            authority_name: validator,
+            display_name: display_name.to_string(),
+            operation: OperationType::Submit,
+            tx_class,
+            ping_type,
+            result: Err(()),
+        });
+    }
+}
+
+fn is_staggered_rejection(error: &SuiError) -> bool {
     matches!(
-        category,
-        ErrorCategory::Aborted
-            | ErrorCategory::Internal
-            | ErrorCategory::ValidatorOverloaded
-            | ErrorCategory::Unavailable
+        error.as_inner(),
+        SuiErrorKind::StaggeredSubmissionNotProposer
+            | SuiErrorKind::StaggeredSubmissionHoldQuotaFull
     )
+}
+
+// Whether the failure is caused by the peer validator, as opposed to the user or this node.
+fn is_validator_error(error: &SuiError) -> bool {
+    // See `record_rejection`.
+    if is_staggered_rejection(error) {
+        return false;
+    }
+    match error.as_inner() {
+        // A rejection before `min_timestamp` is caused by the client's timing.
+        SuiErrorKind::TransactionNotYetValid { .. } => false,
+        // The submitter's own transactions conflict on an owned object.
+        SuiErrorKind::OwnedObjectConflict { .. } => false,
+        // The validator suppresses a duplicate of a transaction that it handled recently or
+        // that consensus already sequenced. That is correct behavior, and the client causes
+        // the duplicate, so neither error counts against reliability, with or without
+        // staggering. Staggering makes this matter more, because it sends every copy of a
+        // transaction to the same few proposers.
+        SuiErrorKind::TransactionProcessing { .. } | SuiErrorKind::TransactionSubmitted { .. } => {
+            false
+        }
+        _ => matches!(
+            error.categorize(),
+            ErrorCategory::Aborted
+                | ErrorCategory::Internal
+                | ErrorCategory::ValidatorOverloaded
+                | ErrorCategory::Unavailable
+        ),
+    }
+}
+
+#[cfg(test)]
+mod validator_error_tests {
+    use super::*;
+
+    #[test]
+    fn test_not_yet_valid_is_not_a_validator_error() {
+        let not_yet_valid: SuiError =
+            SuiErrorKind::TransactionNotYetValid { min_timestamp: 0 }.into();
+        assert_eq!(not_yet_valid.categorize(), ErrorCategory::Aborted);
+        assert!(!is_validator_error(&not_yet_valid));
+        let overloaded: SuiError = SuiErrorKind::TooManyTransactionsPendingConsensus.into();
+        assert!(is_validator_error(&overloaded));
+    }
 }

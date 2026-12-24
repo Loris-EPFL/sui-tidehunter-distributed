@@ -1,5 +1,6 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
+use crate::object_runtime::ObjectRuntime;
 use crate::{NativesCostTable, get_extension};
 use fastcrypto::error::FastCryptoError;
 use fastcrypto::hash::{Keccak256, Sha256};
@@ -11,6 +12,7 @@ use fastcrypto::{
     traits::ToFromBytes,
 };
 use move_binary_format::errors::PartialVMResult;
+use move_binary_format::{safe_assert, safe_assert_eq};
 use move_core_types::gas_algebra::InternalGas;
 use move_vm_runtime::native_charge_gas_early_exit;
 use move_vm_runtime::natives::functions::NativeContext;
@@ -66,8 +68,8 @@ pub fn ecrecover(
     ty_args: Vec<Type>,
     mut args: VecDeque<Value>,
 ) -> PartialVMResult<NativeResult> {
-    debug_assert!(ty_args.is_empty());
-    debug_assert!(args.len() == 3);
+    safe_assert!(ty_args.is_empty());
+    safe_assert_eq!(args.len(), 3);
 
     let hash = pop_arg!(args, u8);
 
@@ -116,8 +118,8 @@ pub fn ecrecover(
     // Charge the arg size dependent costs
     native_charge_gas_early_exit!(
         context,
-        cost_per_byte * (msg_ref.len() as u64).into()
-            + cost_per_block * (msg_ref.len().div_ceil(block_size) as u64).into()
+        cost_per_byte.saturating_mul(msg_ref.len() as u64)
+            + cost_per_block.saturating_mul(msg_ref.len().div_ceil(block_size) as u64)
     );
 
     let cost = context.gas_used();
@@ -126,9 +128,15 @@ pub fn ecrecover(
         return Ok(NativeResult::err(cost, INVALID_SIGNATURE));
     };
 
-    let pk = match hash {
-        KECCAK256 => sig.recover_with_hash::<Keccak256>(&msg_ref),
-        SHA256 => sig.recover_with_hash::<Sha256>(&msg_ref),
+    // Older protocol versions keep the wrapped result so their transactions replay unchanged.
+    let strict = get_extension!(context, ObjectRuntime)?
+        .protocol_config
+        .secp256r1_ecrecover_checks_x_below_p();
+    let pk = match (hash, strict) {
+        (KECCAK256, true) => sig.recover_with_hash::<Keccak256>(&msg_ref),
+        (SHA256, true) => sig.recover_with_hash::<Sha256>(&msg_ref),
+        (KECCAK256, false) => sig.recover_with_hash_legacy::<Keccak256>(&msg_ref),
+        (SHA256, false) => sig.recover_with_hash_legacy::<Sha256>(&msg_ref),
         _ => Err(FastCryptoError::InvalidInput),
     };
 
@@ -173,8 +181,8 @@ pub fn secp256r1_verify(
     ty_args: Vec<Type>,
     mut args: VecDeque<Value>,
 ) -> PartialVMResult<NativeResult> {
-    debug_assert!(ty_args.is_empty());
-    debug_assert!(args.len() == 4);
+    safe_assert!(ty_args.is_empty());
+    safe_assert_eq!(args.len(), 4);
     // Load the cost parameters from the protocol config
     let (ecdsa_r1_secp256_r1_verify_cost_params, crypto_invalid_arguments_cost) = {
         let cost_table: &NativesCostTable = get_extension!(context)?;
@@ -225,8 +233,8 @@ pub fn secp256r1_verify(
     // Charge the arg size dependent costs
     native_charge_gas_early_exit!(
         context,
-        cost_per_byte * (msg_ref.len() as u64).into()
-            + cost_per_block * (msg_ref.len().div_ceil(block_size) as u64).into()
+        cost_per_byte.saturating_mul(msg_ref.len() as u64)
+            + cost_per_block.saturating_mul(msg_ref.len().div_ceil(block_size) as u64)
     );
 
     let cost = context.gas_used();
@@ -235,7 +243,17 @@ pub fn secp256r1_verify(
         return Ok(NativeResult::ok(cost, smallvec![Value::bool(false)]));
     };
 
-    let Ok(pk) = <Secp256r1PublicKey as ToFromBytes>::from_bytes(&public_key_bytes_ref) else {
+    // Earlier protocol versions accept the SEC1 compact encoding: versions that run on this
+    // execution version have the flag off, and the frozen execution versions do not read it.
+    let strict = get_extension!(context, ObjectRuntime)?
+        .protocol_config
+        .secp256r1_strict_public_keys();
+    let pk = if strict {
+        Secp256r1PublicKey::from_bytes_strict(&public_key_bytes_ref)
+    } else {
+        <Secp256r1PublicKey as ToFromBytes>::from_bytes(&public_key_bytes_ref)
+    };
+    let Ok(pk) = pk else {
         return Ok(NativeResult::ok(cost, smallvec![Value::bool(false)]));
     };
 

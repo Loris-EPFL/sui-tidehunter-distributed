@@ -16,7 +16,7 @@
 //! from transaction-validation guards like `TemporaryStore::check_accumulator_amounts_representable`
 //! that can legitimately reject a well-formed transaction.
 //!
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -26,6 +26,7 @@ use mysten_common::debug_fatal;
 use sui_types::TypeTag;
 use sui_types::allowance::parse_allowance_object;
 use sui_types::base_types::{ObjectID, SequenceNumber, SuiAddress};
+use sui_types::coin_regulation::{is_seize_auth_for, seized_coin_address, sender_seize_auths};
 use sui_types::effects::{AccumulatorOperation, AccumulatorValue};
 use sui_types::error::{ExecutionError, SuiResult};
 use sui_types::execution::DynamicallyLoadedObjectMetadata;
@@ -35,7 +36,7 @@ use sui_types::layout_resolver::LayoutResolver;
 use sui_types::object::{Object, ObjectPermissions, Owner};
 
 use crate::execution_mode::ExecutionMode;
-use crate::gas_charger::{GasCharger, PaymentLocation};
+use crate::metering::gas_charger::{ChargedGas, PaymentLocation};
 use crate::temporary_store::TemporaryStore;
 use crate::type_layout_resolver::TypeLayoutResolver;
 
@@ -59,6 +60,85 @@ pub(crate) struct InvariantChecker {
     /// Cleared on `drop_writes` since the underlying events are also cleared. A `Vec` is
     /// sufficient because real transactions run the PTB at most a handful of times.
     ptb_emitted_accumulator_event_ranges: Vec<Range<usize>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AuthenticationKind {
+    Account(AccountKind),
+    Object(ObjectKind),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AccountKind {
+    Sender,
+    Sponsor,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ObjectKind {
+    Input,
+    Dynamic,
+}
+
+#[derive(Debug)]
+struct MutationAuthorization {
+    entries: HashMap<SuiAddress, AuthenticationKind>,
+}
+
+impl AuthenticationKind {
+    fn is_object(self) -> bool {
+        match self {
+            Self::Account(AccountKind::Sender | AccountKind::Sponsor) => false,
+            Self::Object(ObjectKind::Input | ObjectKind::Dynamic) => true,
+        }
+    }
+}
+
+impl MutationAuthorization {
+    fn new(sender: SuiAddress, sponsor: Option<SuiAddress>) -> Self {
+        let mut entries = HashMap::new();
+        entries.insert(sender, AuthenticationKind::Account(AccountKind::Sender));
+        if let Some(sponsor) = sponsor {
+            entries.insert(sponsor, AuthenticationKind::Account(AccountKind::Sponsor));
+        }
+        Self { entries }
+    }
+
+    fn insert_authenticated_object(&mut self, id: ObjectID, kind: ObjectKind) -> SuiResult {
+        match self
+            .entries
+            .insert(id.into(), AuthenticationKind::Object(kind))
+        {
+            Some(AuthenticationKind::Account(account_kind)) => {
+                Err(ExecutionError::invariant_violation(format!(
+                    "Object ID {id} collides with the authenticated {account_kind:?} address"
+                ))
+                .into())
+            }
+            Some(AuthenticationKind::Object(existing_kind)) if existing_kind == kind => Ok(()),
+            Some(AuthenticationKind::Object(existing_kind)) => {
+                Err(ExecutionError::invariant_violation(format!(
+                    "Object ID {id} is authenticated as {existing_kind:?}, \
+                     but is being authenticated as {kind:?}"
+                ))
+                .into())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Returns whether the ID is transitively authenticated for mutation including sender or sponsor.
+    fn is_authenticated(&self, id: ObjectID) -> bool {
+        self.entries.contains_key(&id.into())
+    }
+
+    /// Returns whether the address is authenticated and is an object.
+    fn is_authenticated_as_object(&self, address: SuiAddress) -> bool {
+        self.entries
+            .get(&address)
+            .copied()
+            .is_some_and(AuthenticationKind::is_object)
+    }
 }
 
 impl InvariantChecker {
@@ -133,12 +213,8 @@ impl InvariantChecker {
     pub(crate) fn check_sui_conserved(
         &self,
         store: &TemporaryStore<'_>,
-        simple_conservation_checks: bool,
         gas_summary: &GasCostSummary,
     ) -> Result<(), ExecutionError> {
-        if !simple_conservation_checks {
-            return Ok(());
-        }
         // total amount of SUI in storage rebate of input objects
         let mut total_input_rebate = 0;
         // total amount of SUI in storage rebate of output objects
@@ -355,7 +431,7 @@ impl InvariantChecker {
                     get_input_sui(store, &id, input.version, layout_resolver)? as u128;
             }
             if let Some(object) = output {
-                total_output_sui += object.get_total_sui(layout_resolver).map_err(|e| {
+                total_output_sui += get_total_sui(object, layout_resolver).map_err(|e| {
                     make_invariant_violation!(
                         "Failed looking up output SUI in SUI conservation checking for \
                          mutated type {:?}: {e:#?}",
@@ -429,6 +505,16 @@ fn get_modified_objects<'a>(store: &'a TemporaryStore<'_>) -> Vec<ModifiedObject
         .collect()
 }
 
+// The execution layout resolver builds package linkage and creates a VM. These known
+// layouts contain no embedded SUI, so only their storage rebates contribute.
+fn get_total_sui(object: &Object, layout_resolver: &mut impl LayoutResolver) -> SuiResult<u64> {
+    if crate::accumulator_settlement::has_no_sui(object) {
+        Ok(object.storage_rebate)
+    } else {
+        object.get_total_sui(layout_resolver)
+    }
+}
+
 fn get_input_sui(
     store: &TemporaryStore<'_>,
     id: &ObjectID,
@@ -445,7 +531,7 @@ fn get_input_sui(
                 obj.version(),
             );
         }
-        obj.get_total_sui(layout_resolver).map_err(|e| {
+        get_total_sui(obj, layout_resolver).map_err(|e| {
             make_invariant_violation!(
                 "Failed looking up input SUI in SUI conservation checking for input with \
                      type {:?}: {e:#?}",
@@ -459,7 +545,7 @@ fn get_input_sui(
                 "Failed looking up dynamic field {id} in SUI conservation checking"
             );
         };
-        obj.get_total_sui(layout_resolver).map_err(|e| {
+        get_total_sui(&obj, layout_resolver).map_err(|e| {
             make_invariant_violation!(
                 "Failed looking up input SUI in SUI conservation checking for type \
                      {:?}: {e:#?}",
@@ -487,8 +573,7 @@ impl InvariantChecker {
         if store.post_execution_check_inputs.is_genesis || Mode::skip_conservation_checks() {
             return Ok(());
         }
-        let simple_conservation_checks = store.protocol_config().simple_conservation_checks();
-        self.check_sui_conserved(store, simple_conservation_checks, cost_summary)
+        self.check_sui_conserved(store, cost_summary)
             .and_then(|()| {
                 if enable_expensive_checks {
                     let mut layout_resolver =
@@ -511,10 +596,6 @@ impl InvariantChecker {
         &self,
         store: &TemporaryStore<'_>,
     ) -> Result<(), ExecutionError> {
-        if !store.protocol_config().harden_linkage_consistency() {
-            return Ok(());
-        }
-
         let Some(declared) = &store.post_execution_check_inputs.declared_packages else {
             return Ok(());
         };
@@ -555,17 +636,21 @@ impl InvariantChecker {
         store: &TemporaryStore<'_>,
         sender: &SuiAddress,
         sponsor: &Option<SuiAddress>,
-        gas_charger: &GasCharger,
+        charged_gas: &ChargedGas,
         is_epoch_change: bool,
     ) -> SuiResult<()> {
         // The funds-accumulator reservation budget is shared with the conservation checks; see
         // `Self::check_address_balance_changes`.
         let input_reservations = &store.post_execution_check_inputs.input_reservations;
-        let gas_objs: HashSet<&ObjectID> = gas_charger.used_coins().map(|g| &g.0).collect();
+        let gas_objs: HashSet<&ObjectID> = charged_gas.used_coins.iter().map(|g| &g.0).collect();
         let gas_owner = sponsor.as_ref().unwrap_or(sender);
 
-        // mark input objects as authenticated
-        let objects_authenticated_for_mutation: HashSet<SuiAddress> = store
+        let mut authenticated_for_mutation = MutationAuthorization::new(*sender, *sponsor);
+        let seize_auths =
+            sender_seize_auths(*sender, store.cur_epoch, store.input_objects.values());
+
+        // Mark input objects as authenticated.
+        let objects_authenticated_for_mutation = store
             .input_objects
             .iter()
             .filter_map(|(id, obj)| {
@@ -578,7 +663,11 @@ impl InvariantChecker {
                                 "Gas object must be owned by sender or sponsor"
                             );
                         } else {
-                            assert!(sender == a, "Input object must be owned by sender");
+                            assert!(
+                                sender == a
+                                    || seized_coin_address(&seize_auths, *sender, obj).is_some(),
+                                "Input object must be owned by sender or seized with a SeizeAuth"
+                            );
                         }
                         Some(id)
                     }
@@ -619,42 +708,55 @@ impl InvariantChecker {
                 store.mutable_input_refs.contains_key(id)
                     || store.non_exclusive_input_original_versions.contains_key(id)
             })
-            .copied()
+            .map(|id| (*id, ObjectKind::Input))
             // Add any object IDs generated in the object runtime during execution to the
             // authenticated set (i.e., new (non-package) objects, and possibly ephemeral UIDs).
-            .chain(self.generated_runtime_ids.iter().copied())
-            .map(SuiAddress::from)
-            .collect();
+            .chain(
+                self.generated_runtime_ids
+                    .iter()
+                    .map(|id| (*id, ObjectKind::Dynamic)),
+            );
 
-        // Add sender and sponsor (if present) to authenticated set
-        let mut authenticated_for_mutation = {
-            assert!(
-                !objects_authenticated_for_mutation.contains(sender),
-                "Sender cannot be an object"
-            );
-            assert!(
-                sponsor
-                    .is_none_or(|sponsor| !objects_authenticated_for_mutation.contains(&sponsor)),
-                "Sponsor cannot be an object"
-            );
-            let mut s = objects_authenticated_for_mutation.clone();
-            s.insert(*sender);
-            if let Some(sponsor) = sponsor {
-                s.insert(*sponsor);
-            }
-            s
+        for (id, kind) in objects_authenticated_for_mutation {
+            authenticated_for_mutation.insert_authenticated_object(id, kind)?;
+        }
+
+        // A SeizeAuth authorizes Splits from an address that no signer owns, whether or not an
+        // object has that ID. Such a Split source is not walked, and its Splits are authorized
+        // below.
+        let is_seize_backed = |key: &(SuiAddress, TypeTag)| {
+            let Some(id) = store.post_execution_check_inputs.seize_auth_ids.get(key) else {
+                return false;
+            };
+            let Some(seize_auth) = store.input_objects.get(id) else {
+                return false;
+            };
+            is_seize_auth_for(seize_auth, key.0, &key.1)
         };
+        let object_funds_split_sources = store
+            .execution_results
+            .accumulator_events
+            .iter()
+            .filter_map(|event| {
+                let key = (event.write.address.address, event.write.address.ty.clone());
+                (matches!(&event.write.operation, AccumulatorOperation::Split)
+                    && matches!(&event.write.value, AccumulatorValue::Integer(_))
+                    && !is_seize_backed(&key))
+                .then_some(ObjectID::from(event.write.address.address))
+            })
+            .collect::<BTreeSet<_>>();
 
-        // check all modified objects are authenticated
-        let mut objects_to_authenticate = store
+        // Check that all modified objects and object-funds split sources are authenticated.
+        let mut writes_to_authenticate = store
             .execution_results
             .modified_objects
             .iter()
+            .chain(object_funds_split_sources.iter())
             .copied()
             .collect::<Vec<_>>();
 
-        while let Some(to_authenticate) = objects_to_authenticate.pop() {
-            if authenticated_for_mutation.contains(&to_authenticate.into()) {
+        while let Some(to_authenticate) = writes_to_authenticate.pop() {
+            if authenticated_for_mutation.is_authenticated(to_authenticate) {
                 // object has already been authenticated
                 continue;
             }
@@ -668,10 +770,16 @@ impl InvariantChecker {
                 // It's non-wrapped, so check the owner -- we can load the object from the
                 // store.
                 let Some(old_obj) = store.store.get_object(&to_authenticate) else {
+                    // A split source is an untyped address and can represent an ordinary
+                    // address-balance withdrawal, which has no corresponding object. Leave it
+                    // unauthenticated for the reservation/gas checks below.
+                    if object_funds_split_sources.contains(&to_authenticate) {
+                        continue;
+                    }
                     panic!(
                         "Failed to load object {to_authenticate:?}.\n \
                          If it cannot be loaded, we would expect it to be in the wrapped object map: {:#?}",
-                        &self.wrapped_object_containers
+                        self.wrapped_object_containers
                     )
                 };
 
@@ -717,17 +825,19 @@ impl InvariantChecker {
                 }
             };
 
-            // we now assume the object is authenticated and check the parent
-            authenticated_for_mutation.insert(to_authenticate.into());
-            objects_to_authenticate.push(parent);
+            // Inputs were authenticated before the ownership walk, so any remaining object was
+            // discovered dynamically through an ownership chain.
+            authenticated_for_mutation
+                .insert_authenticated_object(to_authenticate, ObjectKind::Dynamic)?;
+            writes_to_authenticate.push(parent);
         }
 
         // Check that all funds accumulator splits are authorized
         let sui_balance_type =
             sui_types::balance::Balance::type_tag(sui_types::gas_coin::GAS::type_tag());
         let gas_payment_address_balance =
-            gas_charger
-                .gas_payment_location()
+            charged_gas
+                .charge_location
                 .and_then(|location| match location {
                     PaymentLocation::Coin(_) => None,
                     PaymentLocation::AddressBalance(address) => Some(address),
@@ -767,7 +877,8 @@ impl InvariantChecker {
             // Authorized if it is:
             // - A merge/deposit (anyone can deposit)
             // - A withdrawal
-            //   - with a corresponding input reservation (the signer's or allowance-backed)
+            //   - with a corresponding input reservation (the signer's, allowance-backed, or
+            //     SeizeAuth-backed)
             //   - from an object authenticated for mutation
             //   - for the gas payment (potentially from a GasCoin send_funds transfer)
             let authorized = match event.write.operation {
@@ -776,9 +887,10 @@ impl InvariantChecker {
                     let is_authorized_input_reservation = input_reservations.contains_key(&key)
                         && (address == *sender
                             || address == *gas_owner
-                            || is_allowance_backed(&key));
+                            || is_allowance_backed(&key)
+                            || is_seize_backed(&key));
                     is_authorized_input_reservation
-                        || objects_authenticated_for_mutation.contains(&address)
+                        || authenticated_for_mutation.is_authenticated_as_object(address)
                         || (*type_tag == sui_balance_type
                             && gas_payment_address_balance
                                 .is_some_and(|gas_addr| gas_addr == address))
@@ -787,8 +899,9 @@ impl InvariantChecker {
             assert!(
                 authorized,
                 "Unauthenticated funds-accumulator Split at address {address} for type \
-                 {type_tag}: no signer or allowance-backed input reservation, address is not an \
-                 authenticated object, and it is not the final gas payment address balance"
+                 {type_tag}: no signer, allowance-backed, or SeizeAuth-backed input reservation, \
+                 address is not an authenticated object, and it is not the final gas payment \
+                 address balance"
             );
         }
 
@@ -798,7 +911,7 @@ impl InvariantChecker {
         // zero) since it occurs only in the case where the gas coin is transferred via send_funds
         for (key, change) in funds_net_changes {
             // skip if deposit or for an object
-            if change >= 0 || objects_authenticated_for_mutation.contains(&key.0) {
+            if change >= 0 || authenticated_for_mutation.is_authenticated_as_object(key.0) {
                 continue;
             }
             let reservation = input_reservations.get(&key).copied().unwrap_or(0) as u128;

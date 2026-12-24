@@ -1,48 +1,35 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::ops::Bound;
-use std::ops::RangeBounds;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use anyhow::Context as _;
 use async_graphql::Context;
 use async_graphql::Object;
-use diesel::prelude::QueryableByName;
-use diesel::sql_types::BigInt;
-use itertools::Itertools;
 use prost_types::FieldMask;
-use serde::Deserialize;
-use serde::Serialize;
-use sui_indexer_alt_reader::alpha_ledger_grpc_reader::AlphaLedgerGrpcReader;
-use sui_indexer_alt_reader::alpha_ledger_grpc_reader::StreamPage;
 use sui_indexer_alt_reader::kv_loader::KvLoader;
-use sui_indexer_alt_reader::pg_reader::PgReader;
+use sui_indexer_alt_reader::ledger_grpc_reader::LedgerGrpcReader;
 use sui_rpc::field::FieldMaskUtil;
 use sui_rpc::proto::sui::rpc::v2;
-use sui_rpc_cursor::CursorKind;
-use sui_rpc_cursor::CursorToken;
-use sui_rpc_cursor::Position;
 use sui_sdk_types::Event as SdkEvent;
-use sui_sql_macro::query;
 use sui_types::base_types::SuiAddress as NativeSuiAddress;
 use sui_types::digests::TransactionDigest;
 use sui_types::event::Event as NativeEvent;
 use tokio::sync::OnceCell;
 
 use crate::api::scalars::base64::Base64;
-use crate::api::scalars::cursor::ByteCursor;
-use crate::api::scalars::cursor::JsonCursor;
-use crate::api::scalars::cursor::MultiCursor;
 use crate::api::scalars::cursor::OpaqueCursor;
 use crate::api::scalars::date_time::DateTime;
 use crate::api::scalars::uint53::UInt53;
 use crate::api::types::address::Address;
-use crate::api::types::available_range::AvailableRangeKey;
 use crate::api::types::checkpoint::filter::checkpoint_bounds;
 use crate::api::types::event::filter::EventFilter;
+use crate::api::types::ledger_cursor::EventKey;
+use crate::api::types::ledger_cursor::LedgerToken;
+use crate::api::types::ledger_cursor::scan::LedgerPage;
+use crate::api::types::ledger_cursor::scan::scan;
 use crate::api::types::lookups::CheckpointBounds;
-use crate::api::types::lookups::TxBoundsCursor;
 use crate::api::types::move_module::MoveModule;
 use crate::api::types::move_package::MovePackage;
 use crate::api::types::move_type::MoveType;
@@ -53,34 +40,13 @@ use crate::extensions::query_limits;
 use crate::pagination::Page;
 use crate::pagination::StreamConnection;
 use crate::scope::Scope;
-use crate::task::watermark::Watermarks;
 
 pub(crate) mod filter;
-mod lookups;
 
-#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Debug, PartialOrd, Ord, Copy)]
-pub struct EventCursor {
-    #[serde(rename = "t")]
-    pub tx_sequence_number: u64,
-    /// `u32` matches the primary format's `event_index` bound: legitimate values are event array
-    /// indices, capped by `max_num_event_emit` in the protocol config.
-    #[serde(rename = "e")]
-    pub ev_sequence_number: u32,
-}
+/// A decoded event cursor.
+pub type EventToken = LedgerToken<EventKey>;
 
-/// Validated event cursor coordinates.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EventToken {
-    /// Tracks the originating `CursorToken`'s kind, so it can be reproduced on re-encode.
-    kind: CursorKind,
-    checkpoint: u64,
-    tx_seq: u64,
-    event_index: u32,
-}
-
-/// Compatibility dispatch over the on-wire cursor formats: `CursorToken` (primary) or the
-/// legacy JSON cursor (secondary).
-pub type CEvent = MultiCursor<OpaqueCursor<EventToken>, JsonCursor<EventCursor>>;
+pub type CEvent = OpaqueCursor<EventToken>;
 
 #[derive(Clone)]
 pub(crate) struct Event {
@@ -183,7 +149,9 @@ impl Event {
 }
 
 impl Event {
-    /// Paginates events based on the provided filters and page parameters.
+    /// Paginates events based on the provided filters and page parameters, served by the ledger
+    /// gRPC List APIs. Pages may be partially filled, with valid cursors if there are more pages to
+    /// paginate through.
     ///
     /// Returns empty results when no checkpoint is set in scope (e.g. execution scope).
     pub(crate) async fn paginate(
@@ -194,75 +162,6 @@ impl Event {
     ) -> Result<StreamConnection<Event>, RpcError> {
         query_limits::rich::debit(ctx)?;
 
-        if let Some(reader) = ctx.data_opt::<AlphaLedgerGrpcReader>() {
-            return Self::paginate_grpc(reader, scope, page, filter).await;
-        }
-
-        let pg_reader: &PgReader = ctx.data()?;
-
-        let watermarks: &Arc<Watermarks> = ctx.data()?;
-        let available_range_key = AvailableRangeKey {
-            type_: "Query".to_string(),
-            field: Some("events".to_string()),
-            filters: Some(filter.active_filters()),
-        };
-        let reader_lo = available_range_key.reader_lo(watermarks)?;
-
-        let Some(mut query) = filter.tx_bounds(ctx, &scope, reader_lo, &page).await? else {
-            return Ok(StreamConnection::empty());
-        };
-
-        #[derive(QueryableByName)]
-        struct TxSequenceNumber(
-            #[diesel(sql_type = BigInt, column_name = "tx_sequence_number")] i64,
-        );
-
-        query += filter.query()?;
-        query += query!(
-            r#" ORDER BY tx_sequence_number {} LIMIT {BigInt}"#,
-            page.order_by_direction(),
-            page.limit_with_overhead() as i64,
-        );
-
-        let mut conn = pg_reader
-            .connect()
-            .await
-            .context("Failed to connect to database")?;
-
-        let tx_sequence_numbers: Vec<u64> = conn
-            .results(query)
-            .await
-            .context("Failed to execute query")?
-            .into_iter()
-            .map(|tx_seq: TxSequenceNumber| tx_seq.0 as u64)
-            .unique()
-            .collect();
-
-        let events = lookups::events_from_sequence_numbers(
-            &scope,
-            ctx,
-            &page,
-            &tx_sequence_numbers,
-            &filter,
-        )
-        .await?;
-
-        page.paginate_results(
-            events,
-            |(c, _)| EventToken::cursor(0, c.tx_sequence_number, c.ev_sequence_number),
-            |(_, e)| Ok(e),
-        )
-        .map(Into::into)
-    }
-
-    /// Serve event pagination by streaming gRPC. Returns pages that may be partially filled,
-    /// with valid cursors if there are more pages to paginate through.
-    async fn paginate_grpc(
-        reader: &AlphaLedgerGrpcReader,
-        scope: Scope,
-        page: Page<CEvent>,
-        filter: EventFilter,
-    ) -> Result<StreamConnection<Event>, RpcError> {
         if page.limit() == 0 {
             return Ok(StreamConnection::empty());
         }
@@ -285,187 +184,77 @@ impl Event {
             return Ok(StreamConnection::empty());
         };
 
-        let result = Self::scan_grpc(reader, cp_bounds, &page, &filter).await?;
+        let reader: &LedgerGrpcReader = ctx.data()?;
+        let result = Self::scan_grpc(
+            reader,
+            cp_bounds,
+            &page,
+            page.limit_with_lookahead(),
+            &filter,
+        )
+        .await?;
 
         build_grpc_connection(scope, &page, result)
     }
 
-    /// Scan a page of events over the checkpoint range `cp_bounds` via the streaming gRPC List API.
-    /// Computing checkpoint bounds is the caller's responsibility; an unbounded end scans forward to
-    /// whatever is indexed. Items are returned in scan order (descending when paginating from the
-    /// back).
+    /// Scan up to `limit` events from `page`'s cursors over the checkpoint range `cp_bounds` via the
+    /// streaming gRPC List API. Computing checkpoint bounds is the caller's responsibility. Items
+    /// are returned in scan order (descending when paginating from the back).
     pub(crate) async fn scan_grpc(
-        reader: &AlphaLedgerGrpcReader,
-        cp_bounds: impl RangeBounds<u64>,
+        reader: &LedgerGrpcReader,
+        cp_bounds: RangeInclusive<u64>,
         page: &Page<CEvent>,
+        limit: usize,
         filter: &EventFilter,
-    ) -> Result<StreamPage<v2::Event>, RpcError> {
-        // Extract the cursor and pass through to grpc.
-        let after = page.after().map(|c| CursorToken::from(&c.token()).encode());
-        // Pg-minted cursors set checkpoint as 0 (as do legacy JSON cursors, which carry no
-        // checkpoint at all). Substitute the checkpoint with u64::max on the `before` bound to
-        // avoid collapsing the checkpoint window.
-        let before = page.before().map(|c| {
-            let mut token = c.token();
-            if token.checkpoint == 0 && (token.tx_seq != 0 || token.event_index != 0) {
-                token.checkpoint = u64::MAX;
-            }
-            CursorToken::from(&token).encode()
-        });
+    ) -> Result<LedgerPage<v2::Event, CEvent>, RpcError> {
+        let filter = filter.to_grpc_filter()?;
+        scan(page, cp_bounds, limit, event_key, |scan| async move {
+            let mut request = v2::ListEventsRequest::default();
+            // Everything the GraphQL node needs rides on the stream item: the event envelope and
+            // its place (the timestamp resolves lazily via a timestamp-only KV lookup).
+            request.read_mask = Some(FieldMask::from_paths([
+                "contents",
+                "event_type",
+                "package_id",
+                "module",
+                "sender",
+                "transaction_digest",
+                "event_index",
+                "transaction_index",
+                "checkpoint",
+            ]));
+            request.start_checkpoint = Some(scan.start.checkpoint);
+            request.start_transaction_index = scan.start.transaction_index;
+            request.start_event_index = scan.start.event_index;
+            request.end_checkpoint = Some(scan.end.checkpoint);
+            request.end_transaction_index = scan.end.transaction_index;
+            request.end_event_index = scan.end.event_index;
+            request.filter = filter;
+            request.options = Some(scan.options);
 
-        let mut options = v2::QueryOptions::default();
-        options.limit = Some(page.limit() as u32);
-        options.after = after;
-        options.before = before;
-        options.ordering = Some(if page.is_from_front() {
-            v2::Ordering::Ascending as i32
-        } else {
-            v2::Ordering::Descending as i32
-        });
-
-        let mut request = v2::ListEventsRequest::default();
-        // Everything the GraphQL node needs rides on the stream item: the event envelope and its
-        // position (the timestamp resolves lazily via a timestamp-only KV lookup).
-        request.read_mask = Some(FieldMask::from_paths([
-            "contents",
-            "event_type",
-            "package_id",
-            "module",
-            "sender",
-            "transaction_digest",
-            "event_index",
-        ]));
-        request.start_checkpoint = match cp_bounds.start_bound() {
-            Bound::Included(&s) => Some(s),
-            Bound::Excluded(&s) => Some(s.saturating_add(1)),
-            Bound::Unbounded => None,
-        };
-        request.end_checkpoint = match cp_bounds.end_bound() {
-            Bound::Included(&e) => Some(e.saturating_add(1)),
-            Bound::Excluded(&e) => Some(e),
-            Bound::Unbounded => None,
-        };
-        request.filter = filter.to_grpc_filter()?;
-        request.options = Some(options);
-
-        Ok(reader
-            .list_events(request)
-            .await
-            .context("Failed to list events")?)
-    }
-}
-
-impl EventToken {
-    /// Mint the edge cursor for the event at the given coordinates.
-    pub(crate) fn cursor(checkpoint: u64, tx_seq: u64, event_index: u32) -> CEvent {
-        CEvent::new(OpaqueCursor::new(Self {
-            kind: CursorKind::Item,
-            checkpoint,
-            tx_seq,
-            event_index,
-        }))
-    }
-}
-
-impl CEvent {
-    pub(crate) fn ev_sequence_number(&self) -> u32 {
-        match self {
-            CEvent::Primary(c) => c.event_index,
-            CEvent::Secondary(c) => c.ev_sequence_number,
-        }
-    }
-
-    /// View the cursor as validated event coordinates, regardless of wire format. Legacy JSON
-    /// cursors carry no checkpoint, so their hint defaults to 0 (unknown).
-    fn token(&self) -> EventToken {
-        match self {
-            CEvent::Primary(c) => (**c).clone(),
-            CEvent::Secondary(c) => EventToken {
-                kind: CursorKind::Item,
-                checkpoint: 0,
-                tx_seq: c.tx_sequence_number,
-                event_index: c.ev_sequence_number,
-            },
-        }
-    }
-}
-
-impl ByteCursor for EventToken {
-    fn decode_cursor(bytes: &[u8]) -> anyhow::Result<Self> {
-        CursorToken::decode(bytes)?.try_into()
-    }
-
-    fn encode_cursor(&self) -> bytes::Bytes {
-        CursorToken::from(self).encode()
-    }
-}
-
-impl From<&CEvent> for CursorToken {
-    fn from(cursor: &CEvent) -> Self {
-        CursorToken::from(&cursor.token())
-    }
-}
-
-impl From<&EventToken> for CursorToken {
-    fn from(token: &EventToken) -> Self {
-        CursorToken {
-            kind: token.kind,
-            position: Position::Events {
-                checkpoint: token.checkpoint,
-                tx_seq: token.tx_seq,
-                event_index: token.event_index,
-            },
-        }
-    }
-}
-
-impl TryFrom<CursorToken> for EventToken {
-    type Error = anyhow::Error;
-
-    fn try_from(token: CursorToken) -> anyhow::Result<Self> {
-        let Position::Events {
-            checkpoint,
-            tx_seq,
-            event_index,
-        } = token.position
-        else {
-            anyhow::bail!("invalid cursor");
-        };
-        Ok(Self {
-            kind: token.kind,
-            checkpoint,
-            tx_seq,
-            event_index,
+            reader
+                .list_events(request)
+                .await
+                .context("Failed to list events")
         })
+        .await
     }
 }
 
-impl TryFrom<CursorToken> for CEvent {
-    type Error = anyhow::Error;
-
-    fn try_from(token: CursorToken) -> anyhow::Result<Self> {
-        Ok(Self::new(OpaqueCursor::new(EventToken::try_from(token)?)))
-    }
-}
-
-impl Eq for CEvent {}
-
-/// Cursors minted by different paths disagree on the checkpoint hint (and kind), so pagination
-/// only compares the event coordinates.
-impl PartialEq for CEvent {
-    fn eq(&self, other: &Self) -> bool {
-        (self.tx_sequence_number(), self.ev_sequence_number())
-            == (other.tx_sequence_number(), other.ev_sequence_number())
-    }
-}
-
-impl TxBoundsCursor for CEvent {
-    fn tx_sequence_number(&self) -> u64 {
-        match self {
-            CEvent::Primary(c) => c.tx_seq,
-            CEvent::Secondary(c) => c.tx_sequence_number,
-        }
-    }
+/// Where a `ListEvents` item sits: its transaction's checkpoint and index within it, and its index
+/// among the transaction's events.
+fn event_key(payload: &v2::Event) -> anyhow::Result<EventKey> {
+    Ok(EventKey {
+        checkpoint: payload
+            .checkpoint
+            .context("ListEvents item missing checkpoint")?,
+        transaction_index: payload
+            .transaction_index
+            .context("ListEvents item missing transaction_index")?,
+        event_index: payload
+            .event_index
+            .context("ListEvents item missing event_index")?,
+    })
 }
 
 /// Hydrate an `Event` node from a `ListEvents` stream item. The read mask requests everything the
@@ -498,14 +287,14 @@ pub(crate) fn event_from_stream_item(scope: Scope, payload: &v2::Event) -> Resul
     })
 }
 
-/// Build a `StreamConnection<Event>` from draining a bitmap-scan page, hydrating each edge's event from
-/// the stream item itself.
+/// Build a `StreamConnection<Event>` from a page of a `ListEvents` stream, hydrating each edge's
+/// event from the stream item itself.
 ///
 /// Edges are returned in ascending order.
 fn build_grpc_connection(
     scope: Scope,
     page: &Page<CEvent>,
-    result: StreamPage<v2::Event>,
+    result: LedgerPage<v2::Event, CEvent>,
 ) -> Result<StreamConnection<Event>, RpcError> {
     page.paginate_stream_results(result, |payload| {
         event_from_stream_item(scope.clone(), payload)
@@ -514,43 +303,46 @@ fn build_grpc_connection(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     use async_graphql::connection::CursorType;
+    use bytes::Bytes;
     use fastcrypto::encoding::Base58;
     use fastcrypto::encoding::Base64 as B64;
     use fastcrypto::encoding::Encoding;
-    use sui_indexer_alt_reader::alpha_ledger_grpc_reader::PageItem;
+    use sui_indexer_alt_reader::ledger_grpc_reader::PageBoundary;
+    use sui_indexer_alt_reader::ledger_grpc_reader::PageItem;
+    use sui_indexer_alt_reader::ledger_grpc_reader::StreamPage;
+    use sui_rpc::proto::sui::rpc::v2::QueryEndReason as End;
     use sui_types::base_types::ObjectID;
     use sui_types::parse_sui_struct_tag;
 
+    use crate::api::types::ledger_cursor::Point;
+    use crate::api::types::ledger_cursor::scan::PositionFields;
+    use crate::api::types::ledger_cursor::scan::ScanPlan;
+    use crate::api::types::ledger_cursor::scan::ScanRequest;
+    use crate::api::types::transaction::TransactionToken;
     use crate::pagination::PageLimits;
 
-    /// Legacy pg-style cursor: a JSON-encoded `EventCursor`.
-    fn legacy_cursor(tx_sequence_number: u64, ev_sequence_number: u32) -> CEvent {
-        CEvent::Secondary(JsonCursor::new(EventCursor {
-            tx_sequence_number,
-            ev_sequence_number,
-        }))
-    }
+    use super::*;
 
-    fn ev_position(checkpoint: u64, tx_seq: u64, event_index: u32) -> Position {
-        Position::Events {
+    fn key(checkpoint: u64, transaction_index: u64, event_index: u32) -> EventKey {
+        EventKey {
             checkpoint,
-            tx_seq,
+            transaction_index,
             event_index,
         }
     }
 
-    /// Build a synthetic `PageItem` pointing at `event_index` of the zero-digest
-    /// transaction, with the provided resume cursor.
-    fn ev_item(event_index: u32, cursor: CursorToken) -> PageItem<v2::Event> {
+    /// A `ListEvents` item at `key`, from the zero-digest transaction, carrying `cursor` as its
+    /// ledger cursor.
+    fn ev_item(cursor: &'static [u8], key: EventKey) -> PageItem<v2::Event> {
         let mut contents = v2::Bcs::default();
         contents.value = Some(Default::default());
 
         let mut payload = v2::Event::default();
         payload.transaction_digest = Some(Base58::encode(TransactionDigest::default().inner()));
-        payload.event_index = Some(event_index);
+        payload.checkpoint = Some(key.checkpoint);
+        payload.transaction_index = Some(key.transaction_index);
+        payload.event_index = Some(key.event_index);
         payload.package_id = Some(ObjectID::ZERO.to_canonical_string(true));
         payload.module = Some("m".to_string());
         payload.sender = Some(NativeSuiAddress::ZERO.to_string());
@@ -558,178 +350,98 @@ mod tests {
         payload.contents = Some(contents);
         PageItem {
             payload,
-            cursor: cursor.encode(),
+            cursor: Bytes::from_static(cursor),
+            position: v2::LedgerPosition::default()
+                .with_checkpoint(key.checkpoint)
+                .with_transaction_index(key.transaction_index)
+                .with_event_index(key.event_index + 1),
         }
     }
 
-    /// The GraphQL cursor string that `build_grpc_connection` mints for raw server cursor
-    /// bytes.
-    fn graphql_cursor(token: CursorToken) -> String {
-        let token: EventToken = token.try_into().expect("events cursor");
-        CEvent::new(OpaqueCursor::new(token)).encode_cursor()
+    fn page(
+        first: Option<u64>,
+        after: Option<CEvent>,
+        last: Option<u64>,
+        before: Option<CEvent>,
+    ) -> Page<CEvent> {
+        let limits = PageLimits {
+            default: 10,
+            max: 100,
+        };
+        Page::from_params(&limits, first, after, last, before).expect("valid page")
     }
 
-    fn page_limits(limit: u64) -> PageLimits {
-        PageLimits {
-            default: limit as u32,
-            max: limit as u32,
-        }
+    fn connection(
+        page: &Page<CEvent>,
+        items: Vec<PageItem<v2::Event>>,
+        end: End,
+    ) -> Result<StreamConnection<Event>, RpcError> {
+        let stream = StreamPage::for_test(items, None, None, Some(end));
+        let result = ScanPlan::new(page, 0..=100).page(stream, event_key)?;
+        build_grpc_connection(Scope::for_tests(), page, result)
     }
 
-    /// Build a `Page<CEvent>` going forwards (`first: N`, no `after`/`before`).
-    fn forward_page(limit: u64) -> Page<CEvent> {
-        Page::from_params(&page_limits(limit), Some(limit), None, None, None)
-            .expect("constructing forward Page<CEvent>")
+    /// The request `page` sends over checkpoints 0 to 100.
+    fn scan_request(page: &Page<CEvent>) -> ScanRequest {
+        ScanPlan::new(page, 0..=100)
+            .request(page.limit_with_lookahead())
+            .expect("non-empty range")
     }
 
-    /// Build a `Page<CEvent>` going backwards (`last: N`, no `after`/`before`).
-    fn backward_page(limit: u64) -> Page<CEvent> {
-        Page::from_params(&page_limits(limit), None, None, Some(limit), None)
-            .expect("constructing backward Page<CEvent>")
-    }
-
-    /// Forward page opened from an `after` cursor (`first: N, after: <cursor>`).
-    fn forward_page_after(limit: u64, after: CEvent) -> Page<CEvent> {
-        Page::from_params(&page_limits(limit), Some(limit), Some(after), None, None)
-            .expect("constructing forward Page with after")
-    }
-
-    /// Backward page opened from a `before` cursor (`last: N, before: <cursor>`).
-    fn backward_page_before(limit: u64, before: CEvent) -> Page<CEvent> {
-        Page::from_params(&page_limits(limit), None, None, Some(limit), Some(before))
-            .expect("constructing backward Page with before")
+    /// The place of each edge, read back from its cursor.
+    fn edge_keys(conn: &StreamConnection<Event>) -> Vec<EventKey> {
+        conn.edges
+            .iter()
+            .map(|edge| {
+                match CEvent::decode_cursor(&edge.cursor)
+                    .expect("valid cursor")
+                    .point()
+                {
+                    Point::At(key) => key,
+                    point => panic!("expected an item cursor, got {point:?}"),
+                }
+            })
+            .collect()
     }
 
     #[test]
-    fn primary_cursor_roundtrips() {
-        let cursor = EventToken::cursor(1, 2, 3);
+    fn owned_cursor_roundtrips() {
+        let cursor = EventToken::at(key(1, 2, 3));
         let decoded = CEvent::decode_cursor(&cursor.encode_cursor()).expect("valid cursor");
-        assert_eq!(decoded.tx_sequence_number(), 2);
-        assert_eq!(decoded.ev_sequence_number(), 3);
-        assert_eq!(decoded, cursor);
+        assert_eq!(decoded.point(), Point::At(key(1, 2, 3)));
     }
 
-    /// Pagination equality keys off the event coordinates only: legacy cursors and grpc cursors
-    /// minted with different checkpoint hints all compare equal at the same position.
+    /// A cursor for another type, or in the protobuf format earlier releases issued, must not
+    /// decode as an event cursor.
     #[test]
-    fn equality_ignores_checkpoint_hint() {
-        assert_eq!(legacy_cursor(2, 3), EventToken::cursor(0, 2, 3));
-        assert_eq!(EventToken::cursor(7, 2, 3), EventToken::cursor(0, 2, 3));
-        assert_eq!(legacy_cursor(2, 3), EventToken::cursor(100, 2, 3));
-        assert_ne!(legacy_cursor(2, 4), EventToken::cursor(0, 2, 3));
-    }
+    fn rejects_other_cursor_types() {
+        // kind=ITEM, events { checkpoint: 11, tx_seq: 12, event_index: 13 }.
+        let protobuf = [0x28, 0x01, 0x42, 0x06, 0x08, 0x0b, 0x10, 0x0c, 0x18, 0x0d];
+        assert!(CEvent::decode_cursor(&B64::encode(protobuf)).is_err());
 
-    /// Legacy cursors carrying an event index beyond `u32` were never minted by a server (indices
-    /// are capped by `max_num_event_emit`) and must fail to parse.
-    #[test]
-    fn rejects_oversized_legacy_event_index() {
-        let bytes = format!(r#"{{"t":2,"e":{}}}"#, u64::MAX);
-        let encoded = B64::encode(bytes.as_bytes());
-        assert!(CEvent::decode_cursor(&encoded).is_err());
-    }
-
-    /// A token scoped to another endpoint must not decode as an event cursor.
-    #[test]
-    fn rejects_wrong_variant_cursor() {
-        let token = CursorToken::item(Position::Transactions {
-            checkpoint: 1,
-            tx_seq: 2,
-        });
-        let encoded = B64::encode(token.encode());
-        assert!(CEvent::decode_cursor(&encoded).is_err());
-    }
-
-    /// Legacy JSON cursors carry no checkpoint; the coordinate view defaults the hint to 0.
-    #[test]
-    fn legacy_cursor_token_defaults_checkpoint_zero() {
-        let token = legacy_cursor(2, 3).token();
-        assert_eq!(token.kind, CursorKind::Item);
-        assert_eq!(token.checkpoint, 0);
-        assert_eq!(token.tx_seq, 2);
-        assert_eq!(token.event_index, 3);
-    }
-
-    /// Empty connection surfaces cursors if provided by the streamed page.
-    #[test]
-    fn empty_page_surfaces_boundary_cursors() {
-        let scope = Scope::for_tests();
-        let page = forward_page(10);
-        let result = StreamPage::<v2::Event>::for_test(
-            Vec::new(),
-            Some(CursorToken::boundary(ev_position(1, 10, 0)).encode()),
-            Some(CursorToken::boundary(ev_position(2, 20, 0)).encode()),
-            None,
-        );
-
-        let conn = build_grpc_connection(scope, &page, result).expect("connection built");
-        assert!(conn.edges.is_empty());
-        assert!(!conn.page_info.has_previous_page);
-        assert!(conn.page_info.has_next_page);
-
-        let start = conn.page_info.start_cursor.expect("start cursor set");
-        let end = conn.page_info.end_cursor.expect("end cursor set");
-        assert_ne!(start, end, "start and end cursors should be different");
-    }
-
-    /// Order of cursors on connection should be swapped from streamed page.
-    #[test]
-    fn empty_page_backward_correct_cursors() {
-        let scope = Scope::for_tests();
-        let page = backward_page(10);
-        // Descending stream: the first watermark the stream reports is the high end.
-        let result = StreamPage::<v2::Event>::for_test(
-            Vec::new(),
-            Some(CursorToken::boundary(ev_position(2, 20, 0)).encode()),
-            Some(CursorToken::boundary(ev_position(1, 10, 0)).encode()),
-            None,
-        );
-
-        let conn = build_grpc_connection(scope, &page, result).expect("connection built");
-        assert!(conn.edges.is_empty());
-        assert!(conn.page_info.has_previous_page);
-        assert!(!conn.page_info.has_next_page);
-
-        let start = conn.page_info.start_cursor.expect("start cursor set");
-        let end = conn.page_info.end_cursor.expect("end cursor set");
-        assert_eq!(
-            start,
-            graphql_cursor(CursorToken::boundary(ev_position(1, 10, 0)))
-        );
-        assert_eq!(
-            end,
-            graphql_cursor(CursorToken::boundary(ev_position(2, 20, 0)))
-        );
+        let owned = TransactionToken::checkpoint_start(1).encode_cursor();
+        assert!(CEvent::decode_cursor(&owned).is_err());
     }
 
     #[test]
     fn non_empty_page_uses_edge_cursors_and_hydrates_nodes() {
-        let scope = Scope::for_tests();
-        let page = forward_page(10);
-        let result = StreamPage::<v2::Event>::for_test(
-            vec![
-                ev_item(0, CursorToken::item(ev_position(1, 1, 0))),
-                ev_item(1, CursorToken::item(ev_position(1, 1, 1))),
-                ev_item(2, CursorToken::item(ev_position(1, 1, 2))),
-            ],
-            None,
-            None,
-            Some(v2::QueryEndReason::CheckpointBound),
-        );
-
-        let conn = build_grpc_connection(scope, &page, result).expect("connection built");
-        assert_eq!(conn.edges.len(), 3);
-        // `CheckpointBound` means the range was exhausted — no forward continuation.
+        let page = page(Some(10), None, None, None);
+        let items = vec![
+            ev_item(b"e0", key(1, 4, 0)),
+            ev_item(b"e1", key(1, 4, 1)),
+            ev_item(b"e2", key(1, 4, 2)),
+        ];
+        let conn = connection(&page, items, End::CheckpointBound).expect("connection built");
+        assert_eq!(edge_keys(&conn), [key(1, 4, 0), key(1, 4, 1), key(1, 4, 2)]);
+        // `CheckpointBound` means the range was exhausted: no forward continuation.
         assert!(!conn.page_info.has_next_page);
-
-        let start = conn.page_info.start_cursor.expect("start set");
-        let end = conn.page_info.end_cursor.expect("end set");
         assert_eq!(
-            start, conn.edges[0].cursor,
-            "non-empty page should anchor start_cursor on first edge, not stream watermark"
+            conn.page_info.start_cursor.as_deref(),
+            Some(conn.edges[0].cursor.as_str())
         );
         assert_eq!(
-            end, conn.edges[2].cursor,
-            "non-empty page should anchor end_cursor on last edge, not stream watermark"
+            conn.page_info.end_cursor.as_deref(),
+            Some(conn.edges[2].cursor.as_str())
         );
 
         // Nodes carry the hydrated position and envelope; timestamps resolve lazily.
@@ -745,91 +457,35 @@ mod tests {
         }
     }
 
-    /// The read mask requests the full event envelope, so an item missing one of its fields
-    /// is an internal inconsistency, not an empty result.
+    /// The read mask requests the full event envelope and its place, so an item missing one of
+    /// them is an internal inconsistency, not an empty result.
     #[test]
     fn missing_payload_field_errors() {
-        let scope = Scope::for_tests();
-        let page = forward_page(10);
+        let page = page(Some(10), None, None, None);
+        let missing: [fn(&mut v2::Event); 3] = [
+            |event| event.contents = None,
+            |event| event.sender = None,
+            |event| event.transaction_index = None,
+        ];
 
-        let mut item = ev_item(0, CursorToken::item(ev_position(1, 1, 0)));
-        item.payload.contents = None;
-        let result = StreamPage::<v2::Event>::for_test(
-            vec![item],
-            None,
-            None,
-            Some(v2::QueryEndReason::CheckpointBound),
-        );
-        assert!(
-            build_grpc_connection(scope.clone(), &page, result).is_err(),
-            "missing event contents should error"
-        );
-
-        let mut item = ev_item(0, CursorToken::item(ev_position(1, 1, 0)));
-        item.payload.sender = None;
-        let result = StreamPage::<v2::Event>::for_test(
-            vec![item],
-            None,
-            None,
-            Some(v2::QueryEndReason::CheckpointBound),
-        );
-        assert!(
-            build_grpc_connection(scope, &page, result).is_err(),
-            "missing sender should error"
-        );
+        for strip in missing {
+            let mut item = ev_item(b"e0", key(1, 1, 0));
+            strip(&mut item.payload);
+            assert!(connection(&page, vec![item], End::CheckpointBound).is_err());
+        }
     }
 
-    #[test]
-    fn full_page_at_item_limit_signals_more() {
-        let scope = Scope::for_tests();
-        let page = forward_page(2);
-        let result = StreamPage::<v2::Event>::for_test(
-            vec![
-                ev_item(0, CursorToken::item(ev_position(1, 1, 0))),
-                ev_item(1, CursorToken::item(ev_position(1, 1, 1))),
-            ],
-            None,
-            None,
-            Some(v2::QueryEndReason::ItemLimit),
-        );
-
-        let conn = build_grpc_connection(scope, &page, result).expect("connection built");
-        assert_eq!(conn.edges.len(), 2);
-        assert!(
-            conn.page_info.has_next_page,
-            "full page + ItemLimit must report hasNextPage: true (has_more() is true)"
-        );
-    }
-
+    /// A descending page is reversed into ascending edges.
     #[test]
     fn descending_page_reverses_to_ascending_edges() {
-        let scope = Scope::for_tests();
-        let page = backward_page(10);
-        // Descending stream order: event indices 2, 1, 0 (highest position first).
-        let result = StreamPage::<v2::Event>::for_test(
-            vec![
-                ev_item(2, CursorToken::item(ev_position(1, 1, 2))),
-                ev_item(1, CursorToken::item(ev_position(1, 1, 1))),
-                ev_item(0, CursorToken::item(ev_position(1, 1, 0))),
-            ],
-            None,
-            None,
-            Some(v2::QueryEndReason::CheckpointBound),
-        );
-
-        let conn = build_grpc_connection(scope, &page, result).expect("connection built");
-        assert_eq!(conn.edges.len(), 3);
-        // After reversal, the *first* edge corresponds to the *lowest* position from the
-        // stream — i.e. the last item the stream emitted (event index 0).
-        let start = conn.page_info.start_cursor.expect("start set");
-        let end = conn.page_info.end_cursor.expect("end set");
-        assert_eq!(start, conn.edges[0].cursor);
-        assert_eq!(
-            start,
-            graphql_cursor(CursorToken::item(ev_position(1, 1, 0)))
-        );
-        assert_eq!(end, conn.edges[2].cursor);
-        assert_eq!(end, graphql_cursor(CursorToken::item(ev_position(1, 1, 2))));
+        let page = page(None, None, Some(10), None);
+        let items = vec![
+            ev_item(b"e2", key(1, 1, 2)),
+            ev_item(b"e1", key(1, 1, 1)),
+            ev_item(b"e0", key(1, 1, 0)),
+        ];
+        let conn = connection(&page, items, End::CheckpointBound).expect("connection built");
+        assert_eq!(edge_keys(&conn), [key(1, 1, 0), key(1, 1, 1), key(1, 1, 2)]);
         assert_eq!(
             conn.edges
                 .iter()
@@ -839,56 +495,66 @@ mod tests {
         );
     }
 
-    /// A forward page opened from an `after` cursor reports `hasPreviousPage: true`
-    /// (`page.after().is_some()`). `CheckpointBound` makes `has_more()` false, so the only
-    /// source of a `true` flag is the input cursor — not the stream.
+    /// An event cursor sends its place within its transaction: the scan starts at the next event
+    /// of its transaction, and ends before the cursor's own event when it is the `before` cursor.
     #[test]
-    fn forward_after_signals_previous_page() {
-        let scope = Scope::for_tests();
-        let page = forward_page_after(10, EventToken::cursor(1, 1, 0));
-        let result = StreamPage::<v2::Event>::for_test(
-            vec![ev_item(1, CursorToken::item(ev_position(1, 1, 1)))],
-            None,
-            None,
-            Some(v2::QueryEndReason::CheckpointBound),
+    fn point_cursor_sets_event_positions() {
+        let after = page(Some(10), Some(EventToken::at(key(3, 2, 1))), None, None);
+        let request = scan_request(&after);
+        assert_eq!(
+            request.start,
+            PositionFields {
+                checkpoint: 3,
+                transaction_index: Some(2),
+                event_index: Some(2),
+            }
         );
 
-        let conn = build_grpc_connection(scope, &page, result).expect("connection built");
-        assert!(
-            conn.page_info.has_previous_page,
-            "after cursor set → hasPreviousPage"
-        );
-        assert!(
-            !conn.page_info.has_next_page,
-            "CheckpointBound → no hasNextPage"
+        let before = page(None, None, Some(10), Some(EventToken::at(key(3, 2, 1))));
+        let request = scan_request(&before);
+        assert_eq!(
+            request.end,
+            PositionFields {
+                checkpoint: 4,
+                transaction_index: Some(2),
+                event_index: Some(1),
+            }
         );
     }
 
-    /// A backward page opened from a `before` cursor reports `hasNextPage: true`
-    /// (`page.before().is_some()`). `CheckpointBound` makes `has_more()` false, so the only
-    /// source of a `true` flag is the input cursor — not the stream.
+    /// A page that ends on a frame without an item, partway through a transaction's events, ends
+    /// at the reported position, and the next page starts there.
     #[test]
-    fn backward_before_signals_next_page() {
-        let scope = Scope::for_tests();
-        let page = backward_page_before(10, EventToken::cursor(1, 1, 2));
-        let result = StreamPage::<v2::Event>::for_test(
-            vec![
-                ev_item(1, CursorToken::item(ev_position(1, 1, 1))),
-                ev_item(0, CursorToken::item(ev_position(1, 1, 0))),
-            ],
+    fn boundary_within_a_transaction_resumes_at_its_position() {
+        let first = page(Some(10), None, None, None);
+        let boundary = PageBoundary {
+            cursor: Bytes::from_static(b"w"),
+            position: v2::LedgerPosition::default()
+                .with_checkpoint(3)
+                .with_transaction_index(2)
+                .with_event_index(4),
+        };
+        let stream = StreamPage::for_test(
+            vec![ev_item(b"e", key(3, 2, 1))],
             None,
-            None,
-            Some(v2::QueryEndReason::CheckpointBound),
+            Some(boundary),
+            Some(End::ScanLimit),
         );
+        let result = ScanPlan::new(&first, 0..=100)
+            .page(stream, event_key)
+            .expect("page minted");
+        let end = result.last_cursor.expect("resume cursor");
+        assert_eq!(end.point(), Point::Before(key(3, 2, 4)));
 
-        let conn = build_grpc_connection(scope, &page, result).expect("connection built");
-        assert!(
-            conn.page_info.has_next_page,
-            "before cursor set → hasNextPage"
-        );
-        assert!(
-            !conn.page_info.has_previous_page,
-            "CheckpointBound → no hasPreviousPage"
+        let next = scan_request(&page(Some(10), Some(end), None, None));
+        assert_eq!(next.options.after.as_deref(), Some(&b"w"[..]));
+        assert_eq!(
+            next.start,
+            PositionFields {
+                checkpoint: 3,
+                transaction_index: Some(2),
+                event_index: Some(4),
+            }
         );
     }
 }

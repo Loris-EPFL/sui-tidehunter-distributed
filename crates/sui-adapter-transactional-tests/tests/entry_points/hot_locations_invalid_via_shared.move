@@ -3,7 +3,7 @@
 
 // Simple test of hot value rules each location and usage
 
-//# init --addresses test=0x0 a=0x0 --accounts A --enable-feature-flags allow_references_in_ptbs
+//# init --addresses test=0x0 a=0x0 --accounts A
 
 //# publish
 
@@ -27,6 +27,7 @@ public fun share(ctx: &mut TxContext) {
 public fun id_imm<T>(r: &T): &T {
     r
 }
+
 public fun id_mut<T>(r: &mut T): &mut T {
     r
 }
@@ -35,16 +36,21 @@ public fun heat_val<T>(t: T, obj: Shared): T {
     sui::transfer::share_object(obj);
     t
 }
+
 public fun heat_imm<T>(_: &T, obj: Shared) {
     sui::transfer::share_object(obj);
 }
+
 public fun heat_mut<T>(_: &mut T, obj: Shared) {
     sui::transfer::share_object(obj);
 }
 
 entry fun play_a(_: &A) {}
+
 entry fun play_coin(_: &Coin<SUI>) {}
+
 entry fun play_u64(_: u64) {}
+
 entry fun play_receiving(_: sui::transfer::Receiving<A>) {}
 
 public fun delete(a: A) {

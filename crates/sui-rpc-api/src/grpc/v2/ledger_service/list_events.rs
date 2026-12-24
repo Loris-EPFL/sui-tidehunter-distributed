@@ -7,7 +7,6 @@ use std::ops::Bound;
 use std::time::Instant;
 
 use crate::ledger_history::query_options::IntraTxCoordinate;
-use crate::ledger_history::query_options::RangeExhaustion;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use mysten_common::ZipDebugEqIteratorExt;
@@ -19,7 +18,6 @@ use sui_rpc::proto::sui::rpc::v2::ListEventsResponse;
 use sui_rpc::proto::sui::rpc::v2::QueryEnd;
 use sui_rpc::proto::sui::rpc::v2::QueryEndReason;
 use sui_rpc::proto::sui::rpc::v2::Watermark;
-use sui_rpc_cursor::Position;
 use sui_types::storage::LedgerTxSeqDigest;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -27,12 +25,18 @@ use tracing::info;
 
 use crate::RpcError;
 use crate::RpcService;
+use crate::grpc::v2::render::RenderContext;
+use crate::ledger_history::checkpoint_positions::CheckpointPositions;
+use crate::ledger_history::cursor::LedgerPoint;
+use crate::ledger_history::cursor::Position;
 use crate::ledger_history::filter::event_filter_to_query;
 use crate::ledger_history::query_options::IntraTxScanBounds;
 use crate::ledger_history::query_options::QueryOptions;
 use crate::ledger_history::query_options::ResolvedCheckpointRange;
 use crate::ledger_history::query_options::ResolvedScan;
 use crate::ledger_history::query_options::validate_checkpoint_bounds;
+use crate::ledger_history::row_placement::RowPlacement;
+use crate::ledger_history::watermark::RangeEnd;
 use crate::metrics::ListRequestMetrics;
 use crate::metrics::ListStreamMetrics;
 use crate::read_mask_defaults;
@@ -46,17 +50,18 @@ use super::chunked_scan::scan_limit_or_range;
 use super::chunked_scan::spawn_list_chunk;
 use super::event_scan::EventRef;
 use super::event_scan::drain_event_bitmap_hits;
-use super::event_scan::event_frontier_checkpoint;
 use super::event_scan::next_unfiltered_event_refs;
 use super::ledger_read::checkpoint_hi_exclusive;
-use super::ledger_read::checkpoint_to_tx_range;
+use super::ledger_read::checkpoint_to_tx_boundary;
 use super::ledger_read::clamp_to_serving_floor;
 use super::ledger_read::get_tx_seq_digest_multi;
-use crate::ledger_history::watermark::ScanTerminal;
+use super::ledger_read::place_frontier;
+use super::ledger_read::pruned_or;
+use super::ledger_read::reject_window_below_serving_floor;
+use super::ledger_read::serving_floor_error_or;
 use crate::ledger_history::watermark::advance_covered_bound_before_checkpoint;
 use crate::ledger_history::watermark::boundary_watermark;
 use crate::ledger_history::watermark::item_watermark;
-use crate::ledger_history::watermark::scan_frontier_cursor_cp;
 
 pub(crate) type ListEventsStream = BoxStream<'static, Result<ListEventsResponse, RpcError>>;
 
@@ -77,10 +82,11 @@ pub(crate) async fn list_events(
     let started = Instant::now();
     let start_checkpoint = request.start_checkpoint;
     let end_checkpoint = request.end_checkpoint;
+    validate_checkpoint_bounds(start_checkpoint, end_checkpoint)?;
+    let positions = CheckpointPositions::from_events_request(&request)?;
     let filter = request.filter;
     let request_options = request.options;
     let filtered = filter.is_some();
-    validate_checkpoint_bounds(start_checkpoint, end_checkpoint)?;
     let read_mask = read_mask_defaults::validate_read_mask::<ProtoEvent>(
         request.read_mask,
         read_mask_defaults::EVENT,
@@ -112,10 +118,10 @@ pub(crate) async fn list_events(
     let initial_state = EventScanState::Init {
         start_checkpoint,
         end_checkpoint,
+        positions,
         filter_query,
     };
 
-    let terminal_options = options.clone();
     let chunk_metrics = request_metrics.chunk_metrics();
     Ok(async_stream::try_stream! {
         let unfiltered_row_scan_budget = endpoint.max_limit_items as usize;
@@ -171,14 +177,27 @@ pub(crate) async fn list_events(
         let produced = scan.produced();
         let bitmap_buckets_evaluated = filtered.then(|| scan.bitmap_buckets_evaluated());
         let chunk_terminal = scan.into_terminal().expect("query emits terminal state");
-        let terminal_reason = super::query_end::effective_terminal_reason(
+        let terminal_reason = match super::query_end::effective_terminal_reason(
             produced,
             limit_items,
             chunk_terminal.reason(),
-        );
+        ) {
+            Ok(terminal_reason) => terminal_reason,
+            Err(error) => {
+                // Below its item limit, the scan reached this server's serving floor: hand back
+                // the watermark at the floor, then fail, since everything below it is pruned.
+                let response =
+                    watermark_response(chunk_terminal.into_watermark(covered_checkpoint_bound));
+                request_metrics.observe_frame(&response, false);
+                let yield_started = request_metrics.yield_clock();
+                yield response;
+                request_metrics.observe_yield_wait(yield_started);
+                Err::<(), _>(error)?;
+                return;
+            }
+        };
         if terminal_reason != QueryEndReason::ItemLimit {
-            let terminal_watermark =
-                chunk_terminal.into_watermark(&terminal_options, covered_checkpoint_bound);
+            let terminal_watermark = chunk_terminal.into_watermark(covered_checkpoint_bound);
             let response = end_response(terminal_watermark, terminal_reason);
             request_metrics.observe_frame(&response, false);
             request_metrics.finish_success(terminal_reason, bitmap_buckets_evaluated);
@@ -234,30 +253,27 @@ enum EventScanState {
     Init {
         start_checkpoint: Option<u64>,
         end_checkpoint: Option<u64>,
+        positions: CheckpointPositions,
         filter_query: Option<BitmapQuery>,
     },
     Unfiltered {
         bounds: IntraTxScanBounds,
-        /// Checkpoint containing the effective interval's first event.
+        /// The window's first checkpoint in scan direction; no coverage claim passes it.
         entry_checkpoint: u64,
         // Remaining tx rows this scan may read before stopping with `ScanLimit`.
         // Bounds an unfiltered scan that walks event-less history (each scanned
         // tx may carry zero events) to the endpoint's configured `max_limit_items`
         // rows per request.
         row_scan_budget: usize,
-        exhaustion: RangeExhaustion,
-        end_checkpoint: u64,
-        end_position: IntraTxCoordinate,
+        range_end: RangeEnd,
     },
     Filtered {
         query: BitmapQuery,
         bounds: Option<IntraTxScanBounds>,
-        /// Checkpoint containing the effective interval's first event.
+        /// The window's first checkpoint in scan direction; no coverage claim passes it.
         entry_checkpoint: u64,
         pending_bucket: Option<PendingBitmapBucket>,
-        exhaustion: RangeExhaustion,
-        end_checkpoint: u64,
-        end_position: IntraTxCoordinate,
+        range_end: RangeEnd,
     },
 }
 
@@ -282,6 +298,7 @@ fn next_event_chunk(
         EventScanState::Init {
             start_checkpoint,
             end_checkpoint,
+            positions,
             filter_query,
         } => {
             let checkpoint_range = ResolvedCheckpointRange::from_request(
@@ -290,28 +307,23 @@ fn next_event_chunk(
                 checkpoint_hi_exclusive(&service)?,
                 &options,
             )?;
-            let event_range =
-                resolve_event_range(&service, start_checkpoint, checkpoint_range, &options)?;
+            let (event_range, range_end) = resolve_event_range(
+                &service,
+                start_checkpoint,
+                checkpoint_range,
+                &positions,
+                &options,
+            )?;
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
-            let terminal_position = Position::Events {
-                checkpoint: event_range.end_checkpoint,
-                tx_seq: event_range.end_position.tx_seq,
-                event_index: event_range.end_position.index,
-            };
-            let terminal = ScanTerminal::from_range_exhaustion(
-                event_range.exhaustion,
-                terminal_position,
-                event_range.is_empty(),
-            );
             let bounds = event_range.bounds;
             if event_range.is_empty() {
                 return Ok(EventChunkDone {
                     items: Vec::new(),
                     produced: 0,
                     next_state: None,
-                    terminal,
+                    terminal: range_end.terminal(),
                     remaining_scan_budget,
                 });
             }
@@ -321,17 +333,13 @@ fn next_event_chunk(
                     bounds: Some(bounds),
                     entry_checkpoint: event_range.entry_checkpoint,
                     pending_bucket: None,
-                    exhaustion: event_range.exhaustion,
-                    end_checkpoint: event_range.end_checkpoint,
-                    end_position: event_range.end_position,
+                    range_end,
                 },
                 None => EventScanState::Unfiltered {
                     bounds,
                     entry_checkpoint: event_range.entry_checkpoint,
                     row_scan_budget: unfiltered_row_scan_budget,
-                    exhaustion: event_range.exhaustion,
-                    end_checkpoint: event_range.end_checkpoint,
-                    end_position: event_range.end_position,
+                    range_end,
                 },
             };
             return next_event_chunk(
@@ -352,9 +360,7 @@ fn next_event_chunk(
             bounds,
             entry_checkpoint,
             row_scan_budget,
-            exhaustion,
-            end_checkpoint,
-            end_position,
+            range_end,
         } => {
             if cancel.is_cancelled() {
                 return Err(cancelled());
@@ -381,9 +387,7 @@ fn next_event_chunk(
                     bounds,
                     entry_checkpoint,
                     row_scan_budget: remaining_row_scan_budget,
-                    exhaustion,
-                    end_checkpoint,
-                    end_position,
+                    range_end,
                 })
             };
             let frontier = if scan.row_limit_reached {
@@ -403,7 +407,6 @@ fn next_event_chunk(
                         &options,
                         frontier.expect("checked for scan-limit chunk"),
                         entry_checkpoint,
-                        ascending,
                     )?)
                 } else {
                     None
@@ -413,24 +416,14 @@ fn next_event_chunk(
             } else {
                 None
             };
-            let terminal_position = Position::Events {
-                checkpoint: end_checkpoint,
-                tx_seq: end_position.tx_seq,
-                event_index: end_position.index,
-            };
-            let terminal = scan_limit_or_range(
-                request_scan_limit_reached,
-                exhaustion,
-                terminal_position,
-                || {
-                    frontier_watermark.ok_or_else(|| {
-                        RpcError::new(
-                            tonic::Code::Internal,
-                            "request scan limit missing event row frontier watermark",
-                        )
-                    })
-                },
-            )?;
+            let terminal = scan_limit_or_range(request_scan_limit_reached, range_end, || {
+                frontier_watermark.ok_or_else(|| {
+                    RpcError::new(
+                        tonic::Code::Internal,
+                        "request scan limit missing event row frontier watermark",
+                    )
+                })
+            })?;
             (
                 scan.refs,
                 next_state,
@@ -444,9 +437,7 @@ fn next_event_chunk(
             bounds,
             entry_checkpoint,
             pending_bucket,
-            exhaustion,
-            end_checkpoint,
-            end_position,
+            range_end,
         } => {
             let hit_limit = chunk_item_limit.min(remaining_request_item_limit);
             let chunk_scan_budget = remaining_scan_budget.min(chunk_scan_budget);
@@ -461,11 +452,10 @@ fn next_event_chunk(
                 cancel,
             )?;
             remaining_scan_budget -= hits.buckets_scanned;
-            let chunk_scan_limit_reached = hits.chunk_scan_limit_reached;
-            let frontier = hits.frontier;
+            let scan_limit_frontier = hits.scan_limit_frontier;
             // A chunk scan-limit only ends the request when the request budget
             // is also exhausted, or when there is no continuation.
-            let request_scan_limit_reached = chunk_scan_limit_reached
+            let request_scan_limit_reached = scan_limit_frontier.is_some()
                 && (remaining_scan_budget == 0
                     || (hits.next_bounds.is_none() && hits.pending_bucket.is_none()));
             let refs = hits
@@ -485,57 +475,29 @@ fn next_event_chunk(
                         entry_checkpoint,
                         bounds: hits.next_bounds,
                         pending_bucket: hits.pending_bucket,
-                        exhaustion,
-                        end_checkpoint,
-                        end_position,
+                        range_end,
                     },
                 )
             };
-            let frontier = if chunk_scan_limit_reached {
-                Some(frontier.ok_or_else(|| {
-                    RpcError::new(
-                        tonic::Code::Internal,
-                        "event bitmap scan limit missing authoritative frontier",
-                    )
-                })?)
-            } else {
-                None
+            let frontier_watermark = match scan_limit_frontier {
+                Some(frontier) if request_scan_limit_reached || refs.is_empty() => Some(
+                    scan_event_watermark(&service, &options, frontier, entry_checkpoint)?,
+                ),
+                _ => None,
             };
-            let frontier_watermark =
-                if request_scan_limit_reached || (chunk_scan_limit_reached && refs.is_empty()) {
-                    Some(scan_event_watermark(
-                        &service,
-                        &options,
-                        frontier.expect("checked for scan-limit chunk"),
-                        entry_checkpoint,
-                        ascending,
-                    )?)
-                } else {
-                    None
-                };
             let scan_watermark = if !request_scan_limit_reached && refs.is_empty() {
                 frontier_watermark.clone().map(watermark_response)
             } else {
                 None
             };
-            let terminal_position = Position::Events {
-                checkpoint: end_checkpoint,
-                tx_seq: end_position.tx_seq,
-                event_index: end_position.index,
-            };
-            let terminal = scan_limit_or_range(
-                request_scan_limit_reached,
-                exhaustion,
-                terminal_position,
-                || {
-                    frontier_watermark.ok_or_else(|| {
-                        RpcError::new(
-                            tonic::Code::Internal,
-                            "request scan limit missing event bitmap frontier watermark",
-                        )
-                    })
-                },
-            )?;
+            let terminal = scan_limit_or_range(request_scan_limit_reached, range_end, || {
+                frontier_watermark.ok_or_else(|| {
+                    RpcError::new(
+                        tonic::Code::Internal,
+                        "request scan limit missing event bitmap frontier watermark",
+                    )
+                })
+            })?;
             (refs, next_state, terminal, scan_watermark, entry_checkpoint)
         }
     };
@@ -566,51 +528,49 @@ fn next_event_chunk(
 }
 
 /// Build the scan watermark for a chunk whose scan budget ran out mid-gap.
-/// The frontier cursor is mandatory. Checkpoint resolution only determines the
-/// optional completed-checkpoint claim: at ascending genesis `(0, 0)` remains
-/// a safe event frontier even though no checkpoint is yet fully covered.
+/// The frontier cursor is mandatory. The one index row that places the
+/// frontier in ledger coordinates also gives its checkpoint, which only
+/// determines the optional completed-checkpoint claim: at ascending genesis,
+/// placed at genesis without a read, the frontier remains safe even though no
+/// checkpoint is yet fully covered.
 fn scan_event_watermark(
     service: &RpcService,
     options: &QueryOptions,
     frontier: IntraTxCoordinate,
     entry_checkpoint: u64,
-    ascending: bool,
 ) -> Result<Watermark, RpcError> {
-    event_frontier_watermark(
+    let cursor_position = place_frontier(
+        service,
+        RowPlacement::event_boundary(frontier, options.scan_direction()),
+    )?;
+    Ok(event_frontier_watermark(
         options,
         frontier,
         entry_checkpoint,
-        event_frontier_checkpoint(service, frontier, ascending)?,
-    )
+        cursor_position,
+    ))
 }
 
 fn event_frontier_watermark(
     options: &QueryOptions,
     frontier: IntraTxCoordinate,
     entry_checkpoint: u64,
-    checkpoint: Option<u64>,
-) -> Result<Watermark, RpcError> {
-    let boundary = checkpoint.and_then(|cp| {
-        advance_covered_bound_before_checkpoint(None, cp, entry_checkpoint, options)
-    });
-    let cursor_cp = scan_frontier_cursor_cp(checkpoint, frontier.tx_seq, options.scan_direction())
-        .ok_or_else(|| {
-            RpcError::new(
-                tonic::Code::Internal,
-                format!(
-                    "event scan frontier {}/{} has no checkpoint mapping",
-                    frontier.tx_seq, frontier.index
-                ),
-            )
-        })?;
-    Ok(boundary_watermark(
+    cursor_position: LedgerPoint,
+) -> Watermark {
+    let boundary = advance_covered_bound_before_checkpoint(
+        None,
+        cursor_position.checkpoint,
+        entry_checkpoint,
+        options,
+    );
+    boundary_watermark(
         Position::Events {
-            checkpoint: cursor_cp,
             tx_seq: frontier.tx_seq,
             event_index: frontier.index,
+            public_position: cursor_position,
         },
         boundary,
-    ))
+    )
 }
 
 fn render_event_chunk(
@@ -652,11 +612,15 @@ fn render_event_chunk(
             .get(&row.digest)
             .and_then(Option::as_ref)
             .ok_or_else(|| {
-                RpcError::new(
-                    tonic::Code::Internal,
-                    format!(
-                        "selected event {}/{} transaction {} has no events",
-                        event_ref.position.tx_seq, event_ref.position.index, row.digest
+                pruned_or(
+                    service,
+                    row.checkpoint_number,
+                    RpcError::new(
+                        tonic::Code::Internal,
+                        format!(
+                            "selected event {}/{} transaction {} has no events",
+                            event_ref.position.tx_seq, event_ref.position.index, row.digest
+                        ),
                     ),
                 )
             })?;
@@ -672,11 +636,8 @@ fn render_event_chunk(
                     ),
                 )
             })?;
-        let mut proto_event = service.render_event_to_proto(
-            event,
-            read_mask,
-            &sui_types::full_checkpoint_content::ObjectSet::default(),
-        );
+        let render_context = RenderContext::empty(&service.reader);
+        let mut proto_event = service.render_event_to_proto(event, read_mask, &render_context);
         sui_macros::fail_point_if!("corrupt_authenticated_event", || {
             if let Some(bcs) = proto_event.contents.as_mut() {
                 bcs.value = Some(vec![0xDE, 0xAD, 0xBE, 0xEF].into());
@@ -706,10 +667,15 @@ fn render_event_chunk(
         );
         let watermark = item_watermark(
             Position::Events {
-                checkpoint: row.checkpoint_number,
                 tx_seq: event_ref.position.tx_seq,
                 event_index: event_ref.position.index,
+                public_position: LedgerPoint::event(
+                    row.checkpoint_number,
+                    row.tx_offset as u64,
+                    event_ref.position.index,
+                ),
             },
+            options.scan_direction(),
             checkpoint_boundary,
         );
 
@@ -748,18 +714,24 @@ fn tx_seq_digest_rows_for_event_refs(
         .collect()
 }
 
+/// Resolve the request's scan, narrowed to its `positions` and raised at its low end to the
+/// serving floor, along with where it ends (see [`ResolvedScan::range_end`]). A request with no
+/// lower bound of its own whose window lies wholly below the floor, or whose remaining scan lies
+/// wholly below the floor, is `OutOfRange`.
 fn resolve_event_range(
     service: &RpcService,
     start_checkpoint: Option<u64>,
     cp_range: ResolvedCheckpointRange,
+    positions: &CheckpointPositions,
     options: &QueryOptions,
-) -> Result<ResolvedScan<IntraTxCoordinate>, RpcError> {
-    let tx_range = checkpoint_to_tx_range(service, cp_range.range.clone())?;
-    let mut resolved = ResolvedScan::<IntraTxCoordinate>::resolve(
-        cp_range,
-        IntraTxCoordinate::tx_window(tx_range),
-        options,
-    );
+) -> Result<(ResolvedScan<IntraTxCoordinate>, RangeEnd), RpcError> {
+    reject_window_below_serving_floor(service, &cp_range.range, start_checkpoint, options)?;
+    let window = positions.event_window(&cp_range.range, |checkpoint| {
+        checkpoint_to_tx_boundary(service, checkpoint)
+    })?;
+    let mut resolved =
+        ResolvedScan::<IntraTxCoordinate>::resolve(cp_range, window.clone(), options)
+            .map_err(|error| serving_floor_error_or(service, start_checkpoint, options, error))?;
     if !resolved.is_empty() {
         let start_tx = match resolved.bounds.lo {
             Bound::Included(position) | Bound::Excluded(position) => position.tx_seq,
@@ -770,10 +742,15 @@ fn resolve_event_range(
                 IntraTxCoordinate::start_of_tx(floor.tx_seq),
                 floor.checkpoint,
                 options,
-            );
+            )?;
         }
     }
-    Ok(resolved)
+    let range_end = resolved.range_end(&window, options, |position, point| Position::Events {
+        tx_seq: position.tx_seq,
+        event_index: position.index,
+        public_position: point,
+    });
+    Ok((resolved, range_end))
 }
 
 fn watermark_response(watermark: Watermark) -> ListEventsResponse {
@@ -798,7 +775,10 @@ mod tests {
     use sui_rpc::field::FieldMask;
     use sui_rpc::proto::sui::rpc::v2::Ordering;
     use sui_rpc::proto::sui::rpc::v2::QueryOptions as ProtoQueryOptions;
-    use sui_rpc_cursor::CursorToken;
+
+    use crate::ledger_history::cursor::CursorKind;
+    use crate::ledger_history::cursor::CursorToken;
+    use crate::ledger_history::watermark::ScanTerminal;
 
     fn options(ascending: bool) -> QueryOptions {
         let mut proto = ProtoQueryOptions::default();
@@ -826,101 +806,41 @@ mod tests {
         }
     }
 
+    /// A scan-limit terminal carries a Boundary cursor at the frontier with its placed public
+    /// position, and claims the checkpoints the frontier has passed since the entry checkpoint.
     #[test]
-    fn scan_limit_terminal_frames_are_directional_event_cursors() {
-        for (
-            ascending,
-            frontier,
-            checkpoint,
-            entry_checkpoint,
-            expected_position,
-            expected_proof,
-        ) in [
-            (
-                true,
-                IntraTxCoordinate::from((0, 0)),
-                None,
-                0,
-                Position::Events {
-                    checkpoint: 0,
-                    tx_seq: 0,
-                    event_index: 0,
-                },
-                None,
-            ),
-            (
-                true,
-                IntraTxCoordinate::from((41, 3)),
-                Some(7),
-                7,
-                Position::Events {
-                    checkpoint: 7,
-                    tx_seq: 41,
-                    event_index: 3,
-                },
-                None,
-            ),
-            (
-                true,
-                IntraTxCoordinate::from((42, 1)),
-                Some(9),
-                7,
-                Position::Events {
-                    checkpoint: 9,
-                    tx_seq: 42,
-                    event_index: 1,
-                },
-                Some(8),
-            ),
-            (
-                false,
-                IntraTxCoordinate::from((u64::MAX, u32::MAX)),
-                None,
-                u64::MAX,
-                Position::Events {
-                    checkpoint: u64::MAX,
-                    tx_seq: u64::MAX,
-                    event_index: u32::MAX,
-                },
-                None,
-            ),
-            (
-                false,
-                IntraTxCoordinate::from((19, 4)),
-                Some(7),
-                7,
-                Position::Events {
-                    checkpoint: 8,
-                    tx_seq: 19,
-                    event_index: 4,
-                },
-                None,
-            ),
-            (
-                false,
-                IntraTxCoordinate::from((18, 2)),
-                Some(5),
-                7,
-                Position::Events {
-                    checkpoint: 6,
-                    tx_seq: 18,
-                    event_index: 2,
-                },
-                Some(6),
-            ),
+    fn scan_limit_terminal_frames_carry_placed_event_cursors() {
+        for (ascending, frontier, checkpoint, entry_checkpoint, expected_proof) in [
+            (true, IntraTxCoordinate::from((0, 0)), None, 0, None),
+            (true, IntraTxCoordinate::from((41, 3)), Some(7), 7, None),
+            (true, IntraTxCoordinate::from((42, 1)), Some(9), 7, Some(8)),
+            (false, IntraTxCoordinate::from((19, 4)), Some(7), 7, None),
+            (false, IntraTxCoordinate::from((18, 2)), Some(5), 7, Some(6)),
         ] {
             let options = options(ascending);
+            let cursor_position = checkpoint.map_or(LedgerPoint::GENESIS, |checkpoint| {
+                LedgerPoint::event(checkpoint, 3, frontier.index)
+            });
+            let expected_position = Position::Events {
+                tx_seq: frontier.tx_seq,
+                event_index: frontier.index,
+                public_position: cursor_position,
+            };
             let watermark =
-                event_frontier_watermark(&options, frontier, entry_checkpoint, checkpoint).unwrap();
+                event_frontier_watermark(&options, frontier, entry_checkpoint, cursor_position);
             assert_eq!(
                 CursorToken::decode(watermark.cursor.as_ref().expect("event frontier cursor"))
                     .unwrap(),
                 CursorToken::boundary(expected_position)
             );
             assert_eq!(watermark.checkpoint, expected_proof);
+            assert_eq!(
+                watermark.cursor_position,
+                Some(cursor_position.to_ledger_position(&expected_position))
+            );
             let terminal = ScanTerminal::ScanLimit { watermark };
             let response = end_response(
-                terminal.into_watermark(&options, Some(123)),
+                terminal.into_watermark(Some(123)),
                 QueryEndReason::ScanLimit,
             );
             assert!(response.event.is_none());
@@ -932,6 +852,51 @@ mod tests {
                 response.end.as_ref().map(|end| end.reason()),
                 Some(QueryEndReason::ScanLimit)
             );
+        }
+    }
+
+    /// A scan-limit terminal whose frontier sits right after the last item frame (ascending) or
+    /// at it (descending) names the same resume point as that item frame, behind a Boundary
+    /// cursor, placed by the item's own transaction row.
+    #[test]
+    fn scan_limit_terminal_after_an_item_resumes_where_the_item_frame_does() {
+        // Event 2 of transaction 41, the fourth of checkpoint 7.
+        let (checkpoint, tx_seq, tx_offset, event_index) = (7, 41, 3, 2);
+        for ascending in [true, false] {
+            let options = options(ascending);
+            let direction = options.scan_direction();
+            let item = item_watermark(
+                Position::Events {
+                    tx_seq,
+                    event_index,
+                    public_position: LedgerPoint::event(checkpoint, tx_offset, event_index),
+                },
+                direction,
+                None,
+            );
+            let frontier = IntraTxCoordinate {
+                tx_seq,
+                index: if ascending {
+                    event_index + 1
+                } else {
+                    event_index
+                },
+            };
+            let placement = RowPlacement::event_boundary(frontier, direction).unwrap();
+            assert_eq!(placement.tx_seq, tx_seq, "placed by the item's row");
+            let terminal = ScanTerminal::ScanLimit {
+                watermark: event_frontier_watermark(
+                    &options,
+                    frontier,
+                    if ascending { 0 } else { u64::MAX },
+                    placement.point(checkpoint, tx_offset),
+                ),
+            }
+            .into_watermark(None);
+            let cursor = CursorToken::decode(terminal.cursor.as_ref().unwrap()).unwrap();
+            assert_eq!(cursor.kind, CursorKind::Boundary);
+            assert!(item.cursor_position.is_some());
+            assert_eq!(terminal.cursor_position, item.cursor_position);
         }
     }
 }

@@ -8,11 +8,12 @@
 //! `sui_kvstore::BigTableClient`.
 //! For streaming methods, the permit is bundled into the returned stream's
 //! state and released only when the stream is dropped. Pipeline helpers drain
-//! those streams inside one chunk future so live permit-holding streams do not
-//! cross stage boundaries. For non-streaming methods, the permit is held for
-//! the duration of the call.
+//! those streams in spawned drainer tasks so live permit-holding streams do not
+//! cross stage boundaries; the dense scans (`scan_tx_seq_digests_stream`,
+//! `scan_checkpoints_stream`) drain themselves the same way. For non-streaming
+//! methods, the permit is held for the duration of the call.
 //!
-//! Bitmap scans are intentionally not gated by this downstream semaphore:
+//! Bitmap scans are the only reads not gated by this downstream semaphore:
 //! their fanout is bounded by `max_bitmap_filter_literals`, and filtered list
 //! requests must still be able to run bitmap discovery with a low downstream
 //! request budget.
@@ -24,7 +25,10 @@
 //! can be sliced by call-site type. Per-request peak permits and successful
 //! acquisition count are recorded once on `BigTableClientContext` drop.
 
+use std::collections::HashMap;
+use std::ops::Bound;
 use std::ops::Range;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -32,46 +36,72 @@ use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
+use futures::Stream;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use prometheus::HistogramVec;
+use prometheus::IntCounterVec;
 use prometheus::Registry;
 use prometheus::register_histogram_vec_with_registry;
+use prometheus::register_int_counter_vec_with_registry;
 use sui_inverted_index::BitmapQuery;
 use sui_inverted_index::ScanDirection;
 use sui_inverted_index::ScanStop;
 use sui_inverted_index::SkipPolicy;
+use sui_inverted_index::WatermarkPacing;
 use sui_inverted_index::Watermarked;
 use sui_inverted_index::eval_bitmap_query_stream;
 use sui_kvstore::BigTableBitmapSource;
 use sui_kvstore::BitmapIndexSpec;
 use sui_kvstore::CheckpointData;
+use sui_kvstore::EpochData;
+use sui_kvstore::KeyValueStoreReader;
+use sui_kvstore::ObjectStatus;
+use sui_kvstore::PackageData;
+use sui_kvstore::ProtocolConfigV2Data;
 use sui_kvstore::RowFilter;
 use sui_kvstore::TransactionData;
+use sui_kvstore::TxCheckpointPosition;
 use sui_kvstore::TxSeqDigestData;
+use sui_kvstore::tables::objects::ObjectVersionRow;
 use sui_rpc_api::RpcError;
+use sui_rpc_api::ledger_history::cursor::LedgerPoint;
 use sui_rpc_api::ledger_history::query_options::IntraTxCoordinate;
+use sui_rpc_api::ledger_history::row_placement::RowPlacement;
+use sui_types::base_types::ObjectID;
+use sui_types::base_types::SequenceNumber;
+use sui_types::committee::EpochId;
+use sui_types::digests::CheckpointDigest;
 use sui_types::digests::TransactionDigest;
 use sui_types::messages_checkpoint::CheckpointSequenceNumber;
 use sui_types::object::Object;
 use sui_types::storage::ObjectKey;
+use sui_types::storage::PackagePublishKey;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
+
+use crate::pipeline::drain_in_task;
+use crate::pipeline::drain_in_task_until;
 
 /// Stage label values for the permit timing metrics. `&'static str` so they
 /// satisfy `with_label_values` zero-allocation.
 pub(crate) mod stage {
     pub const TRANSACTIONS: &str = "transactions";
     pub const OBJECTS: &str = "objects";
+    pub const OBJECT_VERSIONS_BY_CHECKPOINT: &str = "object_versions_by_checkpoint";
     pub const TX_SEQ_DIGEST: &str = "tx_seq_digest";
     pub const TX_CP_RESOLVE: &str = "tx_cp_resolve";
     pub const CHECKPOINTS: &str = "checkpoints";
+    pub const PACKAGES: &str = "packages";
+    pub const EPOCHS: &str = "epochs";
+    pub const PROTOCOL_CONFIGS: &str = "protocol_configs";
 }
 
-/// Histograms for tuning the request-scoped `BigTableClient` semaphore.
-/// Cardinality is bounded: 3 methods × 5 stages = 15 series each for
-/// `permit_wait_ms` and `permit_hold_ms`, and 3 series each for the request-end
-/// `permits_peak` and `ops_total` histograms.
+/// Metrics for the request-scoped `BigTableClient` limiter and the reads it
+/// gates. Cardinality is bounded: per method, 9 stages for `permit_wait_ms`,
+/// `permit_hold_ms`, and `reads_started`, 9 stages × 3 outcomes for
+/// `reads_finished`, and one series each for the request-end `permits_peak`
+/// and `ops_total` histograms.
 #[derive(Clone)]
 pub(crate) struct Metrics {
     /// Time spent waiting for one limiter permit, recorded once per successful
@@ -85,6 +115,12 @@ pub(crate) struct Metrics {
     /// Total limiter acquisitions issued by a single request, recorded once
     /// when the request's `BigTableClient` is dropped.
     pub ops_total: HistogramVec,
+    /// Gated reads started, counted when the read's permit is acquired, just
+    /// before it is sent.
+    pub reads_started: IntCounterVec,
+    /// Gated reads that ended, by [`ReadOutcome`], counted when the read's
+    /// permit is released.
+    pub reads_finished: IntCounterVec,
 }
 
 impl Metrics {
@@ -122,6 +158,20 @@ impl Metrics {
                 "Total BigTable limiter acquisitions issued by a single list request.",
                 &["method"],
                 prometheus::exponential_buckets(1.0, 2.0, 14).unwrap(),
+                registry,
+            )
+            .unwrap(),
+            reads_started: register_int_counter_vec_with_registry!(
+                "kv_rpc_bigtable_reads_started_total",
+                "BigTable reads started under the request-scoped limiter, counted when the read acquires its permit, just before it is sent. Each read is normally one ReadRows call.",
+                &["method", "stage"],
+                registry,
+            )
+            .unwrap(),
+            reads_finished: register_int_counter_vec_with_registry!(
+                "kv_rpc_bigtable_reads_finished_total",
+                "BigTable reads under the request-scoped limiter that ended, by outcome: completed (the response was read to its end), failed (BigTable or decoding returned an error), or cancelled (dropped before either; a cancelled read that was already sent resets its HTTP/2 stream). Started minus finished is the number in flight.",
+                &["method", "stage", "outcome"],
                 registry,
             )
             .unwrap(),
@@ -203,14 +253,9 @@ impl BigTableClient {
         stage: &'static str,
     ) -> Result<BoxStream<'static, Result<(Bytes, Vec<(Bytes, Bytes)>), anyhow::Error>>, RpcError>
     {
-        let permit = self.acquire(stage).await?;
-        let inner = self
-            .inner
-            .clone()
-            .multi_get_stream(table_name, keys, filter)
+        let mut inner = self.inner.clone();
+        self.open_gated_stream(stage, inner.multi_get_stream(table_name, keys, filter))
             .await
-            .map_err(RpcError::from)?;
-        Ok(gate_stream(permit, inner.boxed()))
     }
 
     pub(crate) async fn get_transactions_stream(
@@ -221,58 +266,139 @@ impl BigTableClient {
         BoxStream<'static, Result<(TransactionDigest, TransactionData), anyhow::Error>>,
         RpcError,
     > {
-        let permit = self.acquire(stage::TRANSACTIONS).await?;
-        let inner = self
-            .inner
-            .clone()
-            .get_transactions_stream(digests, column_filter)
-            .await
-            .map_err(RpcError::from)?;
-        Ok(gate_stream(permit, inner.boxed()))
+        let mut inner = self.inner.clone();
+        self.open_gated_stream(
+            stage::TRANSACTIONS,
+            inner.get_transactions_stream(digests, column_filter),
+        )
+        .await
     }
 
     pub(crate) async fn get_objects_stream(
         &self,
         object_keys: Vec<ObjectKey>,
     ) -> Result<BoxStream<'static, Result<Object, anyhow::Error>>, RpcError> {
-        let permit = self.acquire(stage::OBJECTS).await?;
-        let inner = self
-            .inner
-            .clone()
-            .get_objects_stream(object_keys)
+        let mut inner = self.inner.clone();
+        self.open_gated_stream(stage::OBJECTS, inner.get_objects_stream(object_keys))
             .await
-            .map_err(RpcError::from)?;
-        Ok(gate_stream(permit, inner.boxed()))
+    }
+
+    /// Multi-get `object_keys` from the `objects` table, live or removed, each
+    /// with its row, read without live objects' contents unless
+    /// `with_contents`. One multi-get, holding its permit until the stream is
+    /// dropped.
+    pub(crate) async fn get_object_rows_stream(
+        &self,
+        object_keys: Vec<ObjectKey>,
+        with_contents: bool,
+    ) -> Result<BoxStream<'static, Result<(ObjectKey, ObjectVersionRow), anyhow::Error>>, RpcError>
+    {
+        let mut inner = self.inner.clone();
+        self.open_gated_stream(
+            stage::OBJECTS,
+            inner.get_object_rows_stream(object_keys, with_contents),
+        )
+        .await
+    }
+
+    /// Stream up to `limit` versions of `object_id` in `versions`, live or
+    /// removed, in ascending version order or descending if `descending`,
+    /// each with its row, read without live objects' contents unless
+    /// `with_contents`. One range scan of the `objects` table, holding its
+    /// permit until the stream is dropped. BigTable sends at most `limit`
+    /// rows, so the read is complete once the `limit`th arrives.
+    pub(crate) async fn object_versions_stream(
+        &self,
+        object_id: ObjectID,
+        versions: RangeInclusive<SequenceNumber>,
+        limit: usize,
+        descending: bool,
+        with_contents: bool,
+    ) -> Result<
+        BoxStream<'static, Result<(SequenceNumber, ObjectVersionRow), anyhow::Error>>,
+        RpcError,
+    > {
+        let mut inner = self.inner.clone();
+        self.open_gated_stream_with_rows_limit(
+            stage::OBJECTS,
+            inner.object_versions_stream(object_id, versions, limit, descending, with_contents),
+            Some(limit),
+        )
+        .await
     }
 
     pub(crate) async fn resolve_tx_digests_stream(
         &self,
         tx_sequence_numbers: Vec<u64>,
     ) -> Result<BoxStream<'static, Result<TxSeqDigestData, anyhow::Error>>, RpcError> {
-        let permit = self.acquire(stage::TX_SEQ_DIGEST).await?;
-        let inner = self
-            .inner
-            .clone()
-            .resolve_tx_digests_stream(tx_sequence_numbers)
-            .await
-            .map_err(RpcError::from)?;
-        Ok(gate_stream(permit, inner.boxed()))
+        let mut inner = self.inner.clone();
+        self.open_gated_stream(
+            stage::TX_SEQ_DIGEST,
+            inner.resolve_tx_digests_stream(tx_sequence_numbers),
+        )
+        .await
     }
 
+    /// Scan up to `rows_limit` `tx_seq_digest` rows of `range` in `direction`,
+    /// under a `tx_seq_digest` permit. BigTable ends the scan after
+    /// `rows_limit` rows, and its rows are drained by a spawned task (see
+    /// [`drain_in_task`]), so the permit is released when the scan's response
+    /// ends, however slowly the caller takes the rows.
+    ///
+    /// The underlying scan splits `range` into 1,000-transaction buckets and
+    /// reads each bucket while the one before it is consumed, so across a
+    /// bucket boundary the one permit covers up to two concurrent ReadRows
+    /// calls, and the limiter metrics count the whole scan as one read.
     pub(crate) async fn scan_tx_seq_digests_stream(
         &self,
         range: Range<u64>,
         direction: ScanDirection,
         rows_limit: usize,
     ) -> Result<BoxStream<'static, Result<TxSeqDigestData, anyhow::Error>>, RpcError> {
-        self.inner
-            .clone()
-            .scan_tx_seq_digests_stream(range, direction, rows_limit)
-            .await
-            .map(|stream| stream.boxed())
-            .map_err(RpcError::from)
+        let rows = self
+            .open_tx_seq_digest_scan(range, direction, rows_limit)
+            .await?;
+        Ok(drain_in_task(rows))
     }
 
+    /// [`Self::scan_tx_seq_digests_stream`] for a caller that needs only a
+    /// prefix of the scan: the stream ends after the first row for which
+    /// `stop_after` returns true, and the scan stops reading there and
+    /// releases its permit (see [`drain_in_task_until`]). A scan stopped
+    /// before its response ends records as cancelled.
+    pub(crate) async fn scan_tx_seq_digests_stream_until(
+        &self,
+        range: Range<u64>,
+        direction: ScanDirection,
+        rows_limit: usize,
+        stop_after: impl FnMut(&TxSeqDigestData) -> bool + Send + 'static,
+    ) -> Result<BoxStream<'static, Result<TxSeqDigestData, anyhow::Error>>, RpcError> {
+        let rows = self
+            .open_tx_seq_digest_scan(range, direction, rows_limit)
+            .await?;
+        Ok(drain_in_task_until(rows, stop_after))
+    }
+
+    async fn open_tx_seq_digest_scan(
+        &self,
+        range: Range<u64>,
+        direction: ScanDirection,
+        rows_limit: usize,
+    ) -> Result<BoxStream<'static, Result<TxSeqDigestData, anyhow::Error>>, RpcError> {
+        let mut inner = self.inner.clone();
+        self.open_gated_stream_with_rows_limit(
+            stage::TX_SEQ_DIGEST,
+            inner.scan_tx_seq_digests_stream(range, direction, rows_limit),
+            Some(rows_limit),
+        )
+        .await
+    }
+
+    /// Scan up to `rows_limit` `checkpoints` rows of `range` in `direction`,
+    /// read with `filter`, under a `checkpoints` permit. BigTable ends the scan
+    /// after `rows_limit` rows, and its rows are drained by a spawned task (see
+    /// [`drain_in_task`]), so the permit is released when the scan's response
+    /// ends, however slowly the caller takes the rows.
     pub(crate) async fn scan_checkpoints_stream(
         &self,
         range: Range<u64>,
@@ -280,58 +406,278 @@ impl BigTableClient {
         rows_limit: usize,
         filter: Option<RowFilter>,
     ) -> Result<BoxStream<'static, Result<(u64, CheckpointData), anyhow::Error>>, RpcError> {
-        self.inner
-            .clone()
-            .scan_checkpoints_stream(range, direction, rows_limit, filter)
-            .await
-            .map(|stream| stream.boxed())
-            .map_err(RpcError::from)
+        let mut inner = self.inner.clone();
+        let rows = self
+            .open_gated_stream_with_rows_limit(
+                stage::CHECKPOINTS,
+                inner.scan_checkpoints_stream(range, direction, rows_limit, filter),
+                Some(rows_limit),
+            )
+            .await?;
+        Ok(drain_in_task(rows))
     }
 
     pub(crate) async fn checkpoint_to_tx_range(
         &self,
         checkpoint_range: Range<u64>,
     ) -> Result<Range<u64>, RpcError> {
-        let _permit = self.acquire(stage::CHECKPOINTS).await?;
-        self.inner
-            .clone()
-            .checkpoint_to_tx_range(checkpoint_range)
-            .await
-            .map_err(RpcError::from)
+        let mut inner = self.inner.clone();
+        self.call_gated(
+            stage::CHECKPOINTS,
+            inner.checkpoint_to_tx_range(checkpoint_range),
+        )
+        .await
     }
 
-    pub(crate) async fn resolve_tx_checkpoints(
+    /// The `checkpoints` rows for `sequence_numbers`, reading only `columns` (every column if
+    /// `None`); a sequence number without a row has no entry. One multi-get, under one permit.
+    pub(crate) async fn get_checkpoints_filtered(
         &self,
-        tx_sequence_numbers: &[u64],
-    ) -> Result<Vec<(u64, CheckpointSequenceNumber)>, RpcError> {
-        let _permit = self.acquire(stage::TX_CP_RESOLVE).await?;
-        self.inner
-            .clone()
-            .resolve_tx_checkpoints(tx_sequence_numbers)
-            .await
-            .map_err(RpcError::from)
+        sequence_numbers: &[CheckpointSequenceNumber],
+        columns: Option<&[&str]>,
+    ) -> Result<Vec<CheckpointData>, RpcError> {
+        let mut inner = self.inner.clone();
+        self.call_gated(
+            stage::CHECKPOINTS,
+            inner.get_checkpoints_filtered(sequence_numbers, columns),
+        )
+        .await
     }
 
-    /// Streaming variant of `resolve_tx_checkpoints`. The permit is held for the
+    /// The `checkpoints` row of the checkpoint with `digest`, reading only `columns` (every
+    /// column if `None`), `None` when either the `checkpoints_by_digest` index or the
+    /// `checkpoints` table has no row for it. Two serial point reads, the index then the
+    /// checkpoint, under one `checkpoints` permit held through both.
+    pub(crate) async fn get_checkpoint_by_digest_filtered(
+        &self,
+        digest: CheckpointDigest,
+        columns: Option<&[&str]>,
+    ) -> Result<Option<CheckpointData>, RpcError> {
+        let mut inner = self.inner.clone();
+        self.call_gated(
+            stage::CHECKPOINTS,
+            inner.get_checkpoint_by_digest_filtered(digest, columns),
+        )
+        .await
+    }
+
+    /// Read the tx_sequence_number of each of `checkpoints`' first transaction in one call, and
+    /// return a lookup over them, as `CheckpointPositions` windows take it. Looking up a
+    /// checkpoint outside `checkpoints` is `Internal`.
+    pub(crate) async fn checkpoint_tx_boundaries(
+        &self,
+        checkpoints: Vec<u64>,
+    ) -> Result<impl Fn(u64) -> Result<u64, RpcError> + use<>, RpcError> {
+        let mut inner = self.inner.clone();
+        let boundaries: HashMap<u64, u64> = self
+            .call_gated(
+                stage::CHECKPOINTS,
+                inner.checkpoint_tx_boundaries(&checkpoints),
+            )
+            .await?;
+        Ok(move |checkpoint| {
+            boundaries.get(&checkpoint).copied().ok_or_else(|| {
+                RpcError::new(
+                    tonic::Code::Internal,
+                    format!("tx boundary of checkpoint {checkpoint} was not read"),
+                )
+            })
+        })
+    }
+
+    /// Read one transaction's checkpoint and offset within it from
+    /// `tx_seq_digest` (only those two columns) under a `tx_cp_resolve`
+    /// permit, `None` when it has no row.
+    pub(crate) async fn tx_checkpoint_position(
+        &self,
+        tx_seq: u64,
+    ) -> Result<Option<TxCheckpointPosition>, RpcError> {
+        let mut inner = self.inner.clone();
+        self.call_gated(
+            stage::TX_CP_RESOLVE,
+            inner.resolve_tx_checkpoint_position(tx_seq),
+        )
+        .await
+    }
+
+    /// The version and status `object_id` had at the end of `checkpoint`, from
+    /// the `object_versions_by_checkpoint` index. One single-row forward scan,
+    /// under one permit.
+    pub(crate) async fn get_object_version_at_checkpoint(
+        &self,
+        object_id: ObjectID,
+        checkpoint: CheckpointSequenceNumber,
+    ) -> Result<Option<(SequenceNumber, ObjectStatus)>, RpcError> {
+        let mut inner = self.inner.clone();
+        self.call_gated(
+            stage::OBJECT_VERSIONS_BY_CHECKPOINT,
+            inner.get_object_version_at_checkpoint(object_id, checkpoint),
+        )
+        .await
+    }
+
+    /// The newest version of `object_id`, unless the object was deleted or wrapped at it. One
+    /// reverse range scan of the `objects` table, under one permit.
+    pub(crate) async fn get_latest_object(
+        &self,
+        object_id: ObjectID,
+    ) -> Result<Option<Object>, RpcError> {
+        let mut inner = self.inner.clone();
+        self.call_gated(stage::OBJECTS, inner.get_latest_object(&object_id))
+            .await
+    }
+
+    /// The objects at `object_keys` that exist, in one multi-get of the `objects` table, under
+    /// one permit.
+    pub(crate) async fn get_objects(
+        &self,
+        object_keys: &[ObjectKey],
+    ) -> Result<Vec<Object>, RpcError> {
+        let mut inner = self.inner.clone();
+        self.call_gated(stage::OBJECTS, inner.get_objects(object_keys))
+            .await
+    }
+
+    /// The original package ID of each of `package_ids` that has a `packages_by_id` row, as
+    /// `(storage ID, original ID)` pairs, under one permit.
+    pub(crate) async fn get_package_original_ids(
+        &self,
+        package_ids: &[ObjectID],
+    ) -> Result<Vec<(ObjectID, ObjectID)>, RpcError> {
+        let mut inner = self.inner.clone();
+        self.call_gated(stage::PACKAGES, inner.get_package_original_ids(package_ids))
+            .await
+    }
+
+    /// The `packages` rows for `(original ID, version)` `keys`, in one multi-get, under one
+    /// permit.
+    pub(crate) async fn get_packages_by_version(
+        &self,
+        keys: &[(ObjectID, u64)],
+    ) -> Result<Vec<PackageData>, RpcError> {
+        let mut inner = self.inner.clone();
+        self.call_gated(stage::PACKAGES, inner.get_packages_by_version(keys))
+            .await
+    }
+
+    /// The newest version of the package `original_id` published at or before `cp_bound`,
+    /// under one permit.
+    pub(crate) async fn get_package_latest(
+        &self,
+        original_id: ObjectID,
+        cp_bound: u64,
+    ) -> Result<Option<PackageData>, RpcError> {
+        let mut inner = self.inner.clone();
+        self.call_gated(
+            stage::PACKAGES,
+            inner.get_package_latest(original_id, cp_bound),
+        )
+        .await
+    }
+
+    /// One page of the versions of the package `original_id` published at or before
+    /// `cp_bound`, from one `packages` range scan, under one permit.
+    pub(crate) async fn get_package_versions(
+        &self,
+        original_id: ObjectID,
+        cp_bound: u64,
+        versions: Range<u64>,
+        limit: usize,
+        descending: bool,
+    ) -> Result<Vec<PackageData>, RpcError> {
+        let mut inner = self.inner.clone();
+        self.call_gated(
+            stage::PACKAGES,
+            inner.get_package_versions(original_id, cp_bound, versions, limit, descending),
+        )
+        .await
+    }
+
+    /// Read the versions of every package whose `packages_by_checkpoint` keys
+    /// lie between `lower` and `upper` under one `packages` permit, held
+    /// through both the index scan and the `packages` multi-get behind it (see
+    /// [`KeyValueStoreReader::get_packages_by_checkpoint_range`]).
+    pub(crate) async fn get_packages_by_checkpoint_range(
+        &self,
+        lower: Bound<PackagePublishKey>,
+        upper: Bound<PackagePublishKey>,
+        limit: usize,
+        descending: bool,
+    ) -> Result<Vec<PackageData>, RpcError> {
+        let mut inner = self.inner.clone();
+        self.call_gated(
+            stage::PACKAGES,
+            inner.get_packages_by_checkpoint_range(lower, upper, limit, descending),
+        )
+        .await
+    }
+
+    /// Read the original IDs in the `system_packages` table under a
+    /// `packages` permit (see [`KeyValueStoreReader::get_system_package_ids`]).
+    pub(crate) async fn get_system_package_ids(&self) -> Result<Vec<ObjectID>, RpcError> {
+        let mut inner = self.inner.clone();
+        self.call_gated(stage::PACKAGES, inner.get_system_package_ids())
+            .await
+    }
+
+    /// The `epochs` rows for `epoch_ids`, reading only `columns` (every column if `None`). One
+    /// multi-get, under one permit.
+    pub(crate) async fn get_epochs_filtered(
+        &self,
+        epoch_ids: &[EpochId],
+        columns: Option<&[&str]>,
+    ) -> Result<Vec<EpochData>, RpcError> {
+        let mut inner = self.inner.clone();
+        self.call_gated(stage::EPOCHS, inner.get_epochs_filtered(epoch_ids, columns))
+            .await
+    }
+
+    /// The `protocol_configs_v2` row of `protocol_version`, `None` if the table has none. One
+    /// point read, under one permit.
+    pub(crate) async fn get_protocol_configs_v2(
+        &self,
+        protocol_version: u64,
+    ) -> Result<Option<ProtocolConfigV2Data>, RpcError> {
+        let mut inner = self.inner.clone();
+        self.call_gated(
+            stage::PROTOCOL_CONFIGS,
+            inner.get_protocol_configs_v2(protocol_version),
+        )
+        .await
+    }
+
+    /// Stream the checkpoint of each of `tx_sequence_numbers`, reading only the
+    /// checkpoint-number column of `tx_seq_digest`. The permit is held for the
     /// stream's lifetime (see `gate_stream`); rows arrive in BigTable order.
     pub(crate) async fn resolve_tx_checkpoints_stream(
         &self,
         tx_sequence_numbers: Vec<u64>,
     ) -> Result<BoxStream<'static, Result<(u64, CheckpointSequenceNumber), anyhow::Error>>, RpcError>
     {
-        let permit = self.acquire(stage::TX_CP_RESOLVE).await?;
-        let inner = self
-            .inner
-            .clone()
-            .resolve_tx_checkpoints_stream(tx_sequence_numbers)
-            .await
-            .map_err(RpcError::from)?;
-        Ok(gate_stream(permit, inner.boxed()))
+        let mut inner = self.inner.clone();
+        self.open_gated_stream(
+            stage::TX_CP_RESOLVE,
+            inner.resolve_tx_checkpoints_stream(tx_sequence_numbers),
+        )
+        .await
     }
 
     /// Eval a `BitmapQuery`. Bitmap scans stay outside the downstream request
-    /// semaphore; their concurrency is bounded by `max_bitmap_filter_literals`
-    /// during filter validation.
+    /// semaphore; each unique stored dimension key in the query is one
+    /// concurrent Bigtable scan. Filter validation caps a request at
+    /// `max_bitmap_filter_literals` literals, and a transaction filter's
+    /// `AffectedAddress` literal also scans the `Sender` dimension, so one
+    /// request runs at most twice `max_bitmap_filter_literals` concurrent
+    /// Bigtable scans. The synthetic tx universe key is generated in memory
+    /// and never read from Bigtable. `pacing` decides which scan watermarks
+    /// reach the stream (see [`crate::operation::QueryContext::watermark_pacing`]).
+    ///
+    /// `budget` is raised to the query's unique leaf count when it is lower,
+    /// so every leaf stream can report its first bucket before `SCAN_LIMIT`.
+    /// Config validation keeps `budget >= max_bitmap_filter_literals`, but a
+    /// query can have more leaves than literals: a transaction filter's
+    /// `AffectedAddress` literal also scans the `Sender` dimension, and an
+    /// exclude-only term adds a synthetic universe include.
     pub(crate) fn eval_bitmap_query_stream<F>(
         &self,
         query: BitmapQuery,
@@ -340,11 +686,13 @@ impl BigTableClient {
         direction: ScanDirection,
         budget: u64,
         policy: SkipPolicy,
+        pacing: WatermarkPacing,
         on_metrics: F,
     ) -> BoxStream<'static, Result<Watermarked<u64>, ScanStop>>
     where
         F: FnOnce(sui_inverted_index::BitmapScanMetrics) + Send + 'static,
     {
+        let budget = budget.max(query.unique_leaf_count() as u64);
         let source = BigTableBitmapSource::new(self.inner.clone(), spec);
         eval_bitmap_query_stream(
             source,
@@ -354,6 +702,7 @@ impl BigTableClient {
             direction,
             budget,
             policy,
+            pacing,
             on_metrics,
         )
     }
@@ -364,18 +713,84 @@ impl BigTableClient {
             .map_err(|_| RpcError::new(tonic::Code::Internal, "request concurrency limiter closed"))
     }
 
-    async fn tx_seq_checkpoint(&self, tx_seq: u64) -> Result<u64, RpcError> {
-        self.resolve_tx_checkpoints(&[tx_seq])
+    /// Open a streaming read under a `stage` permit. The permit stays with the
+    /// returned stream until it is dropped, and records how the read ended.
+    async fn open_gated_stream<T, S>(
+        &self,
+        stage: &'static str,
+        open: impl Future<Output = anyhow::Result<S>>,
+    ) -> Result<BoxStream<'static, Result<T, anyhow::Error>>, RpcError>
+    where
+        T: Send + 'static,
+        S: Stream<Item = anyhow::Result<T>> + Send + 'static,
+    {
+        self.open_gated_stream_with_rows_limit(stage, open, None)
+            .await
+    }
+
+    /// [`Self::open_gated_stream`] for a read that BigTable ends after
+    /// `rows_limit` rows, when set (see [`gate_stream`]).
+    async fn open_gated_stream_with_rows_limit<T, S>(
+        &self,
+        stage: &'static str,
+        open: impl Future<Output = anyhow::Result<S>>,
+        rows_limit: Option<usize>,
+    ) -> Result<BoxStream<'static, Result<T, anyhow::Error>>, RpcError>
+    where
+        T: Send + 'static,
+        S: Stream<Item = anyhow::Result<T>> + Send + 'static,
+    {
+        let mut permit = self.acquire(stage).await?;
+        match open.await {
+            Ok(inner) => Ok(gate_stream(permit, inner.boxed(), rows_limit)),
+            Err(error) => {
+                permit.finish(ReadOutcome::Failed);
+                Err(RpcError::from(error))
+            }
+        }
+    }
+
+    /// Run a read that returns its whole result under a `stage` permit.
+    async fn call_gated<T>(
+        &self,
+        stage: &'static str,
+        call: impl Future<Output = anyhow::Result<T>>,
+    ) -> Result<T, RpcError> {
+        let mut permit = self.acquire(stage).await?;
+        let result = call.await;
+        permit.finish(if result.is_ok() {
+            ReadOutcome::Completed
+        } else {
+            ReadOutcome::Failed
+        });
+        result.map_err(RpcError::from)
+    }
+
+    /// Place a scan frontier by the one `tx_seq_digest` row `placement` names
+    /// (see [`RowPlacement::transaction_boundary`] and
+    /// [`RowPlacement::event_boundary`]), or at [`LedgerPoint::GENESIS`],
+    /// without a read, for the ascending genesis frontier, which covers no
+    /// checkpoint. A missing row is `Internal`.
+    pub(crate) async fn place_frontier(
+        &self,
+        placement: Option<RowPlacement>,
+    ) -> Result<LedgerPoint, RpcError> {
+        let Some(placement) = placement else {
+            return Ok(LedgerPoint::GENESIS);
+        };
+        let position = self
+            .tx_checkpoint_position(placement.tx_seq)
             .await?
-            .into_iter()
-            .next()
-            .map(|(_, cp)| cp)
             .ok_or_else(|| {
                 RpcError::new(
                     tonic::Code::Internal,
-                    format!("missing checkpoint mapping for transaction sequence number {tx_seq}"),
+                    format!(
+                        "missing checkpoint mapping for transaction sequence number {}",
+                        placement.tx_seq
+                    ),
                 )
-            })
+            })?;
+        Ok(placement.point(position.checkpoint_number, position.tx_offset as u64))
     }
 
     /// Build a resolver closure for tx-bitmap watermarks (identity
@@ -388,18 +803,9 @@ impl BigTableClient {
         move |position| {
             let client = client.clone();
             Box::pin(async move {
-                let lookup_tx_seq = if direction.is_ascending() {
-                    match position.checked_sub(1) {
-                        Some(tx_seq) => tx_seq,
-                        None => return Ok(None),
-                    }
-                } else {
-                    position
-                };
                 client
-                    .tx_seq_checkpoint(lookup_tx_seq)
+                    .place_frontier(RowPlacement::transaction_boundary(position, direction))
                     .await
-                    .map(Some)
                     .map_err(|e| ScanStop::Fault(anyhow::Error::new(e)))
             })
         }
@@ -415,22 +821,9 @@ impl BigTableClient {
         move |position| {
             let client = client.clone();
             Box::pin(async move {
-                let lookup_tx_seq = if direction.is_ascending() {
-                    if position.index > 0 {
-                        position.tx_seq
-                    } else {
-                        match position.tx_seq.checked_sub(1) {
-                            Some(tx_seq) => tx_seq,
-                            None => return Ok(None),
-                        }
-                    }
-                } else {
-                    position.tx_seq
-                };
                 client
-                    .tx_seq_checkpoint(lookup_tx_seq)
+                    .place_frontier(RowPlacement::event_boundary(position, direction))
                     .await
-                    .map(Some)
                     .map_err(|e| ScanStop::Fault(anyhow::Error::new(e)))
             })
         }
@@ -440,23 +833,58 @@ impl BigTableClient {
 /// Future returned by resolver closures from
 /// [`BigTableClient::tx_wm_resolver`] and [`BigTableClient::event_wm_resolver`].
 pub(crate) type WmResolverFut =
-    std::pin::Pin<Box<dyn Future<Output = Result<Option<u64>, ScanStop>> + Send>>;
+    std::pin::Pin<Box<dyn Future<Output = Result<LedgerPoint, ScanStop>> + Send>>;
+
+/// How a gated read ended, recorded once when its permit is released.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadOutcome {
+    /// The response was read to its end.
+    Completed,
+    /// BigTable or decoding returned an error.
+    Failed,
+    /// Dropped before completing or failing. If the read was already sent,
+    /// dropping it resets its HTTP/2 stream.
+    Cancelled,
+}
+
+impl ReadOutcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
 
 struct LimitedPermit {
     _permit: OwnedSemaphorePermit,
     context: Arc<BigTableClientContext>,
     stage: &'static str,
     acquired_at: Instant,
+    /// `Cancelled` until the read records how it ended.
+    outcome: ReadOutcome,
+}
+
+impl LimitedPermit {
+    fn finish(&mut self, outcome: ReadOutcome) {
+        self.outcome = outcome;
+    }
 }
 
 impl Drop for LimitedPermit {
     fn drop(&mut self) {
         let hold_ms = self.acquired_at.elapsed().as_secs_f64() * 1000.0;
-        self.context
-            .metrics
+        let metrics = &self.context.metrics;
+        let method = self.context.method;
+        metrics
             .permit_hold_ms
-            .with_label_values(&[self.context.method, self.stage])
+            .with_label_values(&[method, self.stage])
             .observe(hold_ms);
+        metrics
+            .reads_finished
+            .with_label_values(&[method, self.stage, self.outcome.label()])
+            .inc();
         record_release(&self.context);
     }
 }
@@ -475,6 +903,7 @@ async fn acquire_limited(
         context,
         stage,
         acquired_at,
+        outcome: ReadOutcome::Cancelled,
     })
 }
 
@@ -485,6 +914,11 @@ fn record_acquired(context: &BigTableClientContext, stage: &'static str, wait: D
         .permit_wait_ms
         .with_label_values(&[context.method, stage])
         .observe(wait_ms);
+    context
+        .metrics
+        .reads_started
+        .with_label_values(&[context.method, stage])
+        .inc();
     context.ops_count.fetch_add(1, Ordering::Relaxed);
     let active = context.active_permits.fetch_add(1, Ordering::AcqRel) + 1;
     context.peak_used.fetch_max(active, Ordering::Relaxed);
@@ -502,21 +936,36 @@ fn record_release(context: &BigTableClientContext) {
 
 /// Wrap a stream so that `permit` is held until the stream is dropped (either
 /// by full drain, early termination by the consumer, or cancellation
-/// propagating through `Drop`). The returned stream is a thin pass-through —
-/// items and errors flow through unchanged.
+/// propagating through `Drop`). Items and errors pass through unchanged; the
+/// permit records the read as completed when the inner stream ends, failed
+/// when it yields an error, and cancelled if dropped before either. A read
+/// that BigTable ends after `rows_limit` rows also records completed when the
+/// `rows_limit`th row arrives, before the consumer takes it: BigTable sends
+/// nothing after it, so a consumer that stops there has read the whole
+/// response.
 fn gate_stream<T>(
-    permit: impl Send + 'static,
+    mut permit: LimitedPermit,
     inner: BoxStream<'static, Result<T, anyhow::Error>>,
+    rows_limit: Option<usize>,
 ) -> BoxStream<'static, Result<T, anyhow::Error>>
 where
     T: Send + 'static,
 {
     async_stream::try_stream! {
-        let _permit = permit;
         futures::pin_mut!(inner);
+        let mut rows = 0;
         while let Some(row) = inner.next().await {
-            yield row?;
+            if row.is_err() {
+                permit.finish(ReadOutcome::Failed);
+            }
+            let row = row?;
+            rows += 1;
+            if rows_limit == Some(rows) {
+                permit.finish(ReadOutcome::Completed);
+            }
+            yield row;
         }
+        permit.finish(ReadOutcome::Completed);
     }
     .boxed()
 }
@@ -533,19 +982,47 @@ mod tests {
     use prometheus::proto::MetricFamily;
 
     use super::*;
+    use sui_kvstore::tables::tx_seq_digest;
+    use sui_rpc_api::ledger_history::cursor::LedgerPoint;
+
+    /// A `tx_cp_resolve` permit, plus the registry its metrics are recorded in.
+    async fn test_permit(limiter: &Arc<Semaphore>) -> (LimitedPermit, Registry) {
+        let (metrics, registry) = Metrics::for_testing();
+        let context = test_context(metrics, "list_events");
+        let permit = acquire_limited(limiter.clone(), context, stage::TX_CP_RESOLVE)
+            .await
+            .unwrap();
+        (permit, registry)
+    }
+
+    /// Value of `kv_rpc_bigtable_reads_finished_total` for one outcome.
+    fn reads_finished(registry: &Registry, outcome: &str) -> u64 {
+        let families = registry.gather();
+        family(&families, "kv_rpc_bigtable_reads_finished_total")
+            .get_metric()
+            .iter()
+            .filter(|m| {
+                m.get_label()
+                    .iter()
+                    .any(|label| label.name() == "outcome" && label.value() == outcome)
+            })
+            .map(|m| m.get_counter().value() as u64)
+            .sum()
+    }
 
     /// `gate_stream` should hold the permit until the wrapped stream is
     /// dropped. With a capacity-1 semaphore, the wrapped stream's existence
-    /// blocks any other acquire, even between yields.
+    /// blocks any other acquire, even between yields. Reading the inner
+    /// stream to its end records the read as completed.
     #[tokio::test(start_paused = true)]
     async fn gate_stream_holds_permit_for_full_drain() {
         let limiter = Arc::new(Semaphore::new(1));
-        let permit = limiter.clone().acquire_owned().await.unwrap();
+        let (permit, registry) = test_permit(&limiter).await;
         assert_eq!(limiter.available_permits(), 0);
 
         let inner: BoxStream<'static, Result<u64, anyhow::Error>> =
             stream::iter(vec![Ok(1u64), Ok(2), Ok(3)]).boxed();
-        let mut wrapped = gate_stream(permit, inner);
+        let mut wrapped = gate_stream(permit, inner, None);
 
         for expected in 1u64..=3 {
             let item = wrapped.try_next().await.unwrap().unwrap();
@@ -560,14 +1037,17 @@ mod tests {
         // Dropping the stream releases the permit.
         drop(wrapped);
         assert_eq!(limiter.available_permits(), 1);
+        assert_eq!(reads_finished(&registry, "completed"), 1);
+        assert_eq!(reads_finished(&registry, "cancelled"), 0);
     }
 
     /// Dropping the wrapped stream early — before the inner stream is
-    /// drained — should release the permit immediately.
+    /// drained — should release the permit immediately and record the read
+    /// as cancelled.
     #[tokio::test(start_paused = true)]
     async fn gate_stream_releases_permit_on_early_drop() {
         let limiter = Arc::new(Semaphore::new(1));
-        let permit = limiter.clone().acquire_owned().await.unwrap();
+        let (permit, registry) = test_permit(&limiter).await;
         assert_eq!(limiter.available_permits(), 0);
 
         // Wrap an infinite stream so we can drop in the middle.
@@ -579,7 +1059,7 @@ mod tests {
                 Ok(n as u64)
             })
             .boxed();
-        let mut wrapped = gate_stream(permit, inner);
+        let mut wrapped = gate_stream(permit, inner, None);
 
         let _ = wrapped.try_next().await.unwrap().unwrap();
         let _ = wrapped.try_next().await.unwrap().unwrap();
@@ -591,18 +1071,21 @@ mod tests {
         // the release.)
         tokio::time::sleep(Duration::from_millis(0)).await;
         assert_eq!(limiter.available_permits(), 1);
+        assert_eq!(reads_finished(&registry, "cancelled"), 1);
+        assert_eq!(reads_finished(&registry, "completed"), 0);
     }
 
     /// Inner errors should propagate through unchanged; the permit should
-    /// still release on the resulting stream-end.
+    /// still release on the resulting stream-end, and the read is recorded
+    /// as failed rather than cancelled.
     #[tokio::test(start_paused = true)]
     async fn gate_stream_propagates_inner_error() {
         let limiter = Arc::new(Semaphore::new(1));
-        let permit = limiter.clone().acquire_owned().await.unwrap();
+        let (permit, registry) = test_permit(&limiter).await;
 
         let inner: BoxStream<'static, Result<u64, anyhow::Error>> =
             stream::iter(vec![Ok::<u64, anyhow::Error>(1u64), Err(anyhow!("boom"))]).boxed();
-        let mut wrapped = gate_stream(permit, inner);
+        let mut wrapped = gate_stream(permit, inner, None);
 
         assert_eq!(wrapped.try_next().await.unwrap().unwrap(), 1);
         let err = wrapped.try_next().await.unwrap_err();
@@ -611,6 +1094,135 @@ mod tests {
         drop(wrapped);
         tokio::time::sleep(Duration::from_millis(0)).await;
         assert_eq!(limiter.available_permits(), 1);
+        assert_eq!(reads_finished(&registry, "failed"), 1);
+        assert_eq!(reads_finished(&registry, "cancelled"), 0);
+    }
+
+    /// A read that returns its whole result records completed when it
+    /// returns, and cancelled when its future is dropped with the read in
+    /// flight.
+    #[tokio::test]
+    async fn whole_result_read_records_completed_and_cancelled() {
+        let (ctx, registry, mock, server) =
+            crate::v2::test_utils::query_context_with_mock_and_registry("list_events", 1).await;
+        let checkpoint = sui_types::test_checkpoint_data_builder::TestCheckpointBuilder::new(0)
+            .start_transaction(0)
+            .finish_transaction()
+            .build_checkpoint();
+        sui_kvstore::testing::insert_checkpoint_rows(&mock, &checkpoint).await;
+        let client = ctx.client();
+
+        let position = client
+            .tx_checkpoint_position(0)
+            .await
+            .unwrap()
+            .expect("transaction 0 has a row");
+        assert_eq!((position.checkpoint_number, position.tx_offset), (0, 0));
+        assert_eq!(reads_finished(&registry, "completed"), 1);
+
+        // The mock holds its response far longer than the timeout, so the
+        // read is still in flight when the timeout drops it.
+        mock.set_read_rows_latency(Duration::from_secs(60)).await;
+        let in_flight =
+            tokio::time::timeout(Duration::from_millis(50), client.tx_checkpoint_position(0)).await;
+        assert!(in_flight.is_err(), "the read should still be in flight");
+        assert_eq!(reads_finished(&registry, "cancelled"), 1);
+
+        let families = registry.gather();
+        let started: f64 = family(&families, "kv_rpc_bigtable_reads_started_total")
+            .get_metric()
+            .iter()
+            .map(|m| m.get_counter().value())
+            .sum();
+        assert_eq!(started, 2.0);
+        server.abort();
+    }
+
+    /// Frontiers are placed by the one `tx_seq_digest` row their
+    /// [`RowPlacement`] names: ascending by the transaction before the boundary,
+    /// descending by the one after it. A frontier's row is always indexed.
+    /// Each read restricts the row to its `tx_offset` and checkpoint-number
+    /// columns.
+    #[tokio::test]
+    async fn places_frontiers_by_one_row() {
+        let (ctx, _registry, mock, server) =
+            crate::v2::test_utils::query_context_with_mock_and_registry("list_events", 2).await;
+        // Checkpoint 0 holds transactions 0 and 1, checkpoint 1 transaction 2.
+        let mut builder = sui_types::test_checkpoint_data_builder::TestCheckpointBuilder::new(0)
+            .start_transaction(0)
+            .finish_transaction()
+            .start_transaction(1)
+            .finish_transaction();
+        let first = builder.build_checkpoint();
+        let second = builder
+            .start_transaction(2)
+            .finish_transaction()
+            .build_checkpoint();
+        for checkpoint in [&first, &second] {
+            sui_kvstore::testing::insert_checkpoint_rows(&mock, checkpoint).await;
+        }
+        let client = ctx.client();
+        mock.clear_read_rows_calls().await;
+        let ascending = ScanDirection::Ascending;
+        let descending = ScanDirection::Descending;
+        for (placement, expected) in [
+            // After transaction 1, the last of checkpoint 0: an index past its end.
+            (
+                RowPlacement::transaction_boundary(2, ascending),
+                LedgerPoint::transaction(0, 2),
+            ),
+            (
+                RowPlacement::transaction_boundary(2, descending),
+                LedgerPoint::transaction(1, 0),
+            ),
+            (
+                RowPlacement::transaction_boundary(0, ascending),
+                LedgerPoint::GENESIS,
+            ),
+            (
+                RowPlacement::event_boundary(
+                    IntraTxCoordinate {
+                        tx_seq: 1,
+                        index: 3,
+                    },
+                    ascending,
+                ),
+                LedgerPoint::event(0, 1, 3),
+            ),
+        ] {
+            assert_eq!(
+                client.place_frontier(placement).await.unwrap(),
+                expected,
+                "{placement:?}"
+            );
+        }
+        let missing = client
+            .place_frontier(RowPlacement::transaction_boundary(9, descending))
+            .await
+            .expect_err("a frontier's row is always indexed");
+        assert_eq!(
+            missing.into_status_proto().code,
+            tonic::Code::Internal as i32
+        );
+        let frontier_reads: Vec<_> = mock
+            .read_rows_calls()
+            .await
+            .into_iter()
+            .filter(|call| call.table == tx_seq_digest::NAME)
+            .collect();
+        // One read per non-genesis placement, the missing row included.
+        assert_eq!(frontier_reads.len(), 4, "{frontier_reads:?}");
+        for call in frontier_reads {
+            assert_eq!(
+                call.column_qualifiers
+                    .expect("frontier reads filter tx_seq_digest columns"),
+                [
+                    tx_seq_digest::col::CHECKPOINT_NUMBER.as_bytes(),
+                    tx_seq_digest::col::TX_OFFSET.as_bytes(),
+                ],
+            );
+        }
+        server.abort();
     }
 
     /// Find the metric family with the given name in a gathered registry

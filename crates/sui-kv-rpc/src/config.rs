@@ -4,6 +4,7 @@
 //! Archival (BigTable) KV RPC configuration.
 
 use std::num::NonZeroU32;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::time::Duration;
 
@@ -11,20 +12,39 @@ use anyhow::Context;
 use serde::Deserialize;
 use serde::Serialize;
 use sui_inverted_index::SkipPolicy;
+use sui_kvstore::BitmapSchema;
+use sui_kvstore::OBJECT_TOMBSTONES_PIPELINE;
+use sui_kvstore::OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE;
+use sui_kvstore::PROTOCOL_CONFIGS_V2_PIPELINE;
 use sui_kvstore::PoolConfig;
+use sui_kvstore::ReadRowsRetryConfig;
+
+use crate::WatermarkSource;
 
 const DEFAULT_LEDGER_HISTORY_METHOD_TIMEOUT_MS: u64 = 30_000;
-const DEFAULT_RENDER_AHEAD: usize = 4;
+/// Most render tasks one request runs at once, unless its endpoint configures `render_ahead`.
+pub(crate) const DEFAULT_RENDER_AHEAD: usize = 4;
 const DEFAULT_BITMAP_BUCKET_BUDGET_TX: u64 = 4_000;
 const DEFAULT_BITMAP_BUCKET_BUDGET_EVENT: u64 = 4_000;
 const DEFAULT_MAX_BITMAP_FILTER_LITERALS: usize = 10;
+// Comfortably above how far a replica's served checkpoint trails other replicas': up to one 10ms
+// watermark refresh when polling Bigtable, or the delivery delay of the indexers' watermark streams
+// when following them. A replica slower than this is genuinely behind, and the client is better
+// off retrying elsewhere.
+const DEFAULT_MONOTONIC_READ_WAIT_TIMEOUT_MS: u64 = 100;
 const DEFAULT_BITMAP_DRAIN_PROBE_ROWS: u32 = 50;
+const DEFAULT_WATERMARK_BEACON_BUCKETS: NonZeroU64 = NonZeroU64::new(256).unwrap();
 const DEFAULT_REQUEST_BIGTABLE_CONCURRENCY: usize = 50;
-const DEFAULT_STAGE_CHUNK_SIZE: usize = 100;
-const DEFAULT_TX_SEQ_DIGEST_STAGE_CONCURRENCY: usize = 10;
-const DEFAULT_TRANSACTIONS_STAGE_CONCURRENCY: usize = 25;
-const DEFAULT_OBJECTS_STAGE_CONCURRENCY: usize = 50;
-const DEFAULT_CHECKPOINTS_STAGE_CONCURRENCY: usize = 10;
+// Largest `tx_seq_digest` read size measured: reads of up to 100 keys within
+// one or two buckets cost about one seek.
+const DEFAULT_MAX_KEYS_PER_READ: usize = 100;
+// BigTable channels kv-rpc opens at startup and keeps however idle it gets. Each channel is one
+// HTTP/2 connection, which BigTable's frontend limits to about 100 concurrent streams, and the pool
+// grows by only 2 channels a minute, so a burst larger than the open channels queues reads on the
+// client for minutes. Measured with the full read mix on a 16-core host at CPU saturation (about
+// 1,400 req/s): up to ~950 reads in flight; 40 channels served it as fast as 64, 20 added ~15%
+// latency, and 10 cut throughput 7% with kv's CPU still at 80% busy.
+const DEFAULT_BIGTABLE_CHANNEL_FLOOR: usize = 40;
 
 /// Built-in per-endpoint defaults. These differ per endpoint (e.g. checkpoints
 /// page smaller than transactions).
@@ -47,6 +67,11 @@ const LIST_EVENTS_DEFAULTS: LedgerHistoryMethodDefaults = LedgerHistoryMethodDef
 const LIST_CHECKPOINTS_DEFAULTS: LedgerHistoryMethodDefaults = LedgerHistoryMethodDefaults {
     default_limit_items: 10,
     max_limit_items: 50,
+    render_ahead: DEFAULT_RENDER_AHEAD,
+};
+const LIST_OBJECT_VERSIONS_DEFAULTS: LedgerHistoryMethodDefaults = LedgerHistoryMethodDefaults {
+    default_limit_items: 50,
+    max_limit_items: 1_000,
     render_ahead: DEFAULT_RENDER_AHEAD,
 };
 
@@ -108,16 +133,33 @@ impl LedgerHistoryMethodConfig {
     }
 }
 
-/// One read pipeline stage, identified by the BigTable table it scans. The same
-/// stage is shared by every list method that reads that table, so its cost is a
-/// property of the table (e.g. object rows are large, `tx_seq_digest` rows tiny)
-/// rather than the calling method.
+/// One read pipeline stage. Most stages are identified by the BigTable table
+/// they read and are shared by every method that reads that table, so their
+/// cost is a property of the table (e.g. object rows are large,
+/// `tx_seq_digest` rows tiny) rather than the calling method. `TxCpResolve`
+/// also reads `tx_seq_digest`, but has its own settings because its reads run
+/// ahead of a limit they cannot see (see [`StagesConfig::tx_cp_resolve`]).
 #[derive(Clone, Copy, Debug)]
 pub enum PipelineStage {
     TxSeqDigest,
+    TxCpResolve,
     Transactions,
     Objects,
     Checkpoints,
+}
+
+impl PipelineStage {
+    /// Whether a seek on this stage is a bucket of 1,000 consecutive
+    /// transactions rather than a key. Both stages read `tx_seq_digest`, whose
+    /// rows for one bucket sit next to each other, so a read pays about one
+    /// seek per bucket, however many of its keys it carries; they cap keys
+    /// separately (`max-keys-per-read`).
+    pub fn counts_buckets(self) -> bool {
+        matches!(
+            self,
+            PipelineStage::TxSeqDigest | PipelineStage::TxCpResolve
+        )
+    }
 }
 
 /// Per-stage tunables. Every field is optional and falls back to a built-in
@@ -125,58 +167,151 @@ pub enum PipelineStage {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub struct StageConfig {
-    /// Items per multi-get batch issued to this stage's table. Defaults to `100`.
+    /// Most seeks one read of this stage may cost. A seek is one jump to a
+    /// place in the table: one per key looked up, except on `tx-seq-digest`
+    /// and `tx-cp-resolve`, where the `tx_seq_digest` rows of a bucket of
+    /// 1,000 consecutive transactions sit next to each other, so one seek
+    /// covers a bucket however many of its keys the read carries (those
+    /// stages cap keys with `max-keys-per-read`). Defaults to `25` on
+    /// `tx-seq-digest`, `tx-cp-resolve` and `transactions`, `100` elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub chunk_size: Option<usize>,
+    pub max_seeks_per_read: Option<usize>,
 
-    /// Max in-flight chunk fetches for this stage. Independent of
+    /// Max in-flight reads for this stage. Independent of
     /// `request_bigtable_concurrency`, which still caps total concurrent reads
-    /// across all stages within a request. Defaults are table-specific; see
-    /// [`StagesConfig::stage`].
+    /// across all stages within a request. Defaults are stage-specific; see
+    /// [`StagesConfig`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<usize>,
+
+    /// When set, the work this stage has ready at once (a burst) is split over
+    /// its free `concurrency` slots: up to one read per free slot, each
+    /// costing at least this many seeks (unless the whole burst costs less)
+    /// and at most `max-seeks-per-read`, so a small burst is fetched by
+    /// parallel reads instead of one long multi-get. Unset, a burst goes out as
+    /// the fewest reads of at most `max-seeks-per-read` seeks, except where
+    /// `max-keys-per-read` ends reads early. Defaults to `4` on
+    /// `tx-seq-digest`, `tx-cp-resolve` and `transactions`, unset elsewhere;
+    /// on a stage with a default, set it to at least `max-seeks-per-read` to
+    /// stop splitting. Applies to every stage. On `objects`, a seek is an
+    /// object key the request has not already read or started reading, and
+    /// one transaction's or checkpoint's objects can be divided between reads.
+    /// On `transactions` it also covers the transaction reads of full-mask
+    /// `list_checkpoints` and `get_checkpoint`, one key per transaction, so a
+    /// checkpoint's transactions are split like any other burst, and those of
+    /// `list_events`, where a seek is a transaction the request has not
+    /// already read or started reading. On `checkpoints` it applies to
+    /// filtered `list_checkpoints`. A read never spans a watermark, and a read
+    /// that finds no free slot waits for one with its planned size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_seeks_per_split_read: Option<usize>,
+
+    /// Most keys one read may carry, on `tx-seq-digest` and `tx-cp-resolve`
+    /// only; rejected on other stages, where every key is its own seek and
+    /// `max-seeks-per-read` already caps keys. A key is one `tx_seq_digest`
+    /// row: one transaction, however many of its events `list_events` returns.
+    /// A read ends at the last bucket boundary before this cap; a bucket is
+    /// divided between reads only when it alone holds more keys, and then only
+    /// between transactions. Reads aim at near-equal shares of a burst's
+    /// seeks, so when this cap ends reads early, a burst can take more reads
+    /// than the fewest possible, some of them costing fewer seeks than
+    /// `min-seeks-per-split-read`. Defaults to `100`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_keys_per_read: Option<usize>,
 }
 
 /// A [`StageConfig`] with all defaults applied.
 #[derive(Clone, Copy, Debug)]
 pub struct ResolvedStageConfig {
-    pub chunk_size: usize,
+    pub max_seeks_per_read: usize,
     pub concurrency: usize,
+    pub min_seeks_per_split_read: Option<usize>,
+    /// Set only on the stages whose seeks are buckets
+    /// ([`PipelineStage::counts_buckets`]); elsewhere every key is a seek.
+    pub max_keys_per_read: Option<usize>,
+}
+
+/// Built-in settings of one stage, used for every field its config leaves
+/// unset.
+struct StageDefaults {
+    max_seeks_per_read: usize,
+    concurrency: usize,
+    min_seeks_per_split_read: Option<usize>,
 }
 
 impl StageConfig {
-    fn resolve(this: Option<&StageConfig>, default_concurrency: usize) -> ResolvedStageConfig {
+    fn resolve(
+        this: Option<&StageConfig>,
+        defaults: StageDefaults,
+        counts_buckets: bool,
+    ) -> ResolvedStageConfig {
         ResolvedStageConfig {
-            chunk_size: this
-                .and_then(|c| c.chunk_size)
-                .unwrap_or(DEFAULT_STAGE_CHUNK_SIZE),
+            max_seeks_per_read: this
+                .and_then(|c| c.max_seeks_per_read)
+                .unwrap_or(defaults.max_seeks_per_read),
             concurrency: this
                 .and_then(|c| c.concurrency)
-                .unwrap_or(default_concurrency),
+                .unwrap_or(defaults.concurrency),
+            min_seeks_per_split_read: this
+                .and_then(|c| c.min_seeks_per_split_read)
+                .or(defaults.min_seeks_per_split_read),
+            max_keys_per_read: counts_buckets.then(|| {
+                this.and_then(|c| c.max_keys_per_read)
+                    .unwrap_or(DEFAULT_MAX_KEYS_PER_READ)
+            }),
         }
     }
 }
 
-/// Per-table-stage pipeline tunables, shared across the list methods that read
-/// each table.
+/// Per-stage pipeline tunables, shared across the methods that run each stage.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub struct StagesConfig {
-    /// Reads of the `tx_seq_digest` table (sequence number -> digest/checkpoint).
-    /// Defaults to `10`.
+    /// Batched reads of the `tx_seq_digest` table by filtered `list_transactions`
+    /// and `list_events` (sequence number -> digest). Defaults:
+    /// `max-seeks-per-read` 25 (buckets), `max-keys-per-read` 100,
+    /// `concurrency` 20, `min-seeks-per-split-read` 4.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tx_seq_digest: Option<StageConfig>,
 
-    /// Reads of the `transactions` table (digest -> transaction body). Defaults
-    /// to `25`.
+    /// Batched transaction -> checkpoint lookups of filtered `list_checkpoints`,
+    /// which read the `tx_seq_digest` table (metric stage label
+    /// `tx_cp_resolve`). The page limit counts checkpoints, not the
+    /// transactions looked up, so lookups run ahead of it and those still in
+    /// flight when the page fills are cancelled; this stage's concurrency
+    /// bounds that overshoot independently of `tx_seq_digest`. The
+    /// per-watermark lookups of `list_events`, `list_transactions` and filtered
+    /// `list_checkpoints` share the metric label but are issued one at a time
+    /// and do not use this stage.
+    /// Defaults: `max-seeks-per-read` 25 (buckets), `max-keys-per-read` 100,
+    /// `concurrency` 4, `min-seeks-per-split-read` 4.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_cp_resolve: Option<StageConfig>,
+
+    /// Reads of the `transactions` table (digest -> transaction body).
+    /// `list_events` reads a transaction once however many of its events it
+    /// returns, so its reads are sized on the transactions still to read.
+    /// Defaults: `max-seeks-per-read` 25, `concurrency` 25,
+    /// `min-seeks-per-split-read` 4.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transactions: Option<StageConfig>,
 
-    /// Multi-get reads of the `objects` table. Defaults to `50`.
+    /// Multi-get reads of the `objects` table. A key the request has already
+    /// read, or is reading, is not read again, so reads are sized on the object
+    /// keys still to read. Defaults: `max-seeks-per-read` 100, `concurrency` 50.
+    ///
+    /// Before those multi-gets, `BatchGetObjects` scans: one reverse scan of
+    /// `objects` per latest lookup, which shares this stage's `objects` metric
+    /// label, and one `object_versions_by_checkpoint` read per `at_checkpoint`
+    /// lookup. The scans run in groups of at most `max-seeks-per-read` lookups,
+    /// at most `concurrency` groups at a time. Groups are taken in order, and
+    /// within the group being taken each lookup's answer moves on as its scan
+    /// ends. `GetObject`'s reads use only `request-bigtable-concurrency`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub objects: Option<StageConfig>,
 
-    /// Reads of the `checkpoints` table. Defaults to `10`.
+    /// Reads of the `checkpoints` table. Defaults: `max-seeks-per-read` 100,
+    /// `concurrency` 10.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoints: Option<StageConfig>,
 }
@@ -185,30 +320,52 @@ impl StagesConfig {
     fn get(&self, stage: PipelineStage) -> Option<&StageConfig> {
         match stage {
             PipelineStage::TxSeqDigest => self.tx_seq_digest.as_ref(),
+            PipelineStage::TxCpResolve => self.tx_cp_resolve.as_ref(),
             PipelineStage::Transactions => self.transactions.as_ref(),
             PipelineStage::Objects => self.objects.as_ref(),
             PipelineStage::Checkpoints => self.checkpoints.as_ref(),
         }
     }
 
-    /// Resolved tunables for one pipeline stage. Unset stages use chunk size
-    /// `100` and table-specific concurrency: tx-sequence-to-digest `10`,
-    /// transactions `25`, objects `50`, and checkpoints `10`.
+    /// Resolved tunables for one pipeline stage: each unset field takes the
+    /// stage's default (see the fields of [`StagesConfig`]), and
+    /// `max-keys-per-read` defaults to `100` on the two stages whose seeks are
+    /// buckets.
     pub fn stage(&self, stage: PipelineStage) -> ResolvedStageConfig {
-        let default_concurrency = match stage {
-            PipelineStage::TxSeqDigest => DEFAULT_TX_SEQ_DIGEST_STAGE_CONCURRENCY,
-            PipelineStage::Transactions => DEFAULT_TRANSACTIONS_STAGE_CONCURRENCY,
-            PipelineStage::Objects => DEFAULT_OBJECTS_STAGE_CONCURRENCY,
-            PipelineStage::Checkpoints => DEFAULT_CHECKPOINTS_STAGE_CONCURRENCY,
+        let defaults = match stage {
+            PipelineStage::TxSeqDigest => StageDefaults {
+                max_seeks_per_read: 25,
+                concurrency: 20,
+                min_seeks_per_split_read: Some(4),
+            },
+            PipelineStage::TxCpResolve => StageDefaults {
+                max_seeks_per_read: 25,
+                concurrency: 4,
+                min_seeks_per_split_read: Some(4),
+            },
+            PipelineStage::Transactions => StageDefaults {
+                max_seeks_per_read: 25,
+                concurrency: 25,
+                min_seeks_per_split_read: Some(4),
+            },
+            PipelineStage::Objects => StageDefaults {
+                max_seeks_per_read: 100,
+                concurrency: 50,
+                min_seeks_per_split_read: None,
+            },
+            PipelineStage::Checkpoints => StageDefaults {
+                max_seeks_per_read: 100,
+                concurrency: 10,
+                min_seeks_per_split_read: None,
+            },
         };
-        StageConfig::resolve(self.get(stage), default_concurrency)
+        StageConfig::resolve(self.get(stage), defaults, stage.counts_buckets())
     }
 }
 
 /// Tunables for the ledger-history list APIs. Per-endpoint knobs live in
-/// the three [`LedgerHistoryMethodConfig`] fields; the remaining knobs are
-/// global across all three. Every field is optional and falls back to a built-in
-/// default.
+/// the `list-*` fields; the remaining knobs are global across the filtered
+/// list APIs. Every field is optional and falls back to a built-in default.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub struct LedgerHistoryConfig {
@@ -224,13 +381,22 @@ pub struct LedgerHistoryConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub list_checkpoints: Option<LedgerHistoryMethodConfig>,
 
+    /// Per-endpoint tunables for `list_object_versions`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_object_versions: Option<LedgerHistoryMethodConfig>,
+
     /// Per-request evaluated-bucket budget for filtered tx-bitmap scans, shared
-    /// across all DNF dimensions of one query. Caps how many fetched buckets the
-    /// eval evaluates, NOT how many bucket reads BigTable receives — at
-    /// exhaustion each leaf stream may have fetched one additional bucket that is
-    /// discarded rather than evaluated, so observed reads can exceed this by up
-    /// to `max_bitmap_filter_literals`. Exhausting it ends the query with
-    /// `SCAN_LIMIT` and a resume cursor.
+    /// across all DNF dimensions of one query. A query with more unique leaves
+    /// than this budget is granted one bucket per leaf, so the effective budget
+    /// is the larger of this value and the query's unique leaf count. It caps
+    /// how many fetched buckets the eval evaluates, NOT how many bucket reads
+    /// BigTable receives — at exhaustion each Bigtable-backed leaf stream may
+    /// have fetched one additional bucket that is discarded rather than
+    /// evaluated, so observed reads can exceed the effective budget by up to the
+    /// number of Bigtable-backed leaves (at most twice
+    /// `max_bitmap_filter_literals`; the synthetic tx universe key is generated
+    /// in memory). Exhausting it ends the query with `SCAN_LIMIT` and a resume
+    /// cursor.
     ///
     /// Defaults to `4000` if not specified.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -248,19 +414,52 @@ pub struct LedgerHistoryConfig {
     /// Dead bucket rows drained from an open leaf scan per lag episode before
     /// abandoning the stream and reopening it past the gap. A fresh reopen is
     /// disabled by `0`; provably dead gaps still advance the resume cursor.
+    /// This is also what a reopen counts as toward `watermark-beacon-buckets`.
     ///
     /// Defaults to `50` if not specified.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bitmap_drain_probe_rows: Option<u32>,
 
+    /// How much a filtered List scan may scan without finding an item before
+    /// the bitmap evaluator emits its newest scan watermark, which becomes a
+    /// progress beacon. Scan work is counted in bucket rows: the rows charged
+    /// to the scan budget (`bitmap-bucket-budget-*`), plus
+    /// `bitmap-drain-probe-rows` for every gap catch-up step that reopened a
+    /// leaf scan, since each reopen is a new BigTable read. Each beacon costs
+    /// one BigTable read (`tx_cp_resolve`); items carry their own cursors, so
+    /// beacons only flow while a scan crosses stretches without matches. The
+    /// evaluator emits a watermark once this much work has been done since
+    /// its last item or watermark; the scan's first watermark is not held
+    /// back. A client cut off mid-scan can rescan more than this when it
+    /// resumes: later stages merge watermarks that arrive while they still
+    /// have frames ready, and items leave in chunks, so frames can trail the
+    /// scan.
+    ///
+    /// Defaults to `256` if not specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watermark_beacon_buckets: Option<NonZeroU64>,
+
     /// Maximum total filter literals (bitmap dimensions) accepted in one filtered
-    /// request, across all DNF terms. Each literal becomes one bitmap leaf, so
-    /// this bounds a single filter's scan fanout. Must not exceed either bitmap
-    /// budget (see [`LedgerHistoryConfig::validate`]).
+    /// request, across all DNF terms. Each literal becomes one bitmap leaf (a
+    /// transaction filter's `AffectedAddress` literal also scans the `Sender`
+    /// dimension, so it becomes two), so this bounds a single filter's scan
+    /// fanout. Must not exceed either bitmap budget (see
+    /// [`LedgerHistoryConfig::validate`]).
     ///
     /// Defaults to `10` if not specified.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_bitmap_filter_literals: Option<usize>,
+
+    /// Which bitmap index tables the filtered List APIs read. `v1` reads
+    /// `transaction_bitmap_index` and `event_bitmap_index`, written by the
+    /// `kvstore_transaction_dimensions` and `kvstore_event_dimensions` pipelines. `v2` reads
+    /// `transaction_bitmap_index_v2` and `event_bitmap_index_v2`, written by the
+    /// `kvstore_transaction_dimensions_v2` and `kvstore_event_dimensions_v2` pipelines. The
+    /// watermarks of the pipelines that write the chosen tables bound the served checkpoint.
+    ///
+    /// Defaults to `v1` if not specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bitmap_schema: Option<BitmapSchema>,
 }
 
 impl LedgerHistoryConfig {
@@ -282,6 +481,13 @@ impl LedgerHistoryConfig {
         )
     }
 
+    pub fn list_object_versions(&self) -> ResolvedLedgerHistoryMethodConfig {
+        LedgerHistoryMethodConfig::resolve(
+            self.list_object_versions.as_ref(),
+            LIST_OBJECT_VERSIONS_DEFAULTS,
+        )
+    }
+
     pub fn bitmap_bucket_budget_tx(&self) -> u64 {
         self.bitmap_bucket_budget_tx
             .unwrap_or(DEFAULT_BITMAP_BUCKET_BUDGET_TX)
@@ -300,9 +506,18 @@ impl LedgerHistoryConfig {
         }
     }
 
+    pub fn watermark_beacon_buckets(&self) -> NonZeroU64 {
+        self.watermark_beacon_buckets
+            .unwrap_or(DEFAULT_WATERMARK_BEACON_BUCKETS)
+    }
+
     pub fn max_bitmap_filter_literals(&self) -> usize {
         self.max_bitmap_filter_literals
             .unwrap_or(DEFAULT_MAX_BITMAP_FILTER_LITERALS)
+    }
+
+    pub fn bitmap_schema(&self) -> BitmapSchema {
+        self.bitmap_schema.unwrap_or(BitmapSchema::V1)
     }
 
     /// Reject configurations that cannot make forward progress. Each filter
@@ -316,12 +531,18 @@ impl LedgerHistoryConfig {
             ("list_transactions", self.list_transactions()),
             ("list_events", self.list_events()),
             ("list_checkpoints", self.list_checkpoints()),
+            ("list_object_versions", self.list_object_versions()),
         ] {
             anyhow::ensure!(
                 endpoint.render_ahead > 0,
                 "ledger_history.{name}.render_ahead must be greater than zero",
             );
         }
+        // A limit cannot be clamped into an empty range.
+        anyhow::ensure!(
+            self.list_object_versions().max_limit_items > 0,
+            "ledger_history.list_object_versions.max_limit_items must be greater than zero",
+        );
         anyhow::ensure!(
             self.max_bitmap_filter_literals() > 0,
             "ledger_history.max_bitmap_filter_literals must be greater than zero",
@@ -349,6 +570,49 @@ impl LedgerHistoryConfig {
 const DEFAULT_ADDRESS: &str = "[::1]:8000";
 const DEFAULT_METRICS_HOST: &str = "127.0.0.1";
 const DEFAULT_METRICS_PORT: u16 = 9184;
+
+/// Features served from alpha kvstore pipelines, which the indexer runs only when asked to.
+/// Operators enable each one with its `enable-*` setting once its pipelines have been backfilled
+/// from genesis. Each enabled feature adds its pipelines to the watermarks that bound the served
+/// checkpoint (see [`AlphaFeatures::watermark_pipelines`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AlphaFeatures {
+    /// Serve `at_checkpoint` and `max_version` object reads, every `ListObjectVersions` request,
+    /// and the running epoch's `GetEpoch.system_state` from the
+    /// [`OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE`] and [`OBJECT_TOMBSTONES_PIPELINE`] tables (see
+    /// [`KvRpcConfig::enable_object_at_checkpoint`]).
+    pub object_at_checkpoint: bool,
+    /// Serve `GetProtocolConfig`, and `GetEpoch`'s `protocol_config`, from the
+    /// [`PROTOCOL_CONFIGS_V2_PIPELINE`] table (see [`KvRpcConfig::enable_protocol_configs_v2`]).
+    pub protocol_configs_v2: bool,
+}
+
+impl AlphaFeatures {
+    /// Every feature enabled.
+    pub fn all() -> Self {
+        Self {
+            object_at_checkpoint: true,
+            protocol_configs_v2: true,
+        }
+    }
+
+    /// The pipelines of the enabled features. Bounding the served checkpoint by them makes a row
+    /// missing below it mean the chain has no such data, rather than that the pipeline has not
+    /// reached it yet.
+    pub fn watermark_pipelines(&self) -> impl Iterator<Item = &'static str> {
+        let Self {
+            object_at_checkpoint,
+            protocol_configs_v2,
+        } = *self;
+        [
+            (object_at_checkpoint, OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE),
+            (object_at_checkpoint, OBJECT_TOMBSTONES_PIPELINE),
+            (protocol_configs_v2, PROTOCOL_CONFIGS_V2_PIPELINE),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, pipeline)| enabled.then_some(pipeline))
+    }
+}
 
 /// Root archival KV RPC config, deserialized from TOML by `--config`.
 ///
@@ -408,31 +672,135 @@ pub struct KvRpcConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plaintext_address: Option<String>,
 
+    /// BigTable channels opened at startup. Defaults to the larger of 40 and
+    /// `bigtable-min-pool-size`, but at most `bigtable-max-pool-size`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bigtable_initial_pool_size: Option<usize>,
 
+    /// Fewest BigTable channels the pool keeps when load is low. Defaults to 40, or
+    /// `bigtable-initial-pool-size` or `bigtable-max-pool-size` if either is lower.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bigtable_min_pool_size: Option<usize>,
 
+    /// Most BigTable channels the pool grows to. Defaults to 200.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bigtable_max_pool_size: Option<usize>,
 
-    /// Deprecated and ignored: the `GetServiceInfo` watermark set is derived
-    /// from `enable-list-apis` and can no longer be chosen per pipeline.
+    /// Detect stalled BigTable channels, quarantine them (cancelling their open
+    /// requests so reads retry on other channels), and replace ones that stay
+    /// unhealthy. Defaults to `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bigtable_channel_health_check: Option<bool>,
+
+    /// Longest a BigTable ReadRows attempt may wait for its response headers
+    /// or its next response message before it is retried on another channel,
+    /// in milliseconds. Defaults to `5000`. The final attempt has no gap
+    /// timeout. A stall before the headers is retried only while
+    /// `bigtable-channel-timeout-ms`, which ends that wait on every attempt, is
+    /// longer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bigtable_read_rows_gap_timeout_ms: Option<u64>,
+
+    /// Attempts per BigTable ReadRows call, including the first. Defaults to
+    /// `3`; `1` turns off the gap timeout and retries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bigtable_read_rows_max_attempts: Option<u32>,
+
+    /// HTTP/2 receive window of each BigTable response stream, in bytes: the
+    /// most unread data one read can hold. Defaults to `262144` (256 KiB).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bigtable_http2_stream_window_bytes: Option<u32>,
+
+    /// HTTP/2 receive window of each BigTable connection, in bytes: the most
+    /// unread data all reads on one channel can hold together. While unread
+    /// data fills it, no read on that channel receives anything, so it should
+    /// be at least `bigtable-http2-stream-window-bytes` times the most reads a
+    /// channel carries at once. Defaults to `268435456` (256 MiB).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bigtable_http2_connection_window_bytes: Option<u32>,
+
+    /// Most locally reset HTTP/2 streams each BigTable channel remembers so late
+    /// frames on cancelled reads are ignored instead of answered with another
+    /// RST_STREAM. Defaults to `2000`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bigtable_http2_max_concurrent_reset_streams: Option<usize>,
+
+    /// How long each BigTable channel remembers a locally reset HTTP/2 stream, in
+    /// milliseconds. Defaults to `10000` (10 s).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bigtable_http2_reset_stream_duration_ms: Option<u64>,
+
+    /// Maximum library-initiated HTTP/2 error resets a BigTable channel allows
+    /// over its lifetime before closing with GOAWAY (`too_many_internal_resets`).
+    /// `0` disables the limit. Defaults to disabled (`0`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bigtable_http2_max_local_error_reset_streams: Option<usize>,
+
+    /// Deprecated and ignored: the `GetServiceInfo` watermark set always
+    /// includes the List API pipelines, adds the object versions index and the
+    /// object tombstones when `enable-object-at-checkpoint` is on and the
+    /// protocol configs v2 pipeline when `enable-protocol-configs-v2` is on, and
+    /// cannot be chosen per pipeline.
     /// Still parsed so existing config files keep loading.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watermark_pipeline: Option<Vec<String>>,
 
-    /// Serve the List APIs (`ListCheckpoints`, `ListTransactions`,
-    /// `ListEvents`) and fold the pipelines backing them into the
-    /// `GetServiceInfo` checkpoint height. Defaults to `false`.
+    /// Serve `GetObject` and `BatchGetObjects` requests that set `at_checkpoint` or
+    /// `max_version`, every `ListObjectVersions` request (bounded by `end_checkpoint - 1`, or by
+    /// the served height when it is unset), and the running epoch's `GetEpoch.system_state`, and
+    /// fold the alpha `kvstore_object_versions_by_checkpoint` and `kvstore_object_tombstones`
+    /// pipelines into the `GetServiceInfo` checkpoint height. Defaults to `false`, which rejects
+    /// those requests with `Unimplemented` (`NOT_SERVED_HERE`, cause `disabled_by_config`).
+    ///
+    /// Enable this only after both pipelines have been backfilled from genesis. The versions
+    /// index has no restore floor, so an object unchanged since before the pipeline's first
+    /// checkpoint would wrongly read as `NotFound`. The tombstones must also come from a build
+    /// that records each removal's transaction (column `t`), since `ListObjectVersions` fails
+    /// with `Internal` on a tombstone without one when the request asks for it. `GetObject` and
+    /// `BatchGetObjects` describe removals with `OBJECT_REMOVED` only
+    /// while this is on. A read that resolves to the object's version at its checkpoint (for
+    /// `max_version` alone, the served height) reads it from the versions index, so when that
+    /// version is a removal its tombstone is required: the read answers `Internal` when the
+    /// tombstone is missing or records another removal than the index.
+    /// Other reads find tombstones by reading `objects` alone and cannot tell a missing one:
+    /// latest and `max_version` reads resolve to the version before it, and exact-version reads
+    /// answer `NotFound` without the detail. While this is off, reads answer `NotFound` without
+    /// the detail. The server cannot check this: a backfill run as a separate task writes its own
+    /// watermark row, so a main pipeline's `reader_lo` does not say whether history is complete.
+    /// Setting this flag is the operator's statement that it is.
+    ///
+    /// If this is on but either pipeline is not running, that pipeline has no watermark and the
+    /// `GetServiceInfo` height cannot be computed: `/health` reports this replica not ready, and
+    /// every request bounded by the served height fails with `Unavailable`. Requests that do not
+    /// use the served height, such as latest and exact-version `GetObject` reads, are still
+    /// served.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub enable_list_apis: Option<bool>,
+    pub enable_object_at_checkpoint: Option<bool>,
 
-    /// Deprecated name for `enable-list-apis`. Used only when
-    /// `enable-list-apis` is unset.
+    /// Serve `GetProtocolConfig`, and the `protocol_config` of `GetEpoch`, from the alpha
+    /// `kvstore_protocol_configs_v2` pipeline's table, and fold that pipeline into the
+    /// `GetServiceInfo` checkpoint height. Defaults to `false`, which rejects `GetProtocolConfig`
+    /// with `Unimplemented` (`NOT_SERVED_HERE`, cause `disabled_by_config`) and computes
+    /// `GetEpoch`'s `protocol_config` from the protocol configs compiled into this binary.
+    ///
+    /// Enable this only after `kvstore_protocol_configs_v2` has been backfilled from genesis. A
+    /// protocol version below the one in force without a row is answered as one the chain never
+    /// ran (`NotFound` from `GetProtocolConfig`). The version in force without a row fails
+    /// `GetProtocolConfig` with `Internal`, and so does `GetEpoch` for an epoch whose version has
+    /// no row when its `protocol_config.feature_flags`, `attributes` or `configs` are requested;
+    /// `protocol_config.protocol_version` alone comes from the `epochs` row. Setting this flag is
+    /// the operator's statement that the table is complete.
+    ///
+    /// If this is on but the pipeline is not running, the pipeline has no watermark and the
+    /// `GetServiceInfo` height cannot be computed: `/health` reports this replica not ready, and
+    /// every request bounded by the served height fails with `Unavailable`.
+    ///
+    /// The kvstore indexer must run a binary that supports the next protocol version before the
+    /// epoch that adopts it. Otherwise the pipeline cannot write that version's row at the
+    /// end-of-epoch checkpoint that decides it, and the `GetServiceInfo` height, which bounds
+    /// every request, stops at the checkpoint before it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub enable_experimental_query_apis: Option<bool>,
+    pub enable_protocol_configs_v2: Option<bool>,
 
     /// Tunables for the ledger-history list APIs.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -446,7 +814,45 @@ pub struct KvRpcConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_bigtable_concurrency: Option<usize>,
 
-    /// Per-table-stage read pipeline tunables (chunk size and fan-out
+    /// How long a request carrying `x-sui-min-checkpoint` waits for this replica's watermark to
+    /// reach the requested checkpoint before being told to retry elsewhere. Applies to every method;
+    /// requests without that header never wait.
+    ///
+    /// Defaults to `100` if not specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monotonic_read_wait_timeout_ms: Option<u64>,
+
+    /// gRPC URLs of kvstore indexers (for example `http://kvstore-1-grpc:7001`, the address an
+    /// indexer serves with `--rpc-listen-address`) whose watermark streams set the checkpoint this
+    /// instance serves. Each must be a plaintext `http://` URL with a host; startup fails
+    /// otherwise. When the list is not empty, each pipeline counts with the highest watermark
+    /// any indexer has streamed for it, and this instance serves up to the lowest of those across
+    /// the pipelines it serves. Bigtable's watermark rows are then never read: while every stream
+    /// is down, the served checkpoint keeps its last value until a stream delivers again. Unset or
+    /// empty polls Bigtable's watermark rows instead.
+    ///
+    /// This instance must read from the same Bigtable cluster that every listed indexer writes to:
+    /// its app profile must route reads to the cluster the indexers' app profile writes to. A
+    /// streamed watermark means the indexer's rows are durable in the cluster it wrote them to, and
+    /// Bigtable replicates them to other clusters only later, so a read routed to another cluster
+    /// can miss rows below the served checkpoint. Polling has no such requirement, because it reads
+    /// the watermark rows through this instance's own app profile.
+    ///
+    /// Requests that depend on the served checkpoint are answered `Unavailable`, and `/health`
+    /// answers 503, until every served pipeline has a watermark. An indexer's first response holds
+    /// every pipeline it runs that had a readable stored watermark row when it started or has
+    /// advanced since, so the first response from an indexer that runs every served pipeline is
+    /// enough, even during a chain halt. A served pipeline that no listed indexer runs keeps this
+    /// instance unavailable, and is named in a warning. In either mode `/health` reports readiness,
+    /// answering 503 until the instance knows its served checkpoint: use it for a readiness probe,
+    /// not a liveness probe, which would restart an instance that is still waiting for watermarks.
+    ///
+    /// Streamed watermarks carry no `reader_lo`, so this mode assumes no pipeline has pruned past
+    /// its watermark; the kvstore does not prune.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indexer_urls: Option<Vec<String>>,
+
+    /// Per-table-stage read pipeline tunables (read sizes and fan-out
     /// concurrency), shared by the point-get and list APIs. Bounded by
     /// `request_bigtable_concurrency` at runtime, which remains the request-wide
     /// read ceiling.
@@ -502,10 +908,12 @@ impl KvRpcConfig {
         self.bigtable_channel_timeout_ms.map(Duration::from_millis)
     }
 
-    pub fn enable_list_apis(&self) -> bool {
-        self.enable_list_apis
-            .or(self.enable_experimental_query_apis)
-            .unwrap_or(false)
+    /// The alpha-pipeline features the `enable-*` settings turn on.
+    pub fn alpha_features(&self) -> AlphaFeatures {
+        AlphaFeatures {
+            object_at_checkpoint: self.enable_object_at_checkpoint.unwrap_or(false),
+            protocol_configs_v2: self.enable_protocol_configs_v2.unwrap_or(false),
+        }
     }
 
     /// TLS identity, when both cert and key are set and non-empty.
@@ -524,13 +932,54 @@ impl KvRpcConfig {
 
     pub fn pool_config(&self) -> PoolConfig {
         let base = PoolConfig::default();
+        let max_pool_size = self.bigtable_max_pool_size.unwrap_or(base.max_pool_size);
+        let channel_floor = DEFAULT_BIGTABLE_CHANNEL_FLOOR.min(max_pool_size);
+        let min_pool_size = self.bigtable_min_pool_size.unwrap_or_else(|| {
+            self.bigtable_initial_pool_size
+                .map_or(channel_floor, |initial| initial.min(channel_floor))
+        });
         PoolConfig {
             initial_pool_size: self
                 .bigtable_initial_pool_size
-                .unwrap_or(base.initial_pool_size),
-            min_pool_size: self.bigtable_min_pool_size.unwrap_or(base.min_pool_size),
-            max_pool_size: self.bigtable_max_pool_size.unwrap_or(base.max_pool_size),
+                .unwrap_or(channel_floor.max(min_pool_size).min(max_pool_size)),
+            min_pool_size,
+            max_pool_size,
+            health_check: base
+                .health_check
+                .filter(|_| self.bigtable_channel_health_check.unwrap_or(true)),
+            http2_stream_window_bytes: self
+                .bigtable_http2_stream_window_bytes
+                .unwrap_or(base.http2_stream_window_bytes),
+            http2_connection_window_bytes: self
+                .bigtable_http2_connection_window_bytes
+                .unwrap_or(base.http2_connection_window_bytes),
+            http2_max_concurrent_reset_streams: self
+                .bigtable_http2_max_concurrent_reset_streams
+                .unwrap_or(base.http2_max_concurrent_reset_streams),
+            http2_reset_stream_duration: self
+                .bigtable_http2_reset_stream_duration_ms
+                .map(Duration::from_millis)
+                .unwrap_or(base.http2_reset_stream_duration),
+            http2_max_local_error_reset_streams: match self
+                .bigtable_http2_max_local_error_reset_streams
+            {
+                None => base.http2_max_local_error_reset_streams,
+                Some(0) => None,
+                Some(limit) => Some(limit),
+            },
             ..base
+        }
+    }
+
+    pub fn read_rows_retry(&self) -> ReadRowsRetryConfig {
+        let base = ReadRowsRetryConfig::default();
+        ReadRowsRetryConfig {
+            gap_timeout: self
+                .bigtable_read_rows_gap_timeout_ms
+                .map_or(base.gap_timeout, Duration::from_millis),
+            max_attempts: self
+                .bigtable_read_rows_max_attempts
+                .unwrap_or(base.max_attempts),
         }
     }
 
@@ -543,8 +992,24 @@ impl KvRpcConfig {
             .unwrap_or(DEFAULT_REQUEST_BIGTABLE_CONCURRENCY)
     }
 
+    pub fn monotonic_read_wait_timeout(&self) -> Duration {
+        Duration::from_millis(
+            self.monotonic_read_wait_timeout_ms
+                .unwrap_or(DEFAULT_MONOTONIC_READ_WAIT_TIMEOUT_MS),
+        )
+    }
+
     pub fn stages(&self) -> StagesConfig {
         self.stages.clone().unwrap_or_default()
+    }
+
+    /// Where this instance learns how far the data in Bigtable goes: the watermark streams of the
+    /// indexers in `indexer-urls` when it lists any, else Bigtable's watermark rows.
+    pub fn watermark_source(&self) -> WatermarkSource {
+        match self.indexer_urls.as_deref() {
+            Some(urls) if !urls.is_empty() => WatermarkSource::IndexerStreams(urls.to_vec()),
+            _ => WatermarkSource::Bigtable,
+        }
     }
 
     /// Reject configurations that cannot make forward progress. Validates the
@@ -561,21 +1026,40 @@ impl KvRpcConfig {
             self.request_bigtable_concurrency() > 0,
             "request_bigtable_concurrency must be greater than zero",
         );
+        self.read_rows_retry().validate(self.channel_timeout())?;
+        self.pool_config().validate()?;
         let stages = self.stages();
         for stage in [
             PipelineStage::TxSeqDigest,
+            PipelineStage::TxCpResolve,
             PipelineStage::Transactions,
             PipelineStage::Objects,
             PipelineStage::Checkpoints,
         ] {
             let resolved = stages.stage(stage);
             anyhow::ensure!(
-                resolved.chunk_size > 0,
-                "stages.{stage:?} chunk_size must be greater than zero",
+                resolved.max_seeks_per_read > 0,
+                "stages.{stage:?} max_seeks_per_read must be greater than zero",
             );
             anyhow::ensure!(
                 resolved.concurrency > 0,
                 "stages.{stage:?} concurrency must be greater than zero",
+            );
+            anyhow::ensure!(
+                resolved.min_seeks_per_split_read != Some(0),
+                "stages.{stage:?} min_seeks_per_split_read must be greater than zero",
+            );
+            anyhow::ensure!(
+                resolved.max_keys_per_read != Some(0),
+                "stages.{stage:?} max_keys_per_read must be greater than zero",
+            );
+            anyhow::ensure!(
+                stage.counts_buckets()
+                    || stages
+                        .get(stage)
+                        .is_none_or(|c| c.max_keys_per_read.is_none()),
+                "stages.{stage:?} max_keys_per_read applies only to stages whose seeks are \
+                 buckets (TxSeqDigest, TxCpResolve)",
             );
         }
         self.ledger_history().validate()
@@ -585,8 +1069,6 @@ impl KvRpcConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DEFAULT_SERVICE_INFO_WATERMARK_PIPELINES;
-    use crate::LIST_API_SERVICE_INFO_WATERMARK_PIPELINES;
     use crate::service_info_watermark_pipelines;
 
     #[test]
@@ -643,24 +1125,47 @@ stages:
   objects:
     concurrency: 4
   transactions:
-    chunk-size: 25
+    max-seeks-per-read: 50
+  tx-cp-resolve:
+    concurrency: 3
+  tx-seq-digest:
+    max-keys-per-read: 40
 "#;
         let cfg: KvRpcConfig = serde_yaml::from_str(yaml).unwrap();
         let stages = cfg.stages();
 
         let objects = stages.stage(PipelineStage::Objects);
         assert_eq!(objects.concurrency, 4);
-        // Unset sibling field on the same stage falls back to its default.
-        assert_eq!(objects.chunk_size, 100);
+        // Unset sibling fields on the same stage fall back to its defaults.
+        assert_eq!(objects.max_seeks_per_read, 100);
+        assert_eq!(objects.min_seeks_per_split_read, None);
 
         let transactions = stages.stage(PipelineStage::Transactions);
-        assert_eq!(transactions.chunk_size, 25);
+        assert_eq!(transactions.max_seeks_per_read, 50);
         assert_eq!(transactions.concurrency, 25);
+        assert_eq!(transactions.min_seeks_per_split_read, Some(4));
 
         // Untouched stage is fully default.
         let checkpoints = stages.stage(PipelineStage::Checkpoints);
-        assert_eq!(checkpoints.chunk_size, 100);
+        assert_eq!(checkpoints.max_seeks_per_read, 100);
         assert_eq!(checkpoints.concurrency, 10);
+
+        // ListCheckpoints' lookup stage is configured apart from the
+        // `tx_seq_digest` stage that reads the same table.
+        let tx_cp_resolve = stages.stage(PipelineStage::TxCpResolve);
+        assert_eq!(tx_cp_resolve.concurrency, 3);
+        assert_eq!(tx_cp_resolve.max_seeks_per_read, 25);
+        assert_eq!(tx_cp_resolve.min_seeks_per_split_read, Some(4));
+        assert_eq!(stages.stage(PipelineStage::TxSeqDigest).concurrency, 20);
+
+        // Stages whose seeks are buckets cap the keys per read (default 100);
+        // on the others every key is a seek, so there is no separate key cap.
+        assert_eq!(tx_cp_resolve.max_keys_per_read, Some(100));
+        assert_eq!(
+            stages.stage(PipelineStage::TxSeqDigest).max_keys_per_read,
+            Some(40)
+        );
+        assert_eq!(transactions.max_keys_per_read, None);
 
         cfg.validate().unwrap();
     }
@@ -670,21 +1175,23 @@ stages:
         let cfg = KvRpcConfig {
             stages: Some(StagesConfig {
                 objects: Some(StageConfig {
-                    chunk_size: Some(0),
-                    concurrency: None,
+                    max_seeks_per_read: Some(0),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
             ..Default::default()
         };
-        let err = cfg.validate().expect_err("zero chunk_size must fail");
-        assert!(err.to_string().contains("chunk_size"), "{err}");
+        let err = cfg
+            .validate()
+            .expect_err("zero max_seeks_per_read must fail");
+        assert!(err.to_string().contains("max_seeks_per_read"), "{err}");
 
         let cfg = KvRpcConfig {
             stages: Some(StagesConfig {
                 transactions: Some(StageConfig {
-                    chunk_size: None,
                     concurrency: Some(0),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -692,6 +1199,78 @@ stages:
         };
         let err = cfg.validate().expect_err("zero concurrency must fail");
         assert!(err.to_string().contains("concurrency"), "{err}");
+
+        let cfg = KvRpcConfig {
+            stages: Some(StagesConfig {
+                tx_seq_digest: Some(StageConfig {
+                    min_seeks_per_split_read: Some(0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = cfg
+            .validate()
+            .expect_err("zero min_seeks_per_split_read must fail");
+        assert!(
+            err.to_string().contains("min_seeks_per_split_read"),
+            "{err}"
+        );
+
+        let cfg = KvRpcConfig {
+            stages: Some(StagesConfig {
+                tx_cp_resolve: Some(StageConfig {
+                    max_keys_per_read: Some(0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = cfg
+            .validate()
+            .expect_err("zero max_keys_per_read must fail");
+        assert!(err.to_string().contains("max_keys_per_read"), "{err}");
+    }
+
+    #[test]
+    fn validate_rejects_max_keys_per_read_on_stage_counting_keys() {
+        let cfg = KvRpcConfig {
+            stages: Some(StagesConfig {
+                transactions: Some(StageConfig {
+                    max_keys_per_read: Some(50),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = cfg
+            .validate()
+            .expect_err("max_keys_per_read on a stage whose seeks are keys must fail");
+        assert!(err.to_string().contains("max_keys_per_read"), "{err}");
+    }
+
+    #[test]
+    fn validate_accepts_min_seeks_per_split_read_on_objects() {
+        let cfg = KvRpcConfig {
+            stages: Some(StagesConfig {
+                objects: Some(StageConfig {
+                    min_seeks_per_split_read: Some(4),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.stages()
+                .stage(PipelineStage::Objects)
+                .min_seeks_per_split_read,
+            Some(4)
+        );
     }
 
     #[test]
@@ -746,6 +1325,86 @@ plaintext-address = "127.0.0.1:8001"
     }
 
     #[test]
+    fn bigtable_channel_floor_defaults_yield_to_configured_sizes() {
+        let pool = KvRpcConfig::default().pool_config();
+        assert_eq!((pool.initial_pool_size, pool.min_pool_size), (40, 40));
+        assert_eq!(pool.max_pool_size, 200);
+
+        let config_toml = r#"
+bigtable-initial-pool-size = 8
+bigtable-min-pool-size = 4
+"#;
+        let pool = toml::from_str::<KvRpcConfig>(config_toml)
+            .unwrap()
+            .pool_config();
+        assert_eq!((pool.initial_pool_size, pool.min_pool_size), (8, 4));
+
+        // A minimum above the default floor also sets where the pool starts.
+        let pool = toml::from_str::<KvRpcConfig>("bigtable-min-pool-size = 60")
+            .unwrap()
+            .pool_config();
+        assert_eq!((pool.initial_pool_size, pool.min_pool_size), (60, 60));
+
+        // A smaller starting size also sets the minimum, and a smaller minimum leaves the start
+        // at the floor.
+        let pool = toml::from_str::<KvRpcConfig>("bigtable-initial-pool-size = 8")
+            .unwrap()
+            .pool_config();
+        assert_eq!((pool.initial_pool_size, pool.min_pool_size), (8, 8));
+        let pool = toml::from_str::<KvRpcConfig>("bigtable-min-pool-size = 4")
+            .unwrap()
+            .pool_config();
+        assert_eq!((pool.initial_pool_size, pool.min_pool_size), (40, 4));
+
+        // A pool capped below the default floor starts and stays at its cap.
+        let pool = toml::from_str::<KvRpcConfig>("bigtable-max-pool-size = 16")
+            .unwrap()
+            .pool_config();
+        assert_eq!(
+            (
+                pool.initial_pool_size,
+                pool.min_pool_size,
+                pool.max_pool_size
+            ),
+            (16, 16, 16)
+        );
+    }
+
+    #[test]
+    fn bigtable_http2_reset_stream_config_overrides_defaults() {
+        let defaults = KvRpcConfig::default().pool_config();
+        assert_eq!(defaults.http2_max_concurrent_reset_streams, 2_000);
+        assert_eq!(
+            defaults.http2_reset_stream_duration,
+            Duration::from_secs(10)
+        );
+        assert_eq!(defaults.http2_max_local_error_reset_streams, None);
+
+        let cfg: KvRpcConfig = toml::from_str(
+            r#"
+bigtable-http2-max-concurrent-reset-streams = 500
+bigtable-http2-reset-stream-duration-ms = 2500
+bigtable-http2-max-local-error-reset-streams = 1024
+"#,
+        )
+        .unwrap();
+        let pool = cfg.pool_config();
+        assert_eq!(pool.http2_max_concurrent_reset_streams, 500);
+        assert_eq!(
+            pool.http2_reset_stream_duration,
+            Duration::from_millis(2_500)
+        );
+        assert_eq!(pool.http2_max_local_error_reset_streams, Some(1024));
+
+        let disabled: KvRpcConfig =
+            toml::from_str("bigtable-http2-max-local-error-reset-streams = 0").unwrap();
+        assert_eq!(
+            disabled.pool_config().http2_max_local_error_reset_streams,
+            None
+        );
+    }
+
+    #[test]
     fn partial_toml_falls_back_to_defaults() {
         // Only one endpoint is customized; everything else must resolve to defaults.
         let config_toml = r#"
@@ -775,52 +1434,138 @@ render-ahead = 3
     }
 
     #[test]
-    fn list_apis_off_by_default_and_bound_the_watermark_set() {
-        let cfg = KvRpcConfig::default();
-        assert!(!cfg.enable_list_apis());
-        assert_eq!(
-            service_info_watermark_pipelines(cfg.enable_list_apis()),
-            DEFAULT_SERVICE_INFO_WATERMARK_PIPELINES.to_vec(),
+    fn bitmap_schema_selects_the_bitmap_pipelines_that_bound_the_height() {
+        let v1 = KvRpcConfig::default();
+        v1.validate().unwrap();
+        let v1_pipelines = service_info_watermark_pipelines(
+            v1.ledger_history().bitmap_schema(),
+            AlphaFeatures::default(),
         );
 
-        let yaml = "enable-list-apis: true\n";
-        let cfg: KvRpcConfig = serde_yaml::from_str(yaml).unwrap();
-        assert!(cfg.enable_list_apis());
-        let pipelines = service_info_watermark_pipelines(cfg.enable_list_apis());
-        for name in LIST_API_SERVICE_INFO_WATERMARK_PIPELINES {
-            assert!(pipelines.contains(&name), "{name} must bound the height");
+        let v2: KvRpcConfig =
+            serde_yaml::from_str("ledger-history:\n  bitmap-schema: v2\n").unwrap();
+        v2.validate().unwrap();
+        let v2_pipelines = service_info_watermark_pipelines(
+            v2.ledger_history().bitmap_schema(),
+            AlphaFeatures::default(),
+        );
+
+        for (pipeline, in_v1, in_v2) in [
+            ("kvstore_tx_seq_digest", true, true),
+            // `ListSystemPackages` reads the `system_packages` table.
+            (sui_kvstore::SYSTEM_PACKAGES_PIPELINE, true, true),
+            ("kvstore_transaction_dimensions", true, false),
+            ("kvstore_event_dimensions", true, false),
+            ("kvstore_transaction_dimensions_v2", false, true),
+            ("kvstore_event_dimensions_v2", false, true),
+        ] {
+            assert_eq!(v1_pipelines.contains(&pipeline), in_v1, "{pipeline} in v1");
+            assert_eq!(v2_pipelines.contains(&pipeline), in_v2, "{pipeline} in v2");
         }
     }
 
     #[test]
-    fn deprecated_experimental_key_still_enables_list_apis() {
-        // Configs written before the rename must keep serving the List APIs.
-        let yaml = "enable-experimental-query-apis: true\n";
-        let cfg: KvRpcConfig = serde_yaml::from_str(yaml).unwrap();
-        assert!(cfg.enable_list_apis());
+    fn object_at_checkpoint_off_by_default_and_bounds_the_watermark_set() {
+        let object_pipelines = [
+            sui_kvstore::OBJECT_VERSIONS_BY_CHECKPOINT_PIPELINE,
+            sui_kvstore::OBJECT_TOMBSTONES_PIPELINE,
+        ];
+        let cfg = KvRpcConfig::default();
+        assert!(!cfg.alpha_features().object_at_checkpoint);
+        let pipelines = service_info_watermark_pipelines(
+            cfg.ledger_history().bitmap_schema(),
+            cfg.alpha_features(),
+        );
+        for pipeline in object_pipelines {
+            assert!(!pipelines.contains(&pipeline), "{pipeline}");
+        }
 
-        // The current name wins when both are present.
-        let yaml = "enable-list-apis: false\nenable-experimental-query-apis: true\n";
+        let yaml = "enable-object-at-checkpoint: true\n";
         let cfg: KvRpcConfig = serde_yaml::from_str(yaml).unwrap();
-        assert!(!cfg.enable_list_apis());
+        assert_eq!(
+            cfg.alpha_features(),
+            AlphaFeatures {
+                object_at_checkpoint: true,
+                ..Default::default()
+            }
+        );
+        let pipelines = service_info_watermark_pipelines(
+            cfg.ledger_history().bitmap_schema(),
+            cfg.alpha_features(),
+        );
+        for pipeline in object_pipelines {
+            assert!(
+                pipelines.contains(&pipeline),
+                "{pipeline} must bound the height"
+            );
+        }
     }
 
     #[test]
-    fn deprecated_watermark_pipeline_loads_but_is_ignored() {
-        // Existing configs pinning a pipeline set must still load, and must not
-        // change the watermark set the server reports.
+    fn protocol_configs_v2_off_by_default_and_bounds_the_watermark_set() {
+        let cfg = KvRpcConfig::default();
+        assert_eq!(cfg.alpha_features(), AlphaFeatures::default());
+        assert!(
+            !service_info_watermark_pipelines(
+                cfg.ledger_history().bitmap_schema(),
+                cfg.alpha_features()
+            )
+            .contains(&PROTOCOL_CONFIGS_V2_PIPELINE)
+        );
+
+        let cfg: KvRpcConfig = toml::from_str("enable-protocol-configs-v2 = true\n").unwrap();
+        assert_eq!(
+            cfg.alpha_features(),
+            AlphaFeatures {
+                protocol_configs_v2: true,
+                ..Default::default()
+            }
+        );
+        assert!(
+            service_info_watermark_pipelines(
+                cfg.ledger_history().bitmap_schema(),
+                cfg.alpha_features()
+            )
+            .contains(&PROTOCOL_CONFIGS_V2_PIPELINE),
+            "the protocol configs v2 pipeline must bound the height",
+        );
+    }
+
+    #[test]
+    fn deprecated_keys_load_but_are_ignored() {
+        // Existing configs pinning a pipeline set or switching the List APIs
+        // off must still load. Nothing reads these keys.
         let yaml = r#"
 watermark-pipeline:
   - kvstore_checkpoints
   - a_pipeline_that_no_longer_exists
-enable-list-apis: true
+enable-list-apis: false
+enable-experimental-query-apis: false
 "#;
         let cfg: KvRpcConfig = serde_yaml::from_str(yaml).expect("stale key must not hard-fail");
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn watermark_source_polls_bigtable_unless_indexer_urls_lists_any() {
         assert_eq!(
-            service_info_watermark_pipelines(cfg.enable_list_apis()).len(),
-            DEFAULT_SERVICE_INFO_WATERMARK_PIPELINES.len()
-                + LIST_API_SERVICE_INFO_WATERMARK_PIPELINES.len(),
+            KvRpcConfig::default().watermark_source(),
+            WatermarkSource::Bigtable
+        );
+
+        let cfg: KvRpcConfig = toml::from_str("indexer-urls = []\n").unwrap();
+        assert_eq!(cfg.watermark_source(), WatermarkSource::Bigtable);
+
+        let config_toml = r#"
+indexer-urls = ["http://kvstore-0-grpc:7001", "http://kvstore-1-grpc:7001"]
+"#;
+        let cfg: KvRpcConfig = toml::from_str(config_toml).unwrap();
+        assert_eq!(
+            cfg.watermark_source(),
+            WatermarkSource::IndexerStreams(vec![
+                "http://kvstore-0-grpc:7001".to_string(),
+                "http://kvstore-1-grpc:7001".to_string(),
+            ])
         );
     }
 }

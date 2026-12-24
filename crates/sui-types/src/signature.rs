@@ -21,6 +21,7 @@ use fastcrypto::{
     error::FastCryptoError,
     traits::{EncodeDecodeBase64, ToFromBytes},
 };
+use fastcrypto_pq::mldsa65::{MLDSA65PublicKey, MLDSA65Signature};
 use fastcrypto_zkp::bn254::zk_login::{JWK, JwkId, OIDCProvider};
 use fastcrypto_zkp::bn254::zk_login_api::ZkLoginEnv;
 use imbl::hashmap::HashMap as ImHashMap;
@@ -29,7 +30,7 @@ use serde::Serialize;
 use shared_crypto::intent::IntentMessage;
 use std::hash::Hash;
 use std::sync::Arc;
-#[derive(Default, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct VerifyParams {
     // map from JwkId (iss, kid) => JWK
     pub oidc_provider_jwks: ImHashMap<JwkId, JWK>,
@@ -41,9 +42,37 @@ pub struct VerifyParams {
     pub verify_legacy_zklogin_address: bool,
     pub accept_zklogin_in_multisig: bool,
     pub accept_passkey_in_multisig: bool,
+    pub accept_mldsa65_in_multisig: bool,
     pub zklogin_max_epoch_upper_bound_delta: Option<u64>,
     pub additional_multisig_checks: bool,
     pub validate_zklogin_public_identifier: bool,
+    pub secp256r1_strict_public_keys: bool,
+}
+
+/// For verifiers with no protocol config, like keytool. Every bool flag but
+/// `secp256r1_strict_public_keys` is on, as on mainnet, plus ML-DSA-65, so a
+/// pass means the signature is valid, not that a network accepts the scheme.
+/// A zkLogin proof still cannot verify with these alone, since the JWK map is
+/// empty. Validators take the flags from the protocol config.
+impl Default for VerifyParams {
+    fn default() -> Self {
+        Self {
+            oidc_provider_jwks: Default::default(),
+            supported_providers: Default::default(),
+            zk_login_env: Default::default(),
+            zklogin_circuit_mode: 0,
+            verify_legacy_zklogin_address: true,
+            accept_zklogin_in_multisig: true,
+            accept_passkey_in_multisig: true,
+            accept_mldsa65_in_multisig: true,
+            // No bound: these callers may not have the current epoch.
+            zklogin_max_epoch_upper_bound_delta: None,
+            additional_multisig_checks: true,
+            validate_zklogin_public_identifier: true,
+            // Off: keys accepted before the flag must still verify.
+            secp256r1_strict_public_keys: false,
+        }
+    }
 }
 
 impl VerifyParams {
@@ -67,11 +96,72 @@ impl VerifyParams {
             verify_legacy_zklogin_address,
             accept_zklogin_in_multisig,
             accept_passkey_in_multisig,
+            accept_mldsa65_in_multisig: false,
             zklogin_max_epoch_upper_bound_delta,
             additional_multisig_checks,
             validate_zklogin_public_identifier,
+            secp256r1_strict_public_keys: false,
         }
     }
+
+    /// Whether ML-DSA-65 signatures are accepted, standalone or as a multisig
+    /// member. Validators set it from the `mldsa65_auth` protocol flag.
+    pub fn with_mldsa65_in_multisig(mut self, accept: bool) -> Self {
+        self.accept_mldsa65_in_multisig = accept;
+        self
+    }
+
+    /// Whether secp256r1 public keys in the SEC1 compact encoding are rejected. Set from the
+    /// `secp256r1_strict_public_keys` protocol flag.
+    pub fn with_secp256r1_strict_public_keys(mut self, strict: bool) -> Self {
+        self.secp256r1_strict_public_keys = strict;
+        self
+    }
+
+    /// Parse a secp256r1 public key, rejecting the SEC1 compact encoding if
+    /// `secp256r1_strict_public_keys` is set.
+    pub(crate) fn parse_secp256r1_public_key(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Secp256r1PublicKey, FastCryptoError> {
+        if self.secp256r1_strict_public_keys {
+            Secp256r1PublicKey::from_bytes_strict(bytes)
+        } else {
+            Secp256r1PublicKey::from_bytes(bytes)
+        }
+    }
+
+    /// If `secp256r1_strict_public_keys` is set, reject `pk` if it was parsed from the SEC1 compact
+    /// encoding.
+    pub(crate) fn reject_compact_secp256r1_key(&self, pk: &Secp256r1PublicKey) -> SuiResult {
+        self.reject_compact_secp256r1_key_bytes(pk.as_ref())
+    }
+
+    /// If `secp256r1_strict_public_keys` is set, reject `signature` if it is a secp256r1 signature
+    /// whose public key is in the SEC1 compact encoding.
+    pub(crate) fn reject_compact_signature_key(&self, signature: &Signature) -> SuiResult {
+        if signature.scheme() == SignatureScheme::Secp256r1 {
+            self.reject_compact_secp256r1_key_bytes(signature.public_key_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// This function does the same check as [Self::reject_compact_secp256r1_key] on bytes that the
+    /// caller knows to be a secp256r1 public key. It does not parse the bytes.
+    fn reject_compact_secp256r1_key_bytes(&self, bytes: &[u8]) -> SuiResult {
+        if self.secp256r1_strict_public_keys && is_compact_encoding(bytes) {
+            return Err(SuiErrorKind::InvalidSignature {
+                error: "secp256r1 public key in the SEC1 compact encoding".to_string(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+fn is_compact_encoding(bytes: &[u8]) -> bool {
+    const SEC1_COMPACT_TAG: u8 = 0x05;
+    bytes.first() == Some(&SEC1_COMPACT_TAG)
 }
 
 /// A lightweight trait that all members of [enum GenericSignature] implement.
@@ -114,6 +204,10 @@ impl GenericSignature {
     }
     pub fn is_passkey(&self) -> bool {
         matches!(self, GenericSignature::PasskeyAuthenticator(_))
+    }
+
+    pub fn is_mldsa65(&self) -> bool {
+        matches!(self, GenericSignature::Signature(s) if s.scheme() == SignatureScheme::MLDSA65)
     }
 
     pub fn is_upgraded_multisig(&self) -> bool {
@@ -161,6 +255,14 @@ impl GenericSignature {
                         })?)
                             .into(),
                     )),
+                    SignatureScheme::MLDSA65 => Ok(CompressedSignature::MLDSA65(Box::new(
+                        (&MLDSA65Signature::from_bytes(bytes).map_err(|_| {
+                            SuiErrorKind::InvalidSignature {
+                                error: "Cannot parse mldsa65 sig".to_string(),
+                            }
+                        })?)
+                            .into(),
+                    ))),
                     SignatureScheme::Secp256r1 | SignatureScheme::PasskeyAuthenticator => {
                         Ok(CompressedSignature::Secp256r1(
                             (&Secp256r1Signature::from_bytes(bytes).map_err(|_| {
@@ -212,6 +314,12 @@ impl GenericSignature {
                         })?)
                             .into(),
                     )),
+                    SignatureScheme::MLDSA65 => Ok(PublicKey::MLDSA65(Box::new(
+                        (&MLDSA65PublicKey::from_bytes(bytes).map_err(|_| {
+                            SuiErrorKind::KeyConversionError("Cannot parse mldsa65 pk".to_string())
+                        })?)
+                            .into(),
+                    ))),
                     SignatureScheme::Secp256r1 => Ok(PublicKey::Secp256r1(
                         (&Secp256r1PublicKey::from_bytes(bytes).map_err(|_| {
                             SuiErrorKind::KeyConversionError(
@@ -249,7 +357,8 @@ impl ToFromBytes for GenericSignature {
             Ok(x) => match x {
                 SignatureScheme::ED25519
                 | SignatureScheme::Secp256k1
-                | SignatureScheme::Secp256r1 => Ok(GenericSignature::Signature(
+                | SignatureScheme::Secp256r1
+                | SignatureScheme::MLDSA65 => Ok(GenericSignature::Signature(
                     Signature::from_bytes(bytes).map_err(|_| FastCryptoError::InvalidSignature)?,
                 )),
                 SignatureScheme::MultiSig => match MultiSig::from_bytes(bytes) {
@@ -330,12 +439,21 @@ impl AuthenticatorTrait for Signature {
         &self,
         value: &IntentMessage<T>,
         author: SuiAddress,
-        _aux_verify_data: &VerifyParams,
+        verify_params: &VerifyParams,
         _zklogin_inputs_cache: Arc<VerifiedDigestCache<ZKLoginInputsDigest>>,
     ) -> SuiResult
     where
         T: Serialize,
     {
+        // Same gate as the multisig member check, so the ML-DSA verifier never runs on a
+        // network that has not enabled the scheme. Fullnodes verify before `validity_check`.
+        if self.scheme() == SignatureScheme::MLDSA65 && !verify_params.accept_mldsa65_in_multisig {
+            return Err(SuiErrorKind::InvalidSignature {
+                error: "ML-DSA-65 signatures not supported".to_string(),
+            }
+            .into());
+        }
+        verify_params.reject_compact_signature_key(self)?;
         self.verify_secure(value, author, self.scheme())
     }
 }

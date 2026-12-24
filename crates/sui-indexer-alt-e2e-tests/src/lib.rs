@@ -40,10 +40,6 @@ use sui_indexer_alt_graphql::RpcArgs as GraphQlArgs;
 use sui_indexer_alt_graphql::args::SubscriptionArgs;
 use sui_indexer_alt_graphql::config::RpcConfig as GraphQlConfig;
 use sui_indexer_alt_graphql::start_rpc as start_graphql;
-use sui_indexer_alt_jsonrpc::NodeArgs as JsonRpcNodeArgs;
-use sui_indexer_alt_jsonrpc::RpcArgs as JsonRpcArgs;
-use sui_indexer_alt_jsonrpc::config::RpcConfig as JsonRpcConfig;
-use sui_indexer_alt_jsonrpc::start_rpc as start_jsonrpc;
 use sui_indexer_alt_reader::consistent_reader::ConsistentReaderArgs;
 use sui_indexer_alt_reader::fullnode_client::FullnodeArgs;
 use sui_indexer_alt_reader::kv_loader::KvArgs;
@@ -51,8 +47,10 @@ use sui_indexer_alt_reader::system_package_task::SystemPackageTaskArgs;
 use sui_kv_rpc::KvRpcConfig;
 use sui_kv_rpc::KvRpcServer;
 use sui_kvstore::ALL_PIPELINE_NAMES;
+use sui_kvstore::ALPHA_PIPELINE_NAMES;
 use sui_kvstore::BigTableClient;
 use sui_kvstore::BigTableIndexer;
+use sui_kvstore::BitmapSchema;
 use sui_kvstore::CHECKPOINTS_PIPELINE;
 use sui_kvstore::IndexerConfig as BtIndexerConfig;
 use sui_kvstore::IngestionConfig as BtIngestionConfig;
@@ -105,9 +103,9 @@ pub struct FullCluster {
     temp_dir: TempDir,
 }
 
-/// A collection of the off-chain services (an indexer, a database, and JSON-RPC/GraphQL servers
-/// that read from that database), grouped together to simplify set-up and tear-down for tests. The
-/// included RPC servers do not support transaction dry run and execution.
+/// A collection of the off-chain services (an indexer, a database, and a GraphQL server that reads
+/// from that database), grouped together to simplify set-up and tear-down for tests. The included
+/// RPC servers do not support transaction dry run and execution.
 ///
 /// The database is temporary, and will be cleaned up when the cluster is dropped, and the RPCs are
 /// set-up to listen on a random, available port, to avoid conflicts when multiple instances are
@@ -115,9 +113,6 @@ pub struct FullCluster {
 pub struct OffchainCluster {
     /// The address the consistent store is listening on.
     consistent_listen_address: SocketAddr,
-
-    /// The address the JSON-RPC server is listening on.
-    jsonrpc_listen_address: SocketAddr,
 
     /// The address the GraphQL server is listening on.
     graphql_listen_address: SocketAddr,
@@ -137,6 +132,10 @@ pub struct OffchainCluster {
 
     /// The pipelines that the indexer is populating.
     pipelines: Vec<&'static str>,
+
+    /// The BigTable archival indexer's pipelines: [`ALL_PIPELINE_NAMES`] and
+    /// [`ALPHA_PIPELINE_NAMES`].
+    bigtable_pipelines: Vec<&'static str>,
 
     /// Handles to all running services. Held on to so the services are not dropped (and therefore
     /// aborted) until the cluster is stopped.
@@ -163,8 +162,6 @@ pub struct OffchainClusterConfig {
     pub fullnode_args: FullnodeArgs,
     pub indexer_config: IndexerConfig,
     pub consistent_config: ConsistentConfig,
-    pub jsonrpc_config: JsonRpcConfig,
-    pub jsonrpc_node_args: JsonRpcNodeArgs,
     pub graphql_config: GraphQlConfig,
     pub bootstrap_genesis: Option<BootstrapGenesis>,
     pub kv_rpc_config: KvRpcConfig,
@@ -189,8 +186,8 @@ impl FullCluster {
     }
 
     /// Creates a new cluster executing transactions using `executor`. The indexer is configured
-    /// using `indexer_args` and `indexer_config, the JSON-RPC server is configured using
-    /// `jsonrpc_config`, and the GraphQL server is configured using `graphql_config`.
+    /// using `indexer_args` and `indexer_config`, and the GraphQL server is configured using
+    /// `graphql_config`.
     pub async fn new_with_configs(
         mut executor: Simulacrum,
         offchain_cluster_config: OffchainClusterConfig,
@@ -270,12 +267,15 @@ impl FullCluster {
             .offchain
             .wait_for_graphql(checkpoint.sequence_number, timeout);
         let bigtable = self.offchain.wait_for_bigtable(
-            &ALL_PIPELINE_NAMES,
+            &self.offchain.bigtable_pipelines,
             checkpoint.sequence_number,
             timeout,
         );
+        let kv_rpc = self
+            .offchain
+            .wait_for_kv_rpc(checkpoint.sequence_number, timeout);
 
-        try_join!(indexer, consistent_store, graphql, bigtable)
+        try_join!(indexer, consistent_store, graphql, bigtable, kv_rpc)
             .expect("Timed out waiting for off-chain services");
 
         checkpoint
@@ -320,11 +320,6 @@ impl FullCluster {
     /// The URL to send Consistent Store requests to.
     pub fn consistent_store_url(&self) -> Url {
         self.offchain.consistent_store_url()
-    }
-
-    /// The URL to send JSON-RPC requests to.
-    pub fn jsonrpc_url(&self) -> Url {
-        self.offchain.jsonrpc_url()
     }
 
     /// The URL to send GraphQL requests to.
@@ -381,6 +376,11 @@ impl FullCluster {
     ) -> Result<(), Elapsed> {
         self.offchain.wait_for_graphql(checkpoint, timeout).await
     }
+
+    /// Waits until kv-rpc serves the given `checkpoint`, or the `timeout` is reached (an error).
+    pub async fn wait_for_kv_rpc(&self, checkpoint: u64, timeout: Duration) -> Result<(), Elapsed> {
+        self.offchain.wait_for_kv_rpc(checkpoint, timeout).await
+    }
 }
 
 impl OffchainCluster {
@@ -388,9 +388,8 @@ impl OffchainCluster {
     ///
     /// - `indexer_args`, `client_args`, and `indexer_config` control the indexer. In particular
     ///   `client_args` is used to configure the client that the indexer uses to fetch checkpoints.
-    /// - `jsonrpc_config` controls the JSON-RPC server.
     /// - `graphql_config` controls the GraphQL server.
-    /// - `registry` is used to register metrics for the indexer, JSON-RPC, and GraphQL servers.
+    /// - `registry` is used to register metrics for the indexer and GraphQL servers.
     pub async fn new(
         client_args: ClientArgs,
         OffchainClusterConfig {
@@ -399,8 +398,6 @@ impl OffchainCluster {
             fullnode_args,
             indexer_config,
             consistent_config,
-            jsonrpc_config,
-            jsonrpc_node_args,
             graphql_config,
             bootstrap_genesis,
             kv_rpc_config,
@@ -412,9 +409,6 @@ impl OffchainCluster {
         let consistent_port = get_available_port();
         let consistent_listen_address =
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), consistent_port);
-
-        let jsonrpc_port = get_available_port();
-        let jsonrpc_listen_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), jsonrpc_port);
 
         let graphql_port = get_available_port();
         let graphql_listen_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), graphql_port);
@@ -436,11 +430,6 @@ impl OffchainCluster {
         let consistent_args = ConsistentArgs {
             rpc_listen_address: consistent_listen_address,
             tls: ConsistentTlsArgs::default(),
-        };
-
-        let jsonrpc_args = JsonRpcArgs {
-            rpc_listen_address: jsonrpc_listen_address,
-            ..Default::default()
         };
 
         let graphql_args = GraphQlArgs {
@@ -486,11 +475,6 @@ impl OffchainCluster {
             ..Default::default()
         };
 
-        // One switch drives both sides: the kv-rpc server only serves the List
-        // APIs when they are enabled, and the graphql/jsonrpc readers only
-        // consume them when they are. Off by default, matching production.
-        let enable_list_apis = kv_rpc_config.enable_list_apis();
-
         let (bigtable_client, bigtable_emulator, archival_service) = start_archival(
             client_args.clone(),
             kv_rpc_address,
@@ -507,23 +491,8 @@ impl OffchainCluster {
                     .parse()
                     .expect("Failed to parse kv-rpc URI"),
             ),
-            enable_list_apis: Some(enable_list_apis),
             ..Default::default()
         };
-
-        let jsonrpc = start_jsonrpc(
-            Some(database_url.clone()),
-            DbArgs::default(),
-            kv_args.clone(),
-            consistent_reader_args.clone(),
-            jsonrpc_args,
-            jsonrpc_node_args,
-            SystemPackageTaskArgs::default(),
-            jsonrpc_config,
-            registry,
-        )
-        .await
-        .context("Failed to start JSON-RPC server")?;
 
         let graphql = start_graphql(
             Some(database_url.clone()),
@@ -544,19 +513,22 @@ impl OffchainCluster {
 
         let services = indexer
             .merge(consistent_store)
-            .merge(jsonrpc)
             .merge(graphql)
             .merge(archival_service);
 
         Ok(Self {
             consistent_listen_address,
-            jsonrpc_listen_address,
             graphql_listen_address,
             kv_rpc_listen_address: kv_rpc_address,
             kv_rpc_plaintext_listen_address: kv_rpc_plaintext_address,
             bigtable_client,
             db,
             pipelines,
+            bigtable_pipelines: ALL_PIPELINE_NAMES
+                .iter()
+                .chain(&ALPHA_PIPELINE_NAMES)
+                .copied()
+                .collect(),
             services,
             bigtable_emulator,
             database,
@@ -572,12 +544,6 @@ impl OffchainCluster {
     /// The URL to send Consistent Store requests to.
     pub fn consistent_store_url(&self) -> Url {
         Url::parse(&format!("http://{}/", self.consistent_listen_address))
-            .expect("Failed to parse RPC URL")
-    }
-
-    /// The URL to send JSON-RPC requests to.
-    pub fn jsonrpc_url(&self) -> Url {
-        Url::parse(&format!("http://{}/", self.jsonrpc_listen_address))
             .expect("Failed to parse RPC URL")
     }
 
@@ -797,6 +763,43 @@ impl OffchainCluster {
         .await
     }
 
+    /// Waits until kv-rpc's served height, which bounds every answer it gives, has reached the
+    /// given `checkpoint`, or the `timeout` is reached (an error). The height comes from
+    /// `GetServiceInfo`: a cached copy of the BigTable watermarks that kv-rpc refreshes in the
+    /// background, so it can trail them.
+    pub async fn wait_for_kv_rpc(&self, checkpoint: u64, timeout: Duration) -> Result<(), Elapsed> {
+        let url = self.kv_rpc_url().to_string();
+        tokio::time::timeout(timeout, async move {
+            let mut interval = interval(Duration::from_millis(200));
+            let mut client = None;
+            loop {
+                interval.tick().await;
+                if client.is_none() {
+                    client =
+                        rpc::v2::ledger_service_client::LedgerServiceClient::connect(url.clone())
+                            .await
+                            .ok();
+                }
+                let Some(client) = client.as_mut() else {
+                    continue;
+                };
+                if client
+                    .get_service_info(rpc::v2::GetServiceInfoRequest::default())
+                    .await
+                    .is_ok_and(|response| {
+                        response
+                            .into_inner()
+                            .checkpoint_height
+                            .is_some_and(|cp| cp >= checkpoint)
+                    })
+                {
+                    break;
+                }
+            }
+        })
+        .await
+    }
+
     /// Waits until every pipeline in `pipelines` has caught up to the given `checkpoint`, or the
     /// `timeout` is reached (an error).
     pub async fn wait_for_bigtable(
@@ -836,8 +839,6 @@ impl Default for OffchainClusterConfig {
             fullnode_args: FullnodeArgs::default(),
             indexer_config: IndexerConfig::for_test(),
             consistent_config: ConsistentConfig::for_test(),
-            jsonrpc_config: Default::default(),
-            jsonrpc_node_args: Default::default(),
             graphql_config: Default::default(),
             bootstrap_genesis: None,
             kv_rpc_config: KvRpcConfig::default(),
@@ -943,6 +944,9 @@ async fn start_archival(
         CommitterConfig::default(),
         BtIndexerConfig::default(),
         bt_pipeline_layer,
+        // Run the alpha pipelines too: kv-rpc reads the v2 bitmap tables, and tests can enable
+        // the reads the other alpha pipelines back.
+        &ALPHA_PIPELINE_NAMES,
         Chain::Unknown,
         registry,
     )
@@ -956,14 +960,19 @@ async fn start_archival(
         .await
         .context("Failed to start BigTable indexer")?;
 
+    // The indexer writes both bitmap schemas; kv-rpc reads the v2 tables.
+    let mut ledger_history = kv_rpc_config.ledger_history();
+    ledger_history.bitmap_schema = Some(BitmapSchema::V2);
     let kv_rpc_server = KvRpcServer::new_local_with_config(
         emulator.host().to_string(),
         INSTANCE_ID.to_string(),
         None,
-        kv_rpc_config.ledger_history(),
+        ledger_history,
         kv_rpc_config.request_bigtable_concurrency(),
+        kv_rpc_config.monotonic_read_wait_timeout(),
         kv_rpc_config.stages(),
-        kv_rpc_config.enable_list_apis(),
+        kv_rpc_config.watermark_source(),
+        kv_rpc_config.alpha_features(),
     )
     .await
     .context("Failed to create KvRpcServer")?;

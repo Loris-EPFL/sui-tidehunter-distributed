@@ -11,8 +11,8 @@ use tokio::time::sleep;
 use tracing::{error, info};
 
 use mysten_common::sync::async_once_cell::AsyncOnceCell;
+use sui_config::NodeConfig;
 use sui_config::node::RunWithRange;
-use sui_config::{Config, NodeConfig};
 use sui_core::runtime::SuiRuntimes;
 use sui_telemetry::send_telemetry_event;
 use sui_types::committee::EpochId;
@@ -56,7 +56,7 @@ fn main() {
     // TODO: re-enable after we figure out how to eliminate crashes in prod because of this.
     // ProtocolConfig::poison_get_for_min_version();
     let args = Args::parse();
-    let mut config = NodeConfig::load(&args.config_path).unwrap();
+    let mut config = NodeConfig::load_from_path(&args.config_path).unwrap();
     assert!(
         config.supported_protocol_versions.is_none(),
         "supported_protocol_versions cannot be read from the config file"
@@ -88,6 +88,7 @@ fn main() {
         .init();
 
     drop(metrics_rt);
+    runtimes.start_metrics(&prometheus_registry);
 
     info!("Sui Node version: {VERSION}");
     info!(
@@ -131,8 +132,14 @@ fn main() {
     let (runtime_shutdown_tx, runtime_shutdown_rx) = broadcast::channel::<()>(1);
 
     let server_version = ServerVersion::new(env!("CARGO_BIN_NAME"), VERSION);
+    let rpc_runtime = runtimes
+        .rpc
+        .as_ref()
+        .map(|runtime| runtime.handle().clone());
     runtimes.sui_node.spawn(async move {
-        match sui_node::SuiNode::start_async(config, registry_service, server_version).await {
+        match sui_node::SuiNode::start_async(config, registry_service, server_version, rpc_runtime)
+            .await
+        {
             Ok(sui_node) => node_once_cell_clone
                 .set(sui_node)
                 .expect("Failed to set node in AsyncOnceCell"),

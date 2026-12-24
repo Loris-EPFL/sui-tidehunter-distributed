@@ -20,7 +20,7 @@ use futures::future;
 use move_analyzer::analyzer;
 use move_command_line_common::files::MOVE_COMPILED_EXTENSION;
 use move_compiler::editions::Flavor;
-use move_package_alt_compilation::build_config::BuildConfig;
+use move_package_compilation::build_config::BuildConfig;
 use mysten_common::{ZipDebugEqIteratorExt, tempdir};
 use prometheus::Registry;
 use rand::rngs::OsRng;
@@ -147,6 +147,11 @@ pub struct RpcArgs {
     ///
     /// Note that GraphQL requires a running indexer and consistent store, which will be enabled
     /// by default even if those flags are not set.
+    ///
+    /// GraphQL subscriptions are served at `/graphql/subscriptions`, streaming checkpoints from
+    /// the local fullnode. Paginated `transactions` and `events` queries are also served by the
+    /// fullnode instead of the indexer's Postgres tables, matching how public GraphQL services
+    /// run. GraphQL starts once the indexer has caught up with the fullnode.
     #[clap(
         long,
         default_missing_value = "0.0.0.0:9125",
@@ -1040,9 +1045,13 @@ async fn start(
         swarm_builder = swarm_builder.with_data_ingestion_dir(dir.clone());
     }
 
+    // GraphQL pages through and subscribes to transactions and events from the fullnode, so it
+    // needs the fullnode to keep its full history.
+    let disable_fullnode_pruning = with_graphql.is_some();
+
     let fullnode_rpc_address = if no_full_node {
         swarm_builder = swarm_builder.with_fullnode_count(0);
-        let mut fullnode_rpc_address = sui_config::node::default_json_rpc_address();
+        let mut fullnode_rpc_address = sui_config::node::default_fullnode_http_address();
         fullnode_rpc_address.set_port(fullnode_rpc_port);
         fullnode_rpc_address
     } else {
@@ -1060,8 +1069,18 @@ async fn start(
                         fullnode_config_path
                     ))
                 })?;
-            fullnode_config.json_rpc_address.set_port(fullnode_rpc_port);
-            fullnode_config.rpc = Some(rpc_config);
+            let mut http_address = fullnode_config.fullnode_http_address();
+            http_address.set_port(fullnode_rpc_port);
+            fullnode_config.json_rpc_address = None;
+            fullnode_config.rpc = Some(sui_config::RpcConfig {
+                http_address: Some(http_address),
+                ..rpc_config
+            });
+            if disable_fullnode_pruning {
+                let pruning = &mut fullnode_config.authority_store_pruning_config;
+                pruning.set_num_epochs_to_retain(u64::MAX);
+                pruning.set_num_epochs_to_retain_for_checkpoints(None);
+            }
             let localhost = sui_config::local_ip_utils::localhost_for_testing();
             fullnode_config.metrics_address =
                 sui_config::local_ip_utils::new_local_tcp_socket_for_testing();
@@ -1078,18 +1097,21 @@ async fn start(
                     .checkpoint_executor_config
                     .data_ingestion_dir = Some(dir.clone());
             }
-            let fullnode_rpc_address = fullnode_config.json_rpc_address;
+            let fullnode_rpc_address = fullnode_config.fullnode_http_address();
             swarm_builder = swarm_builder
                 .with_fullnode_count(1)
                 .with_fullnode_config(fullnode_config);
             fullnode_rpc_address
         } else {
-            let mut fullnode_rpc_address = sui_config::node::default_json_rpc_address();
+            let mut fullnode_rpc_address = sui_config::node::default_fullnode_http_address();
             fullnode_rpc_address.set_port(fullnode_rpc_port);
             swarm_builder = swarm_builder
                 .with_fullnode_count(1)
                 .with_fullnode_rpc_addr(fullnode_rpc_address)
                 .with_fullnode_rpc_config(rpc_config);
+            if disable_fullnode_pruning {
+                swarm_builder = swarm_builder.with_disable_fullnode_pruning();
+            }
             fullnode_rpc_address
         }
     };
@@ -1228,7 +1250,9 @@ async fn start(
         graphql_config.zklogin.env = sui_indexer_alt_graphql::config::ZkLoginEnv::Test;
 
         // The local fullnode already serves the `LedgerService` gRPC API that
-        // `--ledger-grpc-url` points at, so KV point-lookups can be served from it directly.
+        // `--ledger-grpc-url` points at, so KV point-lookups can be served from it directly. It
+        // also serves the List APIs (used for pagination, and by subscriptions for backfill and
+        // gap recovery) and the checkpoint stream that subscriptions follow.
         let kv_args = KvArgs {
             ledger_grpc_url: Some(
                 fullnode_grpc_url
@@ -1237,6 +1261,15 @@ async fn start(
                     .context("Failed to parse fullnode gRPC URL into a ledger gRPC URI")?,
             ),
             ..Default::default()
+        };
+
+        let subscription_args = SubscriptionArgs {
+            checkpoint_stream_url: Some(
+                fullnode_grpc_url
+                    .as_str()
+                    .parse()
+                    .context("Failed to parse fullnode gRPC URL into a checkpoint stream URI")?,
+            ),
         };
 
         rpc_services = rpc_services.merge(
@@ -1248,7 +1281,7 @@ async fn start(
                 consistent_reader_args,
                 graphql_args,
                 SystemPackageTaskArgs::default(),
-                SubscriptionArgs::default(),
+                subscription_args,
                 "0.0.0",
                 graphql_config,
                 pipelines,
@@ -1527,7 +1560,7 @@ async fn genesis(
 
     let fullnode_config = FullnodeConfigBuilder::new()
         .with_config_directory(sui_config_dir.to_path_buf())
-        .with_rpc_addr(sui_config::node::default_json_rpc_address())
+        .with_rpc_addr(sui_config::node::default_fullnode_http_address())
         .build(&mut OsRng, &network_config);
 
     fullnode_config.save(sui_config_dir.join(SUI_FULLNODE_CONFIG))?;
@@ -1546,7 +1579,7 @@ async fn genesis(
                 .with_network_address("/ip4/0.0.0.0/tcp/8080/http".parse().unwrap())
                 .with_metrics_address("0.0.0.0:9184".parse().unwrap())
                 .with_admin_interface_port(1337)
-                .with_json_rpc_address("0.0.0.0:9000".parse().unwrap())
+                .with_rpc_addr("0.0.0.0:9000".parse().unwrap())
                 .with_genesis(Genesis::new_from_file("/opt/sui/config/genesis.blob"))
                 .build(&mut OsRng, &network_config);
             ssfn_nodes.push(ssfn_config.clone());
@@ -1601,7 +1634,7 @@ async fn genesis(
         client_config.active_address = active_address;
     }
 
-    let rpc = socket_addr_to_url(fullnode_config.json_rpc_address)?
+    let rpc = socket_addr_to_url(fullnode_config.fullnode_http_address())?
         .to_string()
         .trim_end_matches("/")
         .to_string();

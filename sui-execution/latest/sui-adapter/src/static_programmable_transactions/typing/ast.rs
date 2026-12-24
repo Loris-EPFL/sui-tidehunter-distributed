@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    gas_charger::GasPayment,
+    metering::gas_charger::GasPayment,
     static_programmable_transactions::{
         linkage::resolved_linkage::{ExecutableLinkage, ResolvedLinkage},
         loading::ast::{self as L, PackagePayload},
@@ -21,23 +21,25 @@ use sui_types::base_types::{ObjectID, ObjectRef};
 
 #[derive(Debug)]
 pub struct Transaction {
-    pub gas_payment: Option<GasPayment>,
+    pub(crate) gas_payment: Option<GasPayment>,
     /// Gathered BCS bytes from Pure inputs
     pub bytes: IndexSet<Vec<u8>>,
     // All input objects
     pub objects: Vec<ObjectInput>,
     /// All Withdrawal inputs
     pub withdrawals: Vec<WithdrawalInput>,
-    /// All pure inputs
+    /// Pure inputs that a command uses, one per input and type it is used at
     pub pure: Vec<PureInput>,
-    /// All receiving inputs
+    /// Receiving inputs that a command uses, one per input and type it is used at
     pub receiving: Vec<ReceivingInput>,
+    /// The ID of every `Receiving` input, whether or not a command uses it.
+    pub receiving_ids: Vec<ObjectID>,
     pub withdrawal_compatibility_conversions: IndexMap<Location, WithdrawalCompatibilityConversion>,
     /// Original number of commands in the transaction. All Spanned indices in the AST should be
     /// < `original_command_len`
     pub original_command_len: usize,
     pub commands: Commands,
-    pub unified_linkage: Option<ExecutableLinkage>,
+    pub unified_linkage: ExecutableLinkage,
 }
 
 /// The original index into the `input` vector of the transaction, before the inputs were split

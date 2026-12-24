@@ -9,13 +9,13 @@ use crate::checkpoints::BuilderCheckpointSummary;
 use crate::epoch::randomness::SINGLETON_KEY;
 use crate::fallback_fetch::do_fallback_lookup_fallible;
 use dashmap::DashMap;
-use fastcrypto_tbls::{dkg_v1, nodes::PartyId};
+use fastcrypto_threshold::{dkg_v1, nodes::PartyId};
 use fastcrypto_zkp::bn254::zk_login::{JWK, JwkId};
 use moka::policy::EvictionPolicy;
 use moka::sync::SegmentedCache as MokaCache;
 use mysten_common::ZipDebugEqIteratorExt;
-use mysten_common::fatal;
 use mysten_common::random_util::randomize_cache_capacity_in_tests;
+use mysten_common::{debug_fatal, fatal};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map};
 use sui_types::authenticator_state::ActiveJwk;
@@ -80,6 +80,7 @@ pub(crate) struct ConsensusCommitOutput {
     dkg_confirmations: BTreeMap<PartyId, VersionedDkgConfirmation>,
     dkg_processed_messages: BTreeMap<PartyId, VersionedProcessedMessage>,
     dkg_used_message: Option<VersionedUsedProcessedMessages>,
+    dkg_own_confirmation: Option<VersionedDkgConfirmation>,
     dkg_output: Option<Option<dkg_v1::Output<PkG, EncG>>>,
 
     // jwk state
@@ -101,6 +102,9 @@ pub(crate) struct ConsensusCommitOutput {
     // True when the checkpoint queue had no pending roots after this commit's flush.
     // Used by quarantine to determine safe commit boundaries on restart.
     checkpoint_queue_drained: bool,
+
+    // The undrained-hold check in commit_with_batch reads this. It is kept in memory only.
+    commit_timestamp_ms: TimestampMs,
 }
 
 impl ConsensusCommitOutput {
@@ -242,6 +246,10 @@ impl ConsensusCommitOutput {
         self.dkg_used_message = Some(used_messages);
     }
 
+    pub fn set_dkg_own_confirmation(&mut self, conf: VersionedDkgConfirmation) {
+        self.dkg_own_confirmation = Some(conf);
+    }
+
     pub fn set_dkg_output(&mut self, output: Option<dkg_v1::Output<PkG, EncG>>) {
         self.dkg_output = Some(output);
     }
@@ -269,6 +277,10 @@ impl ConsensusCommitOutput {
         self.checkpoint_queue_drained = drained;
     }
 
+    pub fn set_commit_timestamp(&mut self, timestamp_ms: TimestampMs) {
+        self.commit_timestamp_ms = timestamp_ms;
+    }
+
     pub fn set_owned_object_locks(&mut self, locks: HashMap<ObjectRef, LockDetails>) {
         assert!(self.owned_object_locks.is_empty());
         self.owned_object_locks = locks;
@@ -279,7 +291,7 @@ impl ConsensusCommitOutput {
         epoch_store: &AuthorityPerEpochStore,
         batch: &mut DBBatch,
     ) -> SuiResult {
-        let tables = epoch_store.tables()?;
+        let tables = epoch_store.tables();
         batch.insert_batch(
             &tables.consensus_message_processed,
             self.consensus_messages_processed
@@ -361,6 +373,13 @@ impl ConsensusCommitOutput {
             self.dkg_used_message
                 .into_iter()
                 .map(|used_msgs| (SINGLETON_KEY, used_msgs)),
+        )?;
+        batch.insert_batch(
+            &tables.dkg_own_confirmation,
+            // using Option as iter
+            self.dkg_own_confirmation
+                .into_iter()
+                .map(|conf| (SINGLETON_KEY, conf)),
         )?;
         if let Some(output) = self.dkg_output {
             batch.insert_batch(&tables.dkg_output_v2, [(SINGLETON_KEY, output)])?;
@@ -512,6 +531,8 @@ pub(crate) struct ConsensusOutputQuarantine {
     // Owned object locks acquired post-consensus.
     owned_object_locks: HashMap<ObjectRef, LockDetails>,
 
+    reported_undrained_hold: bool,
+
     metrics: Arc<EpochMetrics>,
 }
 
@@ -530,6 +551,7 @@ impl ConsensusOutputQuarantine {
             congestion_control_randomness_object_debts: RefCountedHashMap::new(),
             congestion_control_object_debts: RefCountedHashMap::new(),
             owned_object_locks: HashMap::new(),
+            reported_undrained_hold: false,
             metrics: authority_metrics,
         }
     }
@@ -586,7 +608,7 @@ impl ConsensusOutputQuarantine {
     }
 
     pub(super) fn commit(&mut self, epoch_store: &AuthorityPerEpochStore) -> SuiResult {
-        let mut batch = epoch_store.db_batch()?;
+        let mut batch = epoch_store.db_batch();
         self.commit_with_batch(epoch_store, &mut batch)?;
         batch.write()?;
         Ok(())
@@ -604,7 +626,7 @@ impl ConsensusOutputQuarantine {
         //    checkpoint.
         // 3. Commit all consensus output at that height or below.
 
-        let tables = epoch_store.tables()?;
+        let tables = epoch_store.tables();
 
         let mut highest_committed_height = None;
 
@@ -669,6 +691,26 @@ impl ConsensusOutputQuarantine {
             }
         }
 
+        // The held outputs belong to one run of undrained commits, and CheckpointQueue::
+        // push_commit drains the queue once a run spans the limit of commit time. Commit
+        // timestamps never decrease, so the held span stays below the limit. The 2x threshold is
+        // a margin: a missing flush leaves the run unbounded, so it still crosses 2x. This
+        // bounds the span, not the wait.
+        if !self.reported_undrained_hold
+            && let Some(limit_ms) = epoch_store
+                .protocol_config()
+                .checkpoint_queue_force_drain_ms()
+        {
+            let held_ms = self.undrained_hold_ms(highest_committed_height);
+            if held_ms > limit_ms.saturating_mul(2) {
+                self.reported_undrained_hold = true;
+                debug_fatal!(
+                    "consensus outputs with executed checkpoints span {held_ms} ms of commit \
+                     time without a drained checkpoint queue (limit {limit_ms} ms)"
+                );
+            }
+        }
+
         self.metrics
             .consensus_quarantine_queue_size
             .set(self.output_queue.len() as i64);
@@ -678,6 +720,25 @@ impl ConsensusOutputQuarantine {
 }
 
 impl ConsensusOutputQuarantine {
+    // Returns the commit time spanned by queued outputs that are held back only because no
+    // later commit with executed checkpoints left the checkpoint queue drained.
+    fn undrained_hold_ms(&self, highest_committed_height: u64) -> u64 {
+        let mut held = self.output_queue.iter().take_while(|output| {
+            output
+                .consensus_commit_stats
+                .as_ref()
+                .expect("consensus_commit_stats must be set")
+                .height
+                <= highest_committed_height
+        });
+        let Some(first) = held.next() else {
+            return 0;
+        };
+        let last = held.last().unwrap_or(first);
+        last.commit_timestamp_ms
+            .saturating_sub(first.commit_timestamp_ms)
+    }
+
     fn insert_shared_object_next_versions(&mut self, output: &ConsensusCommitOutput) {
         if let Some(next_versions) = output.next_shared_object_versions.as_ref() {
             for (object_id, next_version) in next_versions {
@@ -806,8 +867,8 @@ impl ConsensusOutputQuarantine {
         &self,
         tables: &AuthorityEpochTables,
         obj_refs: &[ObjectRef],
-    ) -> SuiResult<Vec<Option<LockDetails>>> {
-        Ok(do_fallback_lookup(
+    ) -> Vec<Option<LockDetails>> {
+        do_fallback_lookup(
             obj_refs,
             |obj_ref| {
                 if let Some(lock) = self.owned_object_locks.get(obj_ref) {
@@ -821,7 +882,7 @@ impl ConsensusOutputQuarantine {
                     .multi_get_locked_transactions(obj_refs)
                     .expect("db error")
             },
-        ))
+        )
     }
 
     pub(super) fn get_highest_pending_checkpoint_height(&self) -> Option<CheckpointHeight> {
@@ -898,7 +959,7 @@ impl ConsensusOutputQuarantine {
         let end = (round + 1, (empty_jwk_id, empty_jwk));
 
         Ok(epoch_store
-            .tables()?
+            .tables()
             .active_jwks
             .safe_iter_with_bounds(Some(start), Some(end))
             .map_ok(|((r, (jwk_id, jwk)), _)| {
@@ -922,9 +983,9 @@ impl ConsensusOutputQuarantine {
         current_round: Round,
         for_randomness: bool,
         transactions: &[VerifiedExecutableTransactionWithAliases],
-    ) -> SuiResult<impl IntoIterator<Item = (ObjectID, u64)>> {
+    ) -> impl IntoIterator<Item = (ObjectID, u64)> {
         let protocol_config = epoch_store.protocol_config();
-        let tables = epoch_store.tables()?;
+        let tables = epoch_store.tables();
         let default_per_commit_budget = protocol_config
             .max_accumulated_txn_cost_per_object_in_mysticeti_commit_as_option()
             .unwrap_or(0);
@@ -969,7 +1030,7 @@ impl ConsensusOutputQuarantine {
             },
         );
 
-        Ok(results
+        results
             .into_iter()
             .zip_debug_eq(shared_input_object_ids)
             .filter_map(|(debt, object_id)| debt.map(|debt| (debt, object_id)))
@@ -981,7 +1042,7 @@ impl ConsensusOutputQuarantine {
                 let num_rounds = current_round - round - 1;
                 let debt = debt.saturating_sub(per_commit_budget * num_rounds);
                 (object_id, debt)
-            }))
+            })
     }
 }
 
@@ -1059,6 +1120,7 @@ impl ConsensusOutputQuarantine {
 mod tests {
     use super::*;
     use crate::authority::test_authority_builder::TestAuthorityBuilder;
+    use sui_macros::sim_test;
     use sui_types::base_types::ExecutionDigests;
     use sui_types::gas::GasCostSummary;
     use sui_types::messages_checkpoint::CheckpointContents;
@@ -1071,6 +1133,24 @@ mod tests {
         });
         output.set_checkpoint_queue_drained(drained);
         output
+    }
+
+    #[sim_test]
+    async fn test_undrained_hold_counts_only_outputs_with_executed_checkpoints() {
+        let state = TestAuthorityBuilder::new().build().await;
+        let epoch_store = state.epoch_store_for_testing();
+        let mut quarantine = ConsensusOutputQuarantine::new(0, epoch_store.metrics.clone());
+        for (height, ts) in [(1, 1000), (2, 1500), (3, 2600), (4, 9000)] {
+            let mut output = make_output(height, height, false);
+            output.set_commit_timestamp(ts);
+            quarantine
+                .push_consensus_output(output, &epoch_store)
+                .unwrap();
+        }
+        assert_eq!(quarantine.undrained_hold_ms(0), 0);
+        assert_eq!(quarantine.undrained_hold_ms(1), 0);
+        assert_eq!(quarantine.undrained_hold_ms(3), 1600);
+        assert_eq!(quarantine.undrained_hold_ms(10), 8000);
     }
 
     fn make_builder_summary(
@@ -1136,7 +1216,38 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    // debug_fatal panics only when crash_on_debug() is true (debug_assertions, msim, or
+    // SUI_ENABLE_DEBUG_ASSERTIONS).
+    #[cfg(debug_assertions)]
+    #[tokio::test(flavor = "current_thread")]
+    #[should_panic(expected = "without a drained checkpoint queue")]
+    async fn test_undrained_hold_reported() {
+        let state = TestAuthorityBuilder::new().build().await;
+        let epoch_store = state.epoch_store_for_testing();
+        let mut quarantine = ConsensusOutputQuarantine::new(0, epoch_store.metrics.clone());
+        let limit_ms = epoch_store
+            .protocol_config()
+            .checkpoint_queue_force_drain_ms()
+            .unwrap();
+        let pc = epoch_store.protocol_config();
+        // The first execution stays under the threshold, so the report must not be latched yet.
+        for (seq, ts) in [(1, 1000), (2, 1000 + limit_ms), (3, 1001 + 2 * limit_ms)] {
+            let mut output = make_output(seq, seq, false);
+            output.set_commit_timestamp(ts);
+            quarantine
+                .push_consensus_output(output, &epoch_store)
+                .unwrap();
+            quarantine.insert_builder_summary(seq, make_builder_summary(seq, seq, pc));
+            if seq >= 2 {
+                let mut batch = epoch_store.db_batch_for_test();
+                quarantine
+                    .update_highest_executed_checkpoint(seq, &epoch_store, &mut batch)
+                    .unwrap();
+            }
+        }
+    }
+
+    #[sim_test]
     async fn test_drain_boundary_prevents_premature_commit() {
         let state = TestAuthorityBuilder::new().build().await;
         let epoch_store = state.epoch_store_for_testing();
@@ -1174,7 +1285,7 @@ mod tests {
         assert_eq!(quarantine.output_queue_len_for_testing(), 2);
     }
 
-    #[tokio::test]
+    #[sim_test]
     async fn test_drain_boundary_commits_at_safe_point() {
         let state = TestAuthorityBuilder::new().build().await;
         let epoch_store = state.epoch_store_for_testing();
