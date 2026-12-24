@@ -61,7 +61,7 @@ impl Thresholds {
 mod jemalloc {
     use super::{AFTER_INGEST_SECONDS, DUMP_ANON_GIB, DUMP_OBJECTS, Thresholds};
     use anyhow::{Context, anyhow, ensure};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::{CString, c_char};
     use std::fs::File;
     use std::io::Write;
@@ -149,8 +149,9 @@ mod jemalloc {
         let mut tick = 0u32;
         let mut ingest_done = None;
         let mut busy = HashMap::new();
+        let mut seen = HashSet::new();
         loop {
-            if let Err(error) = snapshot_passes(&mut passes, &mut busy) {
+            if let Err(error) = snapshot_passes(&mut passes, &mut busy, &mut seen) {
                 eprintln!("snapshot pass watch failed: {error:#}");
             }
             tick = tick.wrapping_add(1);
@@ -194,6 +195,7 @@ mod jemalloc {
     fn snapshot_passes(
         out: &mut File,
         busy: &mut HashMap<String, (f64, bool)>,
+        seen: &mut HashSet<String>,
     ) -> anyhow::Result<()> {
         for task in std::fs::read_dir("/proc/self/task")? {
             let task = task?;
@@ -213,6 +215,9 @@ mod jemalloc {
                 .next()
                 .is_some_and(|number| SLEEP_SYSCALLS.contains(&number));
             let tid = task.file_name().to_string_lossy().into_owned();
+            if seen.insert(tid.clone()) {
+                println!("SNAPSHOT_THREAD {tid} {name} asleep={asleep}");
+            }
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
             if !asleep {
                 let (begin, recorded) = busy.entry(tid.clone()).or_insert((now, false));
