@@ -22,7 +22,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use sui_config::object_storage_config::ObjectStoreConfig;
 use sui_core::authority::AuthorityStore;
@@ -38,6 +38,12 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tracing::{debug, error, info};
+
+/// Objects of the formal snapshot restore inserted so far, for a heap profile
+/// that runs beside it. A statistic: `Relaxed`, it orders no other data.
+pub static RESTORED_OBJECTS: AtomicU64 = AtomicU64::new(0);
+/// Set once every object partition is inserted; `Relaxed`, as above.
+pub static RESTORE_INGEST_DONE: AtomicBool = AtomicBool::new(false);
 
 pub type SnapshotChecksums = (DigestByBucketAndPartition, GlobalStateHash);
 pub type DigestByBucketAndPartition = BTreeMap<u32, BTreeMap<u32, [u8; 32]>>;
@@ -336,6 +342,7 @@ impl StateSnapshotReaderV1 {
         self.sync_live_objects(perpetual_db.clone(), abort_registration, sha3_digests)
             .await?;
         println!("PHASE_READER object_ingest_done");
+        RESTORE_INGEST_DONE.store(true, Ordering::Relaxed);
         if let Some(handle) = accum_handle {
             handle.await?;
         }
@@ -621,6 +628,10 @@ impl StateSnapshotReaderV1 {
                                     let total_partitions = partitions_done
                                         .fetch_add(1, Ordering::Relaxed)
                                         + 1;
+                                    RESTORED_OBJECTS.store(
+                                        objects_done.load(Ordering::Relaxed),
+                                        Ordering::Relaxed,
+                                    );
                                     println!(
                                         "OBJECT_PARTITION_DONE objects={} compressed_bytes={} partitions={total_partitions}",
                                         objects_done.load(Ordering::Relaxed),

@@ -6,6 +6,10 @@ use colored::Colorize;
 use sui_tool::commands::ToolCommand;
 use sui_types::exit_main;
 
+#[cfg(all(not(target_env = "msvc"), feature = "jemalloc"))]
+#[global_allocator]
+static JEMALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 // Define the `GIT_REVISION` and `VERSION` consts
 bin_version::bin_version!();
 
@@ -32,5 +36,8 @@ async fn main() {
         .with_env()
         .init();
 
-    exit_main!(app.command.execute(handle).await);
+    exit_main!(match sui_tool::heap_profile::start() {
+        Ok(()) => app.command.execute(handle).await,
+        Err(error) => Err(error),
+    });
 }

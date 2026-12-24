@@ -73,6 +73,7 @@ pub mod commands;
 pub mod db_shell;
 pub mod db_tool;
 mod formal_snapshot_util;
+pub mod heap_profile;
 #[cfg(all(feature = "tideconsole", not(windows)))]
 pub mod tideconsole_cmd;
 
@@ -1095,6 +1096,8 @@ pub async fn download_formal_snapshot(
     )
     .await?;
     println!("PHASE_MAIN strict_verify_done");
+    // The diagnosis of the memory wants the heap of the whole restore.
+    heap_profile::final_dump().await;
 
     // After a large backfill, rebuild the tidehunter control region to reclaim disk space
     // and reduce startup time. No-op when compiled without tidehunter.

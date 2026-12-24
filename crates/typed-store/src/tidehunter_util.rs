@@ -209,9 +209,11 @@ fn open_backend(
             remote.storage.batch_limits.max_operations as usize,
             remote.storage.batch_limits.max_encoded_bytes,
         );
-        let _ = metrics;
         (
-            Db::open_remote(path, shape, remote).expect("open sharded-wal Sui database"),
+            // The registry Sui scrapes, as the native backend gets it, so the
+            // coordinator's index and flusher metrics are exported.
+            Db::open_remote_with_metrics(path, shape, remote, metrics)
+                .expect("open sharded-wal Sui database"),
             Some(batch_limits),
         )
     }

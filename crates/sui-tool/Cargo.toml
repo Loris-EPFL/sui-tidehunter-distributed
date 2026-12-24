@@ -58,6 +58,10 @@ sui-package-dump.workspace = true
 sui-tls.workspace = true
 bin-version.workspace = true
 
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemalloc-ctl = { workspace = true, optional = true, features = ["use_std"] }
+tikv-jemallocator = { workspace = true, optional = true, features = ["profiling", "stats", "disable_initial_exec_tls"] }
+
 [target.'cfg(not(windows))'.dependencies]
 tideconsole = {git = "https://github.com/mystenlabs/tidehunter.git", rev = "f8bc93cf6a973d31fbbe6fa7c2b643ddd8e83ddf", package = "tideconsole", optional = true}
 rhai = { version = "1", optional = true }
@@ -65,5 +69,7 @@ rustyline = { version = "14", optional = true }
 parking_lot = { workspace = true, optional = true }
 
 [features]
+default = ["jemalloc"]
+jemalloc = ["tikv-jemallocator", "tikv-jemalloc-ctl"]
 sharded-wal = ["typed-store/sharded-wal"]
 tideconsole = ["dep:tideconsole", "dep:rhai", "dep:rustyline", "dep:parking_lot"]

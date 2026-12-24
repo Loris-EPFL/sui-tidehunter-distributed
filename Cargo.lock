@@ -17200,6 +17200,8 @@ dependencies = [
  "telemetry-subscribers",
  "tempfile",
  "tideconsole",
+ "tikv-jemalloc-ctl",
+ "tikv-jemallocator",
  "tokio",
  "tracing",
  "typed-store",
