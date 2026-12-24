@@ -319,6 +319,60 @@ fn archive_of(directory: &std::path::Path, sync_without_peers: bool) -> ArchiveR
 }
 
 #[tokio::test]
+async fn the_archive_provides_every_checkpoint_up_to_the_lowest_a_peer_holds() -> anyhow::Result<()>
+{
+    let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
+    let (ordered_checkpoints, ordered_contents, _, _) = committee.make_empty_checkpoints(30, None);
+    let directory = tempdir()?;
+    write_archive_checkpoints(directory.path(), &ordered_checkpoints, &ordered_contents)?;
+    let config = Some(archive_of(directory.path(), false));
+
+    let (builder, _) = Builder::new()
+        .store(SharedInMemoryStore::default())
+        .config(StateSyncConfig::randomized_for_testing())
+        .build();
+    let network = build_network(|router| router);
+    let peer_network = build_network(|router| router);
+    network.connect(peer_network.local_addr()).await?;
+    let (event_loop, _handle) = builder.build(network.clone());
+    event_loop.store.inner_mut().insert_genesis_state(
+        ordered_checkpoints.first().cloned().unwrap(),
+        empty_contents(),
+        committee.committee().to_owned(),
+    );
+    event_loop.peer_heights.write().unwrap().peers.insert(
+        peer_network.peer_id(),
+        PeerStateSyncInfo {
+            genesis_checkpoint_digest: *ordered_checkpoints[0].digest(),
+            on_same_chain_as_us: true,
+            height: *ordered_checkpoints.last().unwrap().sequence_number(),
+            lowest: 10,
+        },
+    );
+
+    crate::state_sync::sync_checkpoint_contents_from_archive_iteration(
+        &network,
+        &config,
+        event_loop.store.clone(),
+        event_loop.peer_heights.clone(),
+        event_loop.metrics.clone(),
+    )
+    .await;
+
+    // Upstream's range includes `lowest` itself.
+    assert_eq!(
+        event_loop
+            .store
+            .inner()
+            .get_highest_synced_checkpoint()
+            .unwrap()
+            .sequence_number,
+        10
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_node_without_peers_replays_the_archive_up_to_its_first_gap() -> anyhow::Result<()> {
     let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
     let (ordered_checkpoints, ordered_contents, _, _) = committee.make_empty_checkpoints(30, None);

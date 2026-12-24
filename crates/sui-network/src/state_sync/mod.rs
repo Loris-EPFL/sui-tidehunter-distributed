@@ -1849,7 +1849,14 @@ async fn sync_checkpoint_contents_from_archive_iteration<S>(
     let lowest_checkpoint_on_peers = peers
         .iter()
         .map(|(_p, state_sync_info)| state_sync_info.lowest)
-        .min();
+        .min()
+        // A replay without peers reads until the first checkpoint the archive lacks.
+        .or_else(|| {
+            archive_config
+                .as_ref()
+                .is_some_and(|config| config.sync_without_peers)
+                .then_some(CheckpointSequenceNumber::MAX)
+        });
     let highest_synced = store
         .get_highest_synced_checkpoint()
         .expect("store operation should not fail")
