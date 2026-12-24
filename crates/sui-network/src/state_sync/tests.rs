@@ -26,7 +26,7 @@ use sui_rpc::proto::sui::rpc;
 use sui_swarm_config::test_utils::{CommitteeFixture, empty_contents};
 use sui_types::full_checkpoint_content::CheckpointData;
 use sui_types::{
-    messages_checkpoint::{CheckpointDigest, VerifiedCheckpoint, VerifiedCheckpointContents},
+    messages_checkpoint::CheckpointDigest,
     storage::{ReadStore, SharedInMemoryStore, WriteStore},
 };
 use tempfile::tempdir;
@@ -279,88 +279,6 @@ async fn isolated_sync_job() {
     }
 }
 
-fn write_archive_checkpoints(
-    directory: &std::path::Path,
-    checkpoints: &[VerifiedCheckpoint],
-    contents: &[VerifiedCheckpointContents],
-) -> anyhow::Result<()> {
-    for (summary, contents) in checkpoints.iter().zip_debug_eq(contents) {
-        let chk = CheckpointData {
-            checkpoint_summary: summary.clone().into(),
-            checkpoint_contents: contents.clone().into_checkpoint_contents(),
-            transactions: vec![],
-        };
-        let checkpoint: sui_types::full_checkpoint_content::Checkpoint = chk.into();
-        let mask = FieldMask::from_paths([
-            rpc::v2::Checkpoint::path_builder().sequence_number(),
-            rpc::v2::Checkpoint::path_builder().summary().bcs().value(),
-            rpc::v2::Checkpoint::path_builder().signature().finish(),
-            rpc::v2::Checkpoint::path_builder().contents().bcs().value(),
-        ]);
-        let proto_checkpoint = rpc::v2::Checkpoint::merge_from(&checkpoint, &mask.into());
-        let compressed = zstd::encode_all(&proto_checkpoint.encode_to_vec()[..], 3)?;
-        std::fs::write(
-            directory.join(format!("{}.binpb.zst", summary.sequence_number)),
-            compressed,
-        )?;
-    }
-    Ok(())
-}
-
-fn archive_of(directory: &std::path::Path, sync_without_peers: bool) -> ArchiveReaderConfig {
-    ArchiveReaderConfig {
-        remote_store_config: ObjectStoreConfig::default(),
-        download_concurrency: NonZeroUsize::new(1).unwrap(),
-        ingestion_url: Some(format!("file://{}", directory.display())),
-        remote_store_options: vec![],
-        remote_store_headers: vec![],
-        sync_without_peers,
-    }
-}
-
-#[tokio::test]
-async fn a_node_without_peers_replays_the_archive_up_to_its_first_gap() -> anyhow::Result<()> {
-    let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
-    let (ordered_checkpoints, ordered_contents, _, _) = committee.make_empty_checkpoints(30, None);
-    let directory = tempdir()?;
-    write_archive_checkpoints(directory.path(), &ordered_checkpoints, &ordered_contents)?;
-    std::fs::remove_file(directory.path().join("20.binpb.zst"))?;
-
-    let (builder, state_sync_router) = Builder::new()
-        .store(SharedInMemoryStore::default())
-        .config(StateSyncConfig::randomized_for_testing())
-        .archive_config(Some(archive_of(directory.path(), true)))
-        .build();
-    let network = build_network(|router| router.merge(state_sync_router));
-    let (event_loop, _handle) = builder.build(network);
-    event_loop.store.inner_mut().insert_genesis_state(
-        ordered_checkpoints.first().cloned().unwrap(),
-        empty_contents(),
-        committee.committee().to_owned(),
-    );
-    let store = event_loop.store.clone();
-    tokio::spawn(event_loop.start());
-
-    let started = Instant::now();
-    while store
-        .inner()
-        .get_highest_synced_checkpoint()
-        .is_none_or(|checkpoint| checkpoint.sequence_number < 19)
-    {
-        assert!(started.elapsed() < Duration::from_secs(60), "not synced");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(
-        store
-            .inner()
-            .get_highest_synced_checkpoint()
-            .unwrap()
-            .sequence_number,
-        19
-    );
-    Ok(())
-}
-
 #[tokio::test]
 async fn test_state_sync_using_archive() -> anyhow::Result<()> {
     let committee = CommitteeFixture::generate(rand::rngs::OsRng, 0, 4);
@@ -373,8 +291,32 @@ async fn test_state_sync_using_archive() -> anyhow::Result<()> {
 
     // Populate the local directory with checkpoint files
     // It will be used as a checkpoint bucket
-    write_archive_checkpoints(&temp_dir, &ordered_checkpoints, &ordered_contents)?;
-    let archive_reader_config = archive_of(&temp_dir, false);
+    for (idx, summary) in ordered_checkpoints.iter().enumerate() {
+        let chk = CheckpointData {
+            checkpoint_summary: summary.clone().into(),
+            checkpoint_contents: ordered_contents[idx].clone().into_checkpoint_contents(),
+            transactions: vec![],
+        };
+        let checkpoint: sui_types::full_checkpoint_content::Checkpoint = chk.into();
+        let mask = FieldMask::from_paths([
+            rpc::v2::Checkpoint::path_builder().sequence_number(),
+            rpc::v2::Checkpoint::path_builder().summary().bcs().value(),
+            rpc::v2::Checkpoint::path_builder().signature().finish(),
+            rpc::v2::Checkpoint::path_builder().contents().bcs().value(),
+        ]);
+        let proto_checkpoint = rpc::v2::Checkpoint::merge_from(&checkpoint, &mask.into());
+        let proto_bytes = proto_checkpoint.encode_to_vec();
+        let compressed = zstd::encode_all(&proto_bytes[..], 3)?;
+        let file_path = temp_dir.join(format!("{}.binpb.zst", summary.sequence_number));
+        std::fs::write(file_path, compressed)?;
+    }
+    let archive_reader_config = ArchiveReaderConfig {
+        remote_store_config: ObjectStoreConfig::default(),
+        download_concurrency: NonZeroUsize::new(1).unwrap(),
+        ingestion_url: Some(format!("file://{}", temp_dir.display())),
+        remote_store_options: vec![],
+        remote_store_headers: vec![],
+    };
     // Build and connect two nodes where Node 1 will be given access to an archive store
     // Node 2 will prune older checkpoints, so Node 1 is forced to backfill from the archive
     let (builder, state_sync_router) = Builder::new()

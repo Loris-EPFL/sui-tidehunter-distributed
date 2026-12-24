@@ -1589,24 +1589,20 @@ async fn sync_checkpoint_contents_from_archive_iteration<S>(
         .get_highest_synced_checkpoint()
         .expect("store operation should not fail")
         .sequence_number;
-    // Exclusive end of the range the archive has to provide.
-    let archive_end = match lowest_checkpoint_on_peers {
-        Some(lowest) => (highest_synced < lowest).then_some(lowest),
-        // Read until the first checkpoint the archive does not have.
-        None => archive_config
-            .as_ref()
-            .is_some_and(|config| config.sync_without_peers)
-            .then_some(CheckpointSequenceNumber::MAX),
+    let sync_from_archive = if let Some(lowest_checkpoint_on_peers) = lowest_checkpoint_on_peers {
+        highest_synced < lowest_checkpoint_on_peers
+    } else {
+        false
     };
     debug!(
-        "Syncing checkpoint contents from archive: {},  highest_synced: {highest_synced},  lowest_checkpoint_on_peers: {}",
-        archive_end.is_some(),
+        "Syncing checkpoint contents from archive: {sync_from_archive},  highest_synced: {highest_synced},  lowest_checkpoint_on_peers: {}",
         lowest_checkpoint_on_peers.map_or_else(|| "None".to_string(), |l| l.to_string())
     );
-    if let Some(end) = archive_end {
+    if sync_from_archive {
         let start = highest_synced
             .checked_add(1)
             .expect("Checkpoint seq num overflow");
+        let end = lowest_checkpoint_on_peers.unwrap();
 
         let Some(archive_config) = archive_config else {
             warn!("Failed to find an archive reader to complete the state sync request");
@@ -1625,7 +1621,7 @@ async fn sync_checkpoint_contents_from_archive_iteration<S>(
             archive_config.remote_store_options.clone(),
             archive_config.remote_store_headers.clone(),
         );
-        let mut checkpoint_stream = futures::stream::iter(start..end)
+        let mut checkpoint_stream = futures::stream::iter(start..=end)
             .map(|seq| {
                 let obj_store = obj_store.clone();
                 async move { (seq, fetch_checkpoint(&obj_store, seq).await) }
