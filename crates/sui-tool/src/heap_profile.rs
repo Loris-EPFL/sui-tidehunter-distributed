@@ -3,7 +3,9 @@
 
 //! Heap profile dumps and allocator statistics of a long restore, for the
 //! diagnosis of its memory. Off unless `SUI_TOOL_HEAP_DIR` is set; then the
-//! process must run with `_RJEM_MALLOC_CONF=prof:true,lg_prof_sample:21`.
+//! process must run with `MALLOC_CONF=prof:true,lg_prof_sample:21`. The name
+//! has no `_RJEM_` prefix: `RocksDB` builds the same jemalloc unprefixed, so
+//! it also serves every C allocation of the process, as in `sui-node`.
 //!
 //! The directory gets `snapshot.tsv` with the begin and end of every index
 //! snapshot pass longer than a second, `stats.tsv` with one row every 10
@@ -106,7 +108,7 @@ mod jemalloc {
             .map_err(|error| anyhow!("read opt.prof: {error}"))?;
         ensure!(
             profiling,
-            "SUI_TOOL_HEAP_DIR needs _RJEM_MALLOC_CONF=prof:true,lg_prof_sample:21"
+            "SUI_TOOL_HEAP_DIR needs MALLOC_CONF=prof:true,lg_prof_sample:21"
         );
         let list = |name: &str, default: &str| std::env::var(name).unwrap_or(default.to_owned());
         let objects = Thresholds::parse(&list("SUI_TOOL_HEAP_DUMP_OBJECTS", DUMP_OBJECTS), 1)?;
