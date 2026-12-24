@@ -135,7 +135,10 @@ mod placement {
 
         // A restore must find both of its stores on owners.
         let [perpetual, checkpoints, _] = stores.map(|store| root.join(store));
-        assert_eq!(require_entries(&listed, &[&perpetual, &checkpoints]), Ok(()));
+        assert_eq!(
+            require_entries(&listed, &[&perpetual, &checkpoints]),
+            Ok(())
+        );
         let partial = config(&root, serde_json::json!({"store/perpetual": entry}));
         assert!(require_entries(&partial, &[&perpetual, &checkpoints]).is_err());
 
