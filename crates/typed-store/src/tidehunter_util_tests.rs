@@ -14,7 +14,7 @@ fn index_section_overrides_only_stated_keys_without_a_th_row() {
     });
     let stated = serde_json::json!({
         "max_dirty_keys": 8,
-        "memory_gauge_interval_secs": 5,
+        "unload_jitter_pct": 5,
     });
     let stated = stated.as_object().expect("an object");
     super::overlay_index_rows(&mut rows, stated, |variable| {
@@ -25,7 +25,7 @@ fn index_section_overrides_only_stated_keys_without_a_th_row() {
         serde_json::json!({
             "max_dirty_keys": 1024,
             "relocation_max_reclaim_pct": 100,
-            "memory_gauge_interval_secs": 5,
+            "unload_jitter_pct": 5,
         }),
         "the TH_* row and the unstated native rows stay; the other stated key applies"
     );
@@ -112,6 +112,38 @@ mod placement {
                 "io_timeout_ms": 30_000,
             },
         })
+    }
+
+    /// The engine fails an open that names an undeclared key space, and a
+    /// `watermarks` table of another store must keep warming.
+    #[test]
+    fn only_the_checkpoint_store_changes_the_read_cache() {
+        let remote = |names: &[&str]| {
+            let mut builder = KeyShapeBuilder::new();
+            for name in names {
+                builder.add_key_space(*name, 8, 1, KeyType::uniform(1));
+            }
+            let mut remote = serde_json::from_value(database("127.0.0.1:1")).unwrap();
+            set_checkpoint_read_cache(&mut remote, &builder.build());
+            (
+                remote
+                    .read_cache_protected_percent
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                remote
+                    .read_cache_no_warm_key_spaces
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(remote(&["watermarks", "objects"]), (vec![], vec![]));
+        assert_eq!(
+            remote(&["certified_checkpoints", "watermarks"]),
+            (
+                vec![("certified_checkpoints".to_owned(), 25)],
+                vec!["watermarks".to_owned()]
+            )
+        );
     }
 
     #[test]

@@ -12,8 +12,8 @@ use std::path::Path;
 use std::sync::Arc;
 use tidehunter::compressed_batch::BatchCodec;
 use tidehunter::config::Config;
-pub use tidehunter::distributed::sui::Db;
-use tidehunter::distributed::sui::DbIterator;
+pub use tidehunter::distributed::db::Db;
+use tidehunter::distributed::db::DbIterator;
 use tidehunter::key_shape::KeyShape;
 use tidehunter::metrics::Metrics;
 pub use tidehunter::{
@@ -52,22 +52,6 @@ pub fn open(
         native.start_periodic_snapshot();
     }
     db.set_native_durable(parse_env_bool("TH_SYNC_WRITES").unwrap_or(false));
-    let read_profile_limit = env::var("SUI_TH_READ_PROFILE_LIMIT")
-        .map(|value| {
-            value
-                .parse::<u64>()
-                .expect("SUI_TH_READ_PROFILE_LIMIT must be a u64")
-        })
-        .unwrap_or(0);
-    db.set_read_profile_limit(read_profile_limit);
-    let native_write_profile_limit = env::var("SUI_TH_NATIVE_WRITE_PROFILE_LIMIT")
-        .map(|value| {
-            value
-                .parse::<u64>()
-                .expect("SUI_TH_NATIVE_WRITE_PROFILE_LIMIT must be a u64")
-        })
-        .unwrap_or(0);
-    db.set_native_write_profile_limit(native_write_profile_limit);
     export_schema(path, &db);
     let mut sampler = register_remote_metrics(&registry, &db, path);
     sampler.batch_limits = batch_limits;
@@ -245,6 +229,35 @@ fn remote_config(
     remote
 }
 
+/// The checkpoint store keeps its certified checkpoints in a protected part of
+/// the coordinator's read cache and does not warm the tables that are rarely
+/// read back after a write. A store without that table gets neither setting.
+/// The engine fails an open that names a key space the shape does not declare.
+#[cfg(feature = "sharded-wal")]
+fn set_checkpoint_read_cache(
+    remote: &mut tidehunter::distributed::remote_db::RemoteDatabaseConfig,
+    shape: &KeyShape,
+) {
+    let declares = |name: &str| shape.iter_ks().any(|ks| ks.name() == name);
+    if !declares("certified_checkpoints") {
+        return;
+    }
+    remote
+        .read_cache_protected_percent
+        .entry("certified_checkpoints".to_owned())
+        .or_insert(25);
+    remote.read_cache_no_warm_key_spaces.extend(
+        [
+            "checkpoint_by_digest",
+            "checkpoint_sequence_by_contents_digest",
+            "watermarks",
+        ]
+        .into_iter()
+        .filter(|name| declares(name))
+        .map(str::to_owned),
+    );
+}
+
 fn open_backend(
     path: &Path,
     shape: KeyShape,
@@ -346,7 +359,8 @@ fn open_routed(
         !path.join("shape_v2.yaml").exists(),
         "sharded-wal cannot open a native Tidehunter database"
     );
-    let remote = remote_config(database, metric_conf);
+    let mut remote = remote_config(database, metric_conf);
+    set_checkpoint_read_cache(&mut remote, &shape);
     assert!(
         parse_env_bool("TH_SYNC_WRITES") != Some(true),
         "TH_SYNC_WRITES=true: the sharded-wal backend has no synchronous durability; \
@@ -405,8 +419,6 @@ fn export_schema(path: &Path, db: &Db) {
 struct KeyspaceCacheGauges {
     hits: prometheus::IntGauge,
     misses: prometheus::IntGauge,
-    inserts: prometheus::IntGauge,
-    evictions: prometheus::IntGauge,
 }
 
 #[derive(Clone)]
@@ -522,21 +534,8 @@ impl AdapterCollector {
             set("read_rpcs", rpcs);
             set("cache_hits", cache.hits);
             set("cache_misses", cache.misses);
-            set("cache_evictions", cache.evictions);
             set("cache_retained_bytes", cache.retained_bytes as u64);
-            set("cache_budget_bytes", cache.budget_bytes as u64);
-            set("cache_metadata_bytes", cache.metadata_bytes as u64);
-            set(
-                "cache_per_keyspace_counters_bytes",
-                cache.per_keyspace_counters_bytes as u64,
-            );
-            set("cache_served_bytes", cache.served_bytes);
             set("published_batches", writes.published_batches);
-            set("write_validation_ns", writes.validation_ns);
-            set("write_storage_wait_ns", writes.storage_wait_ns);
-            set("write_publication_ns", writes.publication_ns);
-            set("read_index_ns", writes.read_resolve_ns);
-            set("read_wait_ns", writes.value_read_ns);
         }
         let Some(keyspace_counters) = db.try_remote_keyspace_cache_counters() else {
             self.invalidate_locked();
@@ -547,10 +546,6 @@ impl AdapterCollector {
             for (gauge, stats) in gauges.iter().zip_debug_eq(&counters[..gauges.len()]) {
                 gauge.hits.set(stats.hits.min(i64::MAX as u64) as i64);
                 gauge.misses.set(stats.misses.min(i64::MAX as u64) as i64);
-                gauge.inserts.set(stats.inserts.min(i64::MAX as u64) as i64);
-                gauge
-                    .evictions
-                    .set(stats.evictions.min(i64::MAX as u64) as i64);
             }
         }
         let Ok(mut last_success) = self.local_last_success.lock() else {
@@ -689,8 +684,6 @@ fn register_remote_metrics(
                 KeyspaceCacheGauges {
                     hits: gauge("hits"),
                     misses: gauge("misses"),
-                    inserts: gauge("inserts"),
-                    evictions: gauge("evictions"),
                 }
             })
             .collect::<Vec<_>>()
@@ -714,6 +707,10 @@ fn register_remote_metrics(
     registry
         .register(Box::new(collector.clone()))
         .expect("register Tidehunter adapter counters");
+    if db.native().is_none() {
+        db.register_relocation_metrics(registry)
+            .expect("register Tidehunter relocation counters");
+    }
 
     let weak_db = Arc::downgrade(db);
     let (stop, stop_receiver) = std::sync::mpsc::sync_channel(1);
